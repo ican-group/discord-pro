@@ -31,6 +31,7 @@ import httpx
 import embed_loader
 import api_integrations as apiint
 import agent_connection as agentconn
+import ticket_agent_connection as ticketagent
 import api_routing as apiroute
 from collections import deque
 
@@ -242,6 +243,8 @@ class BotConfigUpdate(BaseModel):
     kb_focus: Optional[Union[int, str]] = None
     # Used only for Zendesk ticket summaries; never sent to chat replies.
     zendesk_summary_instructions: Optional[str] = None
+    # Spec 027: "builtin" (default) or "external" (the Ticket Analysis Agent at TICKET_AGENT_URL).
+    zendesk_ticket_engine: Optional[str] = None
 
 class FAQEntry(BaseModel):
     title: str
@@ -3454,7 +3457,8 @@ async def serve_embed_script():
 async def get_bot_config(instance_id: str = Depends(get_instance_access)):
     config = await db.bot_config.find_one({"instance_id": instance_id}, {"_id": 0})
     if not config:
-        return {}
+        return {"ticket_agent_available": ticketagent.available()}
+    config["ticket_agent_available"] = ticketagent.available()
     # Never return the raw API key — send a boolean so the UI knows one is set
     if config.get("api_key"):
         config["api_key_set"] = True
@@ -3484,6 +3488,12 @@ async def update_bot_config(body: BotConfigUpdate, instance_id: str = Depends(ge
         elif isinstance(update_data["kb_focus"], bool) or not isinstance(update_data["kb_focus"], int) \
                 or not 0 <= update_data["kb_focus"] <= 100:
             raise HTTPException(status_code=400, detail="Invalid Knowledge Base Focus. Allowed: default, or 0-100")
+    if "zendesk_ticket_engine" in update_data:
+        engine = update_data["zendesk_ticket_engine"]
+        if engine not in ticketagent.ENGINES:
+            raise HTTPException(status_code=400, detail="Invalid Zendesk ticket analysis. Allowed: builtin, external")
+        if engine == ticketagent.ENGINE_EXTERNAL and not ticketagent.available():
+            raise HTTPException(status_code=400, detail="The Ticket Analysis Agent isn't configured on this server")
     if "model" in update_data:
         update_data["model"] = _current_model_id(update_data["model"])
     if "model" in update_data and update_data["model"] not in ALLOWED_MODELS:
@@ -5251,13 +5261,15 @@ async def _zendesk_ticket_history(instance_id: str, ticket_id: int) -> list[dict
     cursor = None
     seen_cursors = set()
     while True:
-        params = {"page[size]": 100, "sort": "created_at"}
+        # include=users sideloads each author's role (end-user, agent or admin).
+        params = {"page[size]": 100, "sort": "created_at", "include": "users"}
         if cursor:
             params["page[after]"] = cursor
         data = await _zendesk_request(instance_id, f"tickets/{ticket_id}/comments.json", params=params)
         comments = data.get("comments")
         if not isinstance(comments, list):
             raise HTTPException(502, "Zendesk returned an unexpected ticket history")
+        roles = {user.get("id"): user.get("role") for user in data.get("users") or [] if isinstance(user, dict)}
         for comment in comments:
             history.append({
                 "id": comment["id"],
@@ -5266,6 +5278,7 @@ async def _zendesk_ticket_history(instance_id: str, ticket_id: int) -> list[dict
                 "public": comment.get("public") is True,
                 "body": comment.get("plain_body") or comment.get("body") or "",
                 "attachments": [item["file_name"] for item in comment.get("attachments", []) if item.get("file_name")],
+                "role": roles.get(comment.get("author_id")),
             })
         meta = data.get("meta") or {}
         if not meta.get("has_more"):
@@ -5615,6 +5628,12 @@ async def zendesk_ticket_summary(ticket_id: int, instance_id: str = Depends(get_
     ) or (ticket.get("description") or "")
     if not text.strip():
         return {"summary": "This ticket has no conversation text to summarize.", "partial": False}
+    config = await db.bot_config.find_one({"instance_id": instance_id}) or {}
+    if ticketagent.uses_agent(config):  # spec 027: the whole thread, read once by the external agent
+        result = await _ticket_agent_analysis(instance_id, ticket, history, config)
+        return {"summary": (result.get("summary") or "").strip(), "partial": False, "solution": "",
+                "requester_comment_id": _zendesk_requester_comment(ticket, history),
+                "engine": ticketagent.ENGINE_EXTERNAL}
 
     partial = len(text) > 48000
     if partial:
@@ -5629,7 +5648,6 @@ async def zendesk_ticket_summary(ticket_id: int, instance_id: str = Depends(get_
         "that limit proposed fixes to knowledge base articles do not apply to it."
         if include_solution else "Return only the concise summary as plain text."
     )
-    config = await db.bot_config.find_one({"instance_id": instance_id}) or {}
     session_id = f"zendesk-summary-{uuid.uuid4()}"
     try:
         summary = await call_claude(
@@ -5767,12 +5785,44 @@ async def zendesk_kb_entries(q: str = Query("", max_length=300), instance_id: st
     return {"entries": list(entries.values())}
 
 
+_ticket_agent_cache = ticketagent.AnalysisCache()
+
+
+async def _ticket_agent_analysis(instance_id: str, ticket: dict, history: list[dict], config: dict) -> dict:
+    """Spec 027: one external agent run per ticket thread state and settings, shared by the
+    summary and the draft. Claude usage is logged like built-in Zendesk calls."""
+    model = _current_model_id(config.get("model"))
+    api_key = config.get("api_key") or os.environ.get("ANTHROPIC_API_KEY") or os.environ.get("CLAUDE_API_KEY", "")
+    payload = ticketagent.build_payload(
+        instance_id, ticket, history, config, await _zendesk_linked_source_ids(instance_id, ticket["id"]),
+        api_key, model if model in ALLOWED_MODELS else None)
+    try:
+        result, fresh = await _ticket_agent_cache.get_or_run(
+            ticketagent.cache_key(payload), lambda: ticketagent.analyze(payload))
+    except ticketagent.TicketAgentError as e:
+        logger.error(f"ticket agent failed instance={instance_id} ticket={ticket.get('id')}: {e}")
+        raise HTTPException(502, str(e)) from e
+    if fresh:
+        in_tok, out_tok = ticketagent.usage(result)
+        await _log_llm_usage(instance_id, f"ticket-agent-{result.get('run_id')}", "zendesk",
+                             result.get("model") or payload.get("model"), payload.get("model") or result.get("model"),
+                             True, 0, False, None, in_tok, out_tok)
+    return result
+
+
 @api_router.post("/zendesk/tickets/{ticket_id}/draft")
 async def zendesk_draft_note(ticket_id: int, instance_id: str = Depends(get_instance_access)):
     ticket = await _zendesk_ticket_request(instance_id, ticket_id)
     subject = ticket.get("subject") or ""
     description = ticket.get("description") or ""
     history = await _zendesk_ticket_history(instance_id, ticket_id)
+    agent_config = await db.bot_config.find_one({"instance_id": instance_id}) or {}
+    if ticketagent.uses_agent(agent_config):  # spec 027: same run as the summary for this thread
+        result = await _ticket_agent_analysis(instance_id, ticket, history, agent_config)
+        solution = result.get("solution") or {}
+        return {"draft": ticketagent.draft_text(result), "evidence": ticketagent.evidence_view(result),
+                "engine": ticketagent.ENGINE_EXTERNAL, "status": solution.get("status"),
+                "reason": solution.get("reason") or ""}
     requester_id = ticket.get("requester_id")
     requester_updates = [
         comment["body"] for comment in history
