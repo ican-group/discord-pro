@@ -1062,6 +1062,9 @@ _KB_TICKET_SOLUTION_SQL = (
 # Suggested-reply evidence groups, highest priority first.
 KB_DRAFT_GROUPS = ("knowledge", "ticket_solutions", "urls", "documents")
 _ZENDESK_SOLUTION_SEPARATOR = "\n\nReviewed solution:\n"
+# A saved solution's issue text: the reviewed AI summary (spec 028) or, for entries saved without
+# one, the ticket description. Each with the length sent alongside the reviewed solution.
+_ZENDESK_SOLUTION_ISSUE_PREFIXES = (("Ticket summary:\n", 2000), ("Ticket description:\n", 1000))
 _KB_GROUP_FILTERS = {
     "knowledge": f"AND s.type IN ('faq', 'tech_note') AND NOT {_KB_TICKET_SOLUTION_SQL}",
     "ticket_solutions": f"AND {_KB_TICKET_SOLUTION_SQL}",
@@ -1218,11 +1221,12 @@ async def _zendesk_pair_solution_evidence(instance_id: str, ranked: list[dict]) 
         )
     pairs = {}
     for source in sources:
-        description, separator, solution = source["content"].partition(_ZENDESK_SOLUTION_SEPARATOR)
-        if separator and description.startswith("Ticket description:\n"):
-            description = description[:1000] + ("…" if len(description) > 1000 else "")
+        issue, separator, solution = source["content"].partition(_ZENDESK_SOLUTION_SEPARATOR)
+        limit = next((n for prefix, n in _ZENDESK_SOLUTION_ISSUE_PREFIXES if issue.startswith(prefix)), None)
+        if separator and limit:
+            issue = issue[:limit] + ("…" if len(issue) > limit else "")
             solution = solution[:2200] + ("…" if len(solution) > 2200 else "")
-            pairs[source["id"]] = f"{description}{separator}{solution}"
+            pairs[source["id"]] = f"{issue}{separator}{solution}"
     evidence = []
     seen = set()
     for row in ranked:
@@ -5038,6 +5042,9 @@ class ZendeskQueueTickets(BaseModel):
 
 class ZendeskSolution(BaseModel):
     solution: str
+    # The reviewed AI ticket summary (spec 028). Saved as the entry's issue text; blank falls back
+    # to the ticket description.
+    summary: str = ""
 
 
 async def _zendesk_request(
@@ -5557,6 +5564,9 @@ async def zendesk_add_solution_to_kb(
     solution = body.solution.strip()
     if not solution or len(solution) > 30000:
         raise HTTPException(422, "Enter a reviewed solution between 1 and 30,000 characters")
+    summary = body.summary.strip()
+    if len(summary) > 20000:
+        raise HTTPException(422, "Keep the ticket summary under 20,000 characters")
     # One Knowledge Base entry per ticket: reuse the one "Save to Knowledge Base" created, if any,
     # so the two save paths update the same entry instead of adding duplicates.
     kb_url = await _zendesk_kb_url(instance_id, ticket_id)
@@ -5566,13 +5576,15 @@ async def zendesk_add_solution_to_kb(
     ])))
     now = datetime.now(timezone.utc).isoformat()
     existing = await _pg_fetch_source(source_id, instance_id)
-    description = (ticket.get("description") or "").strip()
-    description = description.replace(_ZENDESK_SOLUTION_SEPARATOR, "\n\nReviewed solution: ")
+    # The reviewed summary describes the issue; without one, the ticket description does.
+    issue = (f"Ticket summary:\n{summary}" if summary
+             else f"Ticket description:\n{(ticket.get('description') or '').strip()}")
+    issue = issue.replace(_ZENDESK_SOLUTION_SEPARATOR, "\n\nReviewed solution: ")
     doc = {
         "id": source_id, "instance_id": instance_id, "type": "faq",
         "title": _EMAIL_RE.sub("[email]", (ticket.get("subject") or "").strip())[:150]
                  or f"Zendesk ticket #{ticket_id} solution",
-        "content": _EMAIL_RE.sub("[email]", f"Ticket description:\n{description}{_ZENDESK_SOLUTION_SEPARATOR}{solution}"),
+        "content": _EMAIL_RE.sub("[email]", f"{issue}{_ZENDESK_SOLUTION_SEPARATOR}{solution}"),
         "tags": ["zendesk", f"zendesk-ticket-{ticket_id}", "zendesk-reviewed-solution"], "priority": 0,
         "url": kb_url, "canonical_url": kb_url,
         "is_active": existing["is_active"] if existing else True,
@@ -5850,9 +5862,10 @@ async def zendesk_draft_note(ticket_id: int, instance_id: str = Depends(get_inst
             "1. workspace_knowledge (the workspace's FAQs and Tech Notes), 2. ticket_solutions "
             "(reviewed solutions saved from Zendesk tickets), 3. web_pages (scraped web pages), "
             "4. documents (uploaded documents). Use only evidence that is relevant to this ticket. "
-            "For a saved ticket solution, compare its description with the current issue first. "
-            "When they match, use its reviewed solution as guidance. Ticket descriptions report issues, "
-            "so do not treat their wording as a fix. "
+            "For a saved ticket solution, compare its ticket summary or description with the current "
+            "issue first. When they match, use its reviewed solution as guidance. The summary or "
+            "description explains the past issue (a summary may also mention steps tried); only the "
+            "reviewed solution is the fix. "
             "When relevant sources disagree, follow the highest-priority group and mention the "
             "conflict briefly. Use relevant lower-priority evidence to fill gaps the higher groups "
             "don't cover. When a step rests only on a past ticket, a web page or a document, say "

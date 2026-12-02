@@ -32,6 +32,9 @@ function ZendeskTicketHistory({ instanceId, ticket, canPostNotes, onSummaryPoste
   const [solutionMessage, setSolutionMessage] = useState("");
   const [solutionError, setSolutionError] = useState("");
   const solutionEdited = useRef(false);
+  // The AI summary as it will be saved with the solution (spec 028); agents can edit it first.
+  const [kbSummary, setKbSummary] = useState("");
+  const kbSummaryEdited = useRef(false);
   const solved = SOLVED_STATUSES.includes(ticket.status);
   const canSaveSolution = SOLUTION_STATUSES.includes(ticket.status);
 
@@ -47,6 +50,7 @@ function ZendeskTicketHistory({ instanceId, ticket, canPostNotes, onSummaryPoste
         if (!controller.signal.aborted) {
           setSummary(result);
           if (!solutionEdited.current) setSolution(result.solution || "");
+          if (!kbSummaryEdited.current) setKbSummary(result.summary || "");
         }
       }).catch((error) => {
         if (!controller.signal.aborted) setSummaryError(
@@ -92,10 +96,11 @@ function ZendeskTicketHistory({ instanceId, ticket, canPostNotes, onSummaryPoste
     setSolutionMessage("");
     setSolutionError("");
     try {
-      await api.post(`/zendesk/tickets/${ticket.id}/knowledge-source`, { solution }, {
+      await api.post(`/zendesk/tickets/${ticket.id}/knowledge-source`, { solution, summary: kbSummary }, {
         headers: { "X-Instance-ID": instanceId },
       });
-      setSolutionMessage("Reviewed solution saved to the Knowledge Base.");
+      setSolutionMessage(kbSummary.trim() ? "Summary and solution saved to the Knowledge Base."
+        : "Solution saved to the Knowledge Base with the ticket description.");
       onSavedToKb?.(ticket.id);
     } catch (error) {
       const detail = error.response?.data?.detail;
@@ -154,7 +159,19 @@ function ZendeskTicketHistory({ instanceId, ticket, canPostNotes, onSummaryPoste
       {canSaveSolution && (
         <section style={{ ...T.card, marginBottom: 20 }}>
           <h4 style={T.sectionTitle}>Solution</h4>
-          <label style={T.label}>Review or enter a reusable solution. The ticket description and solution will be saved together.
+          <p style={T.sectionSub}>The summary and solution are saved together as one Knowledge Base entry and
+            indexed for search. Remove customer names and account details before saving.</p>
+          <label style={T.label}>AI summary to save
+            <textarea style={T.textarea} rows={6} value={kbSummary} disabled={savingSolution}
+              placeholder={summary || summaryError ? "No summary: the ticket description will be saved instead."
+                : "Waiting for the AI summary…"}
+              onChange={(event) => {
+                kbSummaryEdited.current = true;
+                setKbSummary(event.target.value);
+                setSolutionMessage("");
+              }} />
+          </label>
+          <label style={T.label}>Solution
             <textarea style={T.textarea} rows={6} value={solution} disabled={savingSolution}
               onChange={(event) => {
                 solutionEdited.current = true;
@@ -162,7 +179,8 @@ function ZendeskTicketHistory({ instanceId, ticket, canPostNotes, onSummaryPoste
                 setSolutionMessage("");
               }} />
           </label>
-          <button type="button" style={T.btnPrimary} disabled={savingSolution || !solution.trim()}
+          <button type="button" style={T.btnPrimary}
+            disabled={savingSolution || !solution.trim() || (!summary && !summaryError)}
             onClick={saveSolution}>
             {savingSolution ? "Saving solution…" : "Add to KB"}
           </button>
