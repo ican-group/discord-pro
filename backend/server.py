@@ -32,6 +32,7 @@ import embed_loader
 import api_integrations as apiint
 import agent_connection as agentconn
 import ticket_agent_connection as ticketagent
+import discord_draft_agent_connection as draftagent
 import api_routing as apiroute
 from collections import deque
 
@@ -288,6 +289,11 @@ class DiscordConfigUpdate(BaseModel):
     handoff_cooldown_minutes: Optional[int] = None  # minutes before bot re-engages after staff reply
     handoff_followup_message: Optional[str] = None  # message bot sends when re-engaging
     passive_mode: Optional[bool] = None        # if True, only reply when bot can answer from KB (skip small-talk)
+    # Discord Draft Agent (DISCORD_DRAFT_AGENT_URL): drafts posted to a staff review channel.
+    draft_agent_enabled: Optional[bool] = None
+    draft_agent_review_channel_id: Optional[str] = None
+    draft_agent_channel_ids: Optional[List[str]] = None  # empty = monitored_channel_ids
+    draft_agent_model: Optional[str] = None
 
 
 # ==================== JWT AUTH HELPERS ====================
@@ -1693,6 +1699,8 @@ async def save_conversation(session_id: str, user_message: str, bot_response: st
 _shared_discord_client = None
 _shared_discord_task = None
 _handoff_channels: Dict[str, datetime] = {}  # {channel_id: last_staff_timestamp}
+# Discord Draft Agent: drafts for staff review, run in the background (see discord_draft_agent_connection.py).
+_draft_dispatcher = draftagent.DraftDispatcher()
 
 
 async def _resolve_instance_for_guild(guild_id: str) -> Optional[str]:
@@ -1911,6 +1919,13 @@ async def start_shared_discord_bot(token: str):
                                 logger.warning(f"[ROLE CHECK] Member fetch failed ({member_resp.status}): {body}")
                 except Exception as e:
                     logger.warning(f"[ROLE CHECK] Exception: {e}")
+            if draftagent.should_draft(message, live_cfg, is_staff):
+                async def _post_draft_review(review_channel_id: str, chunks: list):
+                    ch = _shared_discord_client.get_channel(int(review_channel_id)) \
+                        or await _shared_discord_client.fetch_channel(int(review_channel_id))
+                    for chunk in chunks:
+                        await ch.send(chunk)
+                _draft_dispatcher.submit(message, instance_id, live_cfg, _post_draft_review)
             if is_staff and not is_dm:
                 _handoff_channels[channel_id] = datetime.now(timezone.utc)
                 logger.info(f"Human takeover: '{message.author.name}' has role '{staff_role_name}' in channel {channel_id}")
