@@ -1,0 +1,348 @@
+import { useEffect, useState } from "react";
+import { Link } from "react-router-dom";
+import { useAuth } from "@/context/AuthContext";
+import api from "@/utils/api";
+import { T } from "@/theme";
+
+// Drafts from the Discord Draft Agent wait here for review, like Zendesk tickets. Nothing reaches
+// Discord until a reviewer posts it; then BridgeBot replies to the member's message.
+const LISTS = [
+  { state: "pending", label: "Pending" },
+  { state: "posted", label: "Posted" },
+  { state: "dismissed", label: "Dismissed" },
+];
+const statusStyles = {
+  draft: { color: "#bbf7d0", borderColor: "#22c55e", label: "Draft ready" },
+  needs_review: { color: "#fecaca", borderColor: "#ef4444", label: "Needs agent review" },
+};
+const ROLE_LABELS = { user: "Member", staff: "Staff", bot: "Bot" };
+const KB_KIND_LABELS = { faq: "FAQ", tech_note: "Tech Note", url: "Web page", document: "Document" };
+const MAX_CHARS = 3980;
+const REFRESH_MS = 30000;
+const tagStyle = { display: "inline-block", marginTop: 4, marginRight: 6, padding: "1px 6px", fontSize: 11, borderRadius: 4 };
+const staffTagStyle = { ...tagStyle, color: "#fde68a", border: "1px solid #f59e0b" };
+const kindTagStyle = { ...tagStyle, marginTop: 0, color: "#c4b5fd", border: "1px solid #8b5cf6" };
+
+function detail(error, fallback) {
+  const value = error?.response?.data?.detail;
+  return typeof value === "string" ? value : fallback;
+}
+
+function when(iso) {
+  return iso ? new Date(iso).toLocaleString() : "";
+}
+
+function short(value) {
+  return value && value.length > 26 ? `${value.slice(0, 14)}…${value.slice(-8)}` : value;
+}
+
+function StatusTag({ status }) {
+  const style = statusStyles[status];
+  return style ? <span style={{ ...tagStyle, color: style.color, border: `1px solid ${style.borderColor}` }}>{style.label}</span> : null;
+}
+
+function Sources({ draft }) {
+  const kb = draft.kb_sources || [];
+  const live = draft.live_sources || [];
+  return (
+    <section aria-label="Sources" style={{ ...T.card, marginBottom: 16, padding: 12 }}>
+      <h4 style={T.sectionTitle}>Sources</h4>
+      <p style={T.sectionSub}>Knowledge Base guidance explains how things work; live data is what the chain shows right now.</p>
+      <p style={{ ...T.sectionSub, marginTop: 8 }}>Knowledge Base</p>
+      {kb.length === 0 && <p style={T.sectionSub}>None found.</p>}
+      <ul style={{ display: "grid", gap: 6, paddingLeft: 0, listStyle: "none" }}>
+        {kb.map((entry) => (
+          <li key={entry.ref}>
+            <details>
+              <summary style={{ cursor: "pointer", overflowWrap: "anywhere" }}>
+                <span style={kindTagStyle}>{entry.ref} · {KB_KIND_LABELS[entry.kind] || entry.kind}</span>
+                {entry.title || "Untitled entry"}
+              </summary>
+              <p style={{ ...T.sectionSub, whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{entry.excerpt}</p>
+              {entry.url && <a href={entry.url} target="_blank" rel="noopener noreferrer" style={T.sectionSub}>{entry.url}</a>}
+            </details>
+          </li>
+        ))}
+      </ul>
+      <p style={{ ...T.sectionSub, marginTop: 8 }}>Live chain data</p>
+      {live.length === 0 && <p style={T.sectionSub}>No lookups.</p>}
+      <ul style={{ display: "grid", gap: 6, paddingLeft: 0, listStyle: "none" }}>
+        {live.map((lookup) => (
+          <li key={lookup.ref} style={{ overflowWrap: "anywhere" }}>
+            <span style={kindTagStyle}>{lookup.ref} · {(lookup.intent || "").replaceAll("_", " ")}</span>
+            <code title={lookup.value}>{short(lookup.value)}</code>
+            <p style={{ ...T.sectionSub, whiteSpace: "pre-wrap" }}>{lookup.reply}</p>
+          </li>
+        ))}
+      </ul>
+      {draft.claims?.length > 0 && (
+        <>
+          <p style={{ ...T.sectionSub, marginTop: 8 }}>What each statement in the draft rests on</p>
+          <ul style={{ display: "grid", gap: 4, paddingLeft: 16 }}>
+            {draft.claims.map((claim, index) => {
+              const refs = [...(claim.kb || []), ...(claim.live || [])];
+              return (
+                <li key={index} style={{ overflowWrap: "anywhere" }}>
+                  {claim.claim} <span style={refs.length ? T.sectionSub : staffTagStyle}>{refs.length ? refs.join(", ") : "no source"}</span>
+                </li>
+              );
+            })}
+          </ul>
+        </>
+      )}
+    </section>
+  );
+}
+
+function DraftDetail({ instanceId, draftId, onChanged }) {
+  const [draft, setDraft] = useState(null);
+  const [reply, setReply] = useState("");
+  const [dismissReason, setDismissReason] = useState("");
+  const [busy, setBusy] = useState("");
+  const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
+  const options = { headers: { "X-Instance-ID": instanceId } };
+
+  function show(data) {
+    setDraft(data);
+    setReply(data.state === "posted" ? data.posted_text || "" : data.draft_reply || "");
+  }
+
+  useEffect(() => {
+    const controller = new AbortController();
+    setDraft(null);
+    setError("");
+    setNotice("");
+    api.get(`/discord/drafts/${encodeURIComponent(draftId)}`, {
+      headers: { "X-Instance-ID": instanceId }, signal: controller.signal,
+    }).then(({ data }) => show(data)).catch((requestError) => {
+      if (!controller.signal.aborted) setError(detail(requestError, "Couldn’t load this draft."));
+    });
+    return () => controller.abort();
+  }, [instanceId, draftId]);
+
+  async function act(name, path, body, message) {
+    setBusy(name);
+    setError("");
+    setNotice("");
+    try {
+      const { data } = await api.post(`/discord/drafts/${encodeURIComponent(draftId)}/${path}`, body, options);
+      show(data);
+      setNotice(message);
+      onChanged(data);
+    } catch (requestError) {
+      setError(detail(requestError, "The request failed."));
+    } finally {
+      setBusy("");
+    }
+  }
+
+  if (error && !draft) return <p role="alert">{error}</p>;
+  if (!draft) return <p role="status">Loading draft…</p>;
+  const pending = draft.state === "pending" || draft.state === "posting";
+  const channel = draft.channel_name ? `#${draft.channel_name}` : "the channel";
+
+  return (
+    <div>
+      <h3 style={T.sectionTitle}>{channel} · {draft.trigger?.author_name || "Member"}</h3>
+      <p style={T.sectionSub}>
+        {when(draft.trigger?.created_at || draft.created_at)}
+        {draft.jump_url && <> · <a href={draft.jump_url} target="_blank" rel="noopener noreferrer">Open in Discord</a></>}
+      </p>
+      <StatusTag status={draft.agent_status} />
+      {draft.staff_replied_at && pending && (
+        <span style={staffTagStyle}>Staff replied in Discord at {when(draft.staff_replied_at)}: check it isn’t already answered</span>
+      )}
+
+      <h4 style={{ ...T.sectionTitle, marginTop: 16 }}>Conversation</h4>
+      {draft.excluded_count > 0 && (
+        <p style={T.sectionSub}>{draft.excluded_count} unrelated message{draft.excluded_count === 1 ? "" : "s"} in the channel left out.</p>
+      )}
+      <ol style={{ display: "grid", gap: 8, padding: 0, listStyle: "none", maxHeight: "40vh", overflowY: "auto" }}>
+        {(draft.conversation || []).map((message) => (
+          <li key={message.id} style={{ ...T.card, padding: 10, borderColor: message.is_trigger ? "#7eb8ff" : undefined }}>
+            <p style={T.sectionSub}>
+              {message.author_name} · {ROLE_LABELS[message.role] || message.role}
+              {message.created_at && ` · ${when(message.created_at)}`}
+              {message.is_trigger && " · question to answer"}
+            </p>
+            <p style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{message.content}</p>
+          </li>
+        ))}
+      </ol>
+
+      <section aria-label="AI summary" style={{
+        ...T.card, marginTop: 16, marginBottom: 16, background: "#14263d",
+        borderColor: "#365b86", borderLeft: "4px solid #7eb8ff", color: "#e4efff",
+      }}>
+        <h4 style={{ ...T.sectionTitle, color: "#a9d0ff" }}>AI summary</h4>
+        <p style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{draft.summary || "No summary."}</p>
+        {draft.unresolved_question && <p><strong>Open question:</strong> {draft.unresolved_question}</p>}
+        {draft.reason && <p style={T.sectionSub}>{draft.reason}</p>}
+        {draft.regenerate_note && <p style={T.sectionSub}>{draft.regenerate_note}</p>}
+      </section>
+
+      <Sources draft={draft} />
+
+      {pending && (
+        <form onSubmit={(event) => { event.preventDefault(); act("post", "post", { text: reply }, `Reply posted in ${channel}.`); }}
+          style={{ display: "grid", gap: 12 }}>
+          {draft.agent_status === "needs_review" && (
+            <p style={T.sectionSub}>The agent couldn’t back an answer with the Knowledge Base or live data. Write a reply yourself, or dismiss.</p>
+          )}
+          <label style={T.label}>Reply
+            <textarea style={T.textarea} rows={8} value={reply} maxLength={MAX_CHARS} disabled={!!busy}
+              onChange={(event) => setReply(event.target.value)} />
+          </label>
+          <p style={T.sectionSub}>{reply.length}/{MAX_CHARS} · Posted as BridgeBot, as a reply to {draft.trigger?.author_name || "the member"}’s message.</p>
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+            <button type="submit" style={T.btnPrimary} disabled={!!busy || !reply.trim()}>
+              {busy === "post" ? "Posting…" : `Post reply in ${channel}`}
+            </button>
+            <button type="button" style={T.btnSecondary} disabled={!!busy}
+              onClick={() => act("regenerate", "regenerate", null, "Draft regenerated from the latest conversation.")}>
+              {busy === "regenerate" ? "Regenerating… (up to a minute)" : "Regenerate draft"}
+            </button>
+          </div>
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+            <input style={{ ...T.input, flex: "1 1 200px" }} value={dismissReason} maxLength={300} disabled={!!busy}
+              aria-label="Reason for dismissing (optional)" placeholder="Reason for dismissing (optional)"
+              onChange={(event) => setDismissReason(event.target.value)} />
+            <button type="button" style={T.btnSecondary} disabled={!!busy}
+              onClick={() => act("dismiss", "dismiss", { reason: dismissReason }, "Draft dismissed. Nothing was posted.")}>
+              {busy === "dismiss" ? "Dismissing…" : "Dismiss"}
+            </button>
+          </div>
+        </form>
+      )}
+
+      {draft.state === "posted" && (
+        <section style={{ ...T.card, padding: 12 }}>
+          <h4 style={T.sectionTitle}>Posted reply</h4>
+          <p style={T.sectionSub}>Posted by {draft.posted_by} on {when(draft.posted_at)}{draft.edited ? " · edited before posting" : ""}</p>
+          <p style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{draft.posted_text}</p>
+        </section>
+      )}
+
+      {draft.state === "dismissed" && (
+        <section style={{ ...T.card, padding: 12 }}>
+          <p>Dismissed by {draft.dismissed_by} on {when(draft.dismissed_at)}.{draft.dismiss_reason && ` ${draft.dismiss_reason}`}</p>
+          <button type="button" style={T.btnSecondary} disabled={!!busy}
+            onClick={() => act("restore", "restore", null, "Draft restored to Pending.")}>
+            {busy === "restore" ? "Restoring…" : "Restore to Pending"}
+          </button>
+        </section>
+      )}
+      {notice && <p role="status">{notice}</p>}
+      {error && <p role="alert">{error}</p>}
+    </div>
+  );
+}
+
+function DraftQueue({ instanceId }) {
+  const [listState, setListState] = useState("pending");
+  const [data, setData] = useState(null);
+  const [error, setError] = useState("");
+  const [refresh, setRefresh] = useState(0);
+  const [selected, setSelected] = useState("");
+
+  useEffect(() => {
+    const controller = new AbortController();
+    setError("");
+    api.get("/discord/drafts", {
+      headers: { "X-Instance-ID": instanceId }, params: { state: listState }, signal: controller.signal,
+    }).then(({ data: result }) => setData(result)).catch((requestError) => {
+      if (!controller.signal.aborted) setError(detail(requestError, "Couldn’t load drafts."));
+    });
+    return () => controller.abort();
+  }, [instanceId, listState, refresh]);
+
+  useEffect(() => {
+    if (listState !== "pending") return undefined;
+    const timer = setInterval(() => setRefresh((value) => value + 1), REFRESH_MS);
+    return () => clearInterval(timer);
+  }, [listState]);
+
+  function changeList(state) {
+    if (state === listState) return;
+    setData(null);
+    setListState(state);
+  }
+
+  function changed() {
+    setRefresh((value) => value + 1);  // the draft may have left this list
+  }
+
+  const drafts = data?.drafts || [];
+  return (
+    <>
+      {data && !data.agent_configured && (
+        <p role="alert" style={{ ...T.card, marginBottom: 16 }}>
+          The Discord Draft Agent isn’t configured on this server (DISCORD_DRAFT_AGENT_URL).
+        </p>
+      )}
+      {data && data.agent_configured && !data.enabled && (
+        <p style={{ ...T.card, marginBottom: 16 }}>
+          Drafting is off for this workspace. Turn on <strong>Draft Agent</strong> in <Link to="/admin/discord">Discord Channel</Link> settings.
+        </p>
+      )}
+      <div className="grid items-start gap-5 min-[950px]:grid-cols-[minmax(0,5fr)_minmax(0,7fr)]">
+        <section style={{ ...T.card, minWidth: 0 }}>
+          <h2 style={T.sectionTitle}>Drafts</h2>
+          <div role="group" aria-label="Draft list" style={{ display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 12 }}>
+            {LISTS.map(({ state, label }) => (
+              <button key={state} type="button" aria-pressed={listState === state}
+                style={listState === state ? T.btnPrimary : T.btnSecondary} onClick={() => changeList(state)}>
+                {label}{data?.counts?.[state] ? ` (${data.counts[state]})` : ""}
+              </button>
+            ))}
+            <button type="button" style={T.btnSecondary} onClick={changed}>Refresh</button>
+          </div>
+          {error && <p role="alert">{error}</p>}
+          {!data && !error && <p role="status">Loading drafts…</p>}
+          {data && drafts.length === 0 && (
+            <p style={T.sectionSub}>{listState === "pending" ? "No drafts waiting for review." : `No ${listState} drafts.`}</p>
+          )}
+          <ul style={{ display: "grid", gap: 8, paddingLeft: 0, listStyle: "none" }}>
+            {drafts.map((item) => {
+              const style = statusStyles[item.agent_status];
+              return (
+                <li key={item.id}>
+                  <button type="button" aria-current={selected === item.id}
+                    style={{ ...T.btnSecondary, width: "100%", textAlign: "left", color: style?.color, borderColor: selected === item.id ? "#7eb8ff" : style?.borderColor }}
+                    onClick={() => setSelected(item.id)}>
+                    <span style={{ display: "block", fontSize: 11 }}>
+                      {item.channel_name ? `#${item.channel_name}` : ""} · {item.author_name} · {when(item.created_at)}
+                    </span>
+                    <span style={{ display: "block", overflowWrap: "anywhere" }}>{item.trigger_preview || "(no text)"}</span>
+                    {style && <span style={{ display: "block", fontSize: 11 }}>{style.label}</span>}
+                    {item.staff_replied_at && listState === "pending" && <span style={staffTagStyle}>Staff replied in Discord</span>}
+                    {item.dismiss_reason && <span style={{ display: "block", fontSize: 11 }}>{item.dismiss_reason}</span>}
+                  </button>
+                </li>
+              );
+            })}
+          </ul>
+        </section>
+        <section aria-label="Selected draft" style={{ ...T.card, minWidth: 0 }}>
+          {!selected && <p style={T.sectionSub}>Select a draft to review the conversation and reply.</p>}
+          {selected && <DraftDetail key={selected} instanceId={instanceId} draftId={selected} onChanged={changed} />}
+        </section>
+      </div>
+    </>
+  );
+}
+
+export default function DiscordDrafts() {
+  const { selectedInstance } = useAuth();
+  return (
+    <div>
+      <h1 style={T.h1}>Discord Drafts</h1>
+      <p style={{ ...T.sectionSub, marginBottom: 20 }}>
+        Replies the Draft Agent prepared for member questions in Discord, checked against the Knowledge Base and live chain
+        data. Nothing is sent until you post it.
+      </p>
+      {selectedInstance && <DraftQueue key={selectedInstance.id} instanceId={selectedInstance.id} />}
+    </div>
+  );
+}

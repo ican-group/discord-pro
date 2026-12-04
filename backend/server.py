@@ -32,6 +32,7 @@ import embed_loader
 import api_integrations as apiint
 import agent_connection as agentconn
 import ticket_agent_connection as ticketagent
+import discord_draft_agent_connection as draftagent
 import api_routing as apiroute
 from collections import deque
 
@@ -288,6 +289,11 @@ class DiscordConfigUpdate(BaseModel):
     handoff_cooldown_minutes: Optional[int] = None  # minutes before bot re-engages after staff reply
     handoff_followup_message: Optional[str] = None  # message bot sends when re-engaging
     passive_mode: Optional[bool] = None        # if True, only reply when bot can answer from KB (skip small-talk)
+    # Discord Draft Agent (DISCORD_DRAFT_AGENT_URL): drafts reviewed on the Discord Drafts page.
+    draft_agent_enabled: Optional[bool] = None
+    draft_agent_channel_ids: Optional[List[str]] = None  # empty = monitored_channel_ids
+    draft_agent_model: Optional[str] = None
+    draft_agent_hold_replies: Optional[bool] = None  # no auto-reply to drafted messages: staff review first
 
 
 # ==================== JWT AUTH HELPERS ====================
@@ -1693,6 +1699,10 @@ async def save_conversation(session_id: str, user_message: str, bot_response: st
 _shared_discord_client = None
 _shared_discord_task = None
 _handoff_channels: Dict[str, datetime] = {}  # {channel_id: last_staff_timestamp}
+# Discord Draft Agent: drafts run in the background and wait for staff review on the Discord Drafts page
+# (see discord_draft_agent_connection.py).
+_draft_dispatcher = draftagent.DraftDispatcher()
+_draft_store = draftagent.DraftStore(db[draftagent.DRAFTS_COLLECTION])
 
 
 async def _resolve_instance_for_guild(guild_id: str) -> Optional[str]:
@@ -1911,6 +1921,20 @@ async def start_shared_discord_bot(token: str):
                                 logger.warning(f"[ROLE CHECK] Member fetch failed ({member_resp.status}): {body}")
                 except Exception as e:
                     logger.warning(f"[ROLE CHECK] Exception: {e}")
+            if draftagent.should_draft(message, live_cfg, is_staff):
+                async def _save_draft(result, trigger, _instance_id=instance_id):
+                    await _draft_store.save(_instance_id, result,
+                                            guild_id=str(trigger.guild.id) if trigger.guild else None,
+                                            jump_url=getattr(trigger, "jump_url", "") or "")
+                _draft_dispatcher.submit(message, instance_id, live_cfg, _save_draft)
+                if draftagent.hold_replies(live_cfg):
+                    logger.info(f"[draft-agent] holding bot reply for review: message {message.id} in channel {channel_id}")
+                    return
+            elif is_staff and not is_dm and live_cfg.get(draftagent.ENABLED_FIELD):
+                try:  # staff spoke here: flag this channel's pending drafts (they may be answered already)
+                    await _draft_store.note_staff_reply(instance_id, channel_id)
+                except Exception as e:
+                    logger.warning(f"[draft-agent] couldn't flag staff reply: {e}")
             if is_staff and not is_dm:
                 _handoff_channels[channel_id] = datetime.now(timezone.utc)
                 logger.info(f"Human takeover: '{message.author.name}' has role '{staff_role_name}' in channel {channel_id}")
@@ -5917,6 +5941,138 @@ async def zendesk_post_note(
         raise HTTPException(422, "The formatted note must fit within 65,535 bytes")
     await _zendesk_ticket_request(instance_id, ticket_id, html_note)
     return {"posted": True}
+
+
+# ── Discord Draft Agent review (Discord Drafts page) ── Drafts are stored in BridgeBot. Posting sends the
+# reviewed reply to Discord as BridgeBot, as a reply to the member's message; nothing is sent until then.
+
+class DiscordDraftPost(BaseModel):
+    text: str
+
+
+class DiscordDraftDismiss(BaseModel):
+    reason: Optional[str] = ""
+
+
+DISCORD_DRAFT_MAX_CHARS = 3980  # two Discord messages
+
+
+def _draft_reviewer(user: dict) -> str:
+    return user.get("username") or user.get("email") or user.get("id") or "staff"
+
+
+async def _discord_draft_or_404(instance_id: str, draft_id: str) -> dict:
+    doc = await _draft_store.get(instance_id, draft_id)
+    if not doc:
+        raise HTTPException(404, "Draft not found")
+    return doc
+
+
+async def _discord_draft_channel(doc: dict):
+    client = _shared_discord_client
+    if not client or not client.is_ready():
+        raise HTTPException(503, "The Discord bot isn't connected right now. Try again in a moment.")
+    channel_id = int(doc["channel_id"])
+    return client.get_channel(channel_id) or await client.fetch_channel(channel_id)
+
+
+async def _discord_draft_trigger(channel, doc: dict):
+    import discord
+    try:
+        return await channel.fetch_message(int(doc["trigger"]["id"]))
+    except discord.NotFound:
+        return None
+
+
+@api_router.get("/discord/drafts")
+async def list_discord_drafts(state: str = "pending", instance_id: str = Depends(get_instance_access)):
+    if state not in draftagent.LIST_STATES:
+        raise HTTPException(422, "Unknown draft list")
+    config = await db.discord_config.find_one({"instance_id": instance_id}, {"_id": 0}) or {}
+    return {"drafts": await _draft_store.list(instance_id, state), "counts": await _draft_store.counts(instance_id),
+            "enabled": bool(config.get(draftagent.ENABLED_FIELD)), "agent_configured": draftagent.available()}
+
+
+@api_router.get("/discord/draft-agent/health")
+async def discord_draft_agent_health(instance_id: str = Depends(get_instance_access)):
+    return await draftagent.health()
+
+
+@api_router.get("/discord/drafts/{draft_id}")
+async def get_discord_draft(draft_id: str, instance_id: str = Depends(get_instance_access)):
+    return draftagent.detail_view(await _discord_draft_or_404(instance_id, draft_id))
+
+
+@api_router.post("/discord/drafts/{draft_id}/post")
+async def post_discord_draft(draft_id: str, body: DiscordDraftPost, instance_id: str = Depends(get_instance_access),
+                             current_user: dict = Depends(get_current_user)):
+    text = body.text.strip()
+    if not text:
+        raise HTTPException(422, "Enter a reply")
+    if len(text) > DISCORD_DRAFT_MAX_CHARS:
+        raise HTTPException(422, f"Keep the reply under {DISCORD_DRAFT_MAX_CHARS:,} characters")
+    reviewer = _draft_reviewer(current_user)
+    doc = await _draft_store.claim_for_post(instance_id, draft_id, reviewer)
+    if not doc:
+        current = await _discord_draft_or_404(instance_id, draft_id)
+        raise HTTPException(409, f"This draft is already {current.get('state')}. Refresh the list.")
+    try:
+        channel = await _discord_draft_channel(doc)
+        chunks = [text[i:i + 1990] for i in range(0, len(text), 1990)]
+        trigger = await _discord_draft_trigger(channel, doc)
+        # Reply to the member's message; if it was deleted, post in the channel.
+        first = await (trigger.reply(chunks[0]) if trigger else channel.send(chunks[0]))
+        for chunk in chunks[1:]:
+            await channel.send(chunk)
+    except HTTPException:
+        await _draft_store.release(instance_id, draft_id)
+        raise
+    except Exception as e:
+        await _draft_store.release(instance_id, draft_id)
+        logger.warning(f"[draft-agent] post failed for {draft_id}: {type(e).__name__}: {e}")
+        raise HTTPException(502, f"Couldn't post to Discord: {type(e).__name__}. Check the bot can send messages in that channel.")
+    saved = await _draft_store.mark_posted(instance_id, draft_id, reviewer, text, str(first.id))
+    try:  # also list it under Conversations, like the bot's own Discord replies (already posted either way)
+        await save_conversation(session_id=f"discord_{doc['trigger'].get('author_id')}",
+                                user_message=doc["trigger"].get("content") or "", bot_response=text, platform="discord",
+                                instance_id=instance_id,
+                                metadata={"username": doc["trigger"].get("author_name"), "user_id": doc["trigger"].get("author_id"),
+                                          "source": "discord_draft", "reviewed_by": reviewer})
+    except Exception as e:
+        logger.warning(f"[draft-agent] posted {draft_id} but couldn't save the conversation: {e}")
+    return draftagent.detail_view(saved)
+
+
+@api_router.post("/discord/drafts/{draft_id}/regenerate")
+async def regenerate_discord_draft(draft_id: str, instance_id: str = Depends(get_instance_access)):
+    doc = await _discord_draft_or_404(instance_id, draft_id)
+    if doc.get("state") != draftagent.STATE_PENDING:
+        raise HTTPException(409, "Only pending drafts can be regenerated")
+    channel = await _discord_draft_channel(doc)
+    trigger = await _discord_draft_trigger(channel, doc)
+    if not trigger:
+        raise HTTPException(409, "The member's message was deleted, so the conversation can't be read again")
+    config = await db.discord_config.find_one({"instance_id": instance_id}, {"_id": 0}) or {}
+    payload = await draftagent.build_payload(instance_id, trigger, config.get("staff_role_name") or "",
+                                             model=config.get(draftagent.MODEL_FIELD) or None)
+    try:
+        result = await draftagent.draft(payload)
+    except draftagent.DraftAgentError as e:
+        raise HTTPException(502, str(e))
+    return draftagent.detail_view(await _draft_store.replace_result(instance_id, draft_id, result))
+
+
+@api_router.post("/discord/drafts/{draft_id}/dismiss")
+async def dismiss_discord_draft(draft_id: str, body: DiscordDraftDismiss, instance_id: str = Depends(get_instance_access),
+                                current_user: dict = Depends(get_current_user)):
+    await _discord_draft_or_404(instance_id, draft_id)
+    return draftagent.detail_view(await _draft_store.dismiss(instance_id, draft_id, _draft_reviewer(current_user), body.reason or ""))
+
+
+@api_router.post("/discord/drafts/{draft_id}/restore")
+async def restore_discord_draft(draft_id: str, instance_id: str = Depends(get_instance_access)):
+    await _discord_draft_or_404(instance_id, draft_id)
+    return draftagent.detail_view(await _draft_store.restore(instance_id, draft_id))
 
 
 app.include_router(api_router)

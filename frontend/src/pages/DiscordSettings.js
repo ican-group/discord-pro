@@ -189,6 +189,8 @@ export default function DiscordSettings() {
   const [handoffCooldown, setHandoffCooldown] = useState(15);
   const [handoffFollowup, setHandoffFollowup] = useState("Is there anything else I can help with?");
   const [passiveMode, setPassiveMode] = useState(false);
+  const [draftAgentEnabled, setDraftAgentEnabled] = useState(false);
+  const [draftHoldReplies, setDraftHoldReplies] = useState(false);
   const [handoffChannels, setHandoffChannels] = useState([]);
   const [resumingHandoff, setResumingHandoff] = useState(false);
   const [existing, setExisting] = useState(null);
@@ -226,6 +228,8 @@ export default function DiscordSettings() {
       setHandoffCooldown(r.data?.handoff_cooldown_minutes || 15);
       setHandoffFollowup(r.data?.handoff_followup_message || "Is there anything else I can help with?");
       setPassiveMode(r.data?.passive_mode || false);
+      setDraftAgentEnabled(r.data?.draft_agent_enabled || false);
+      setDraftHoldReplies(r.data?.draft_agent_hold_replies || false);
     }).catch(() => {});
   }, [instanceId]);
 
@@ -267,7 +271,7 @@ export default function DiscordSettings() {
   };
 
   const save = async () => {
-    const update = { is_active: isActive, listen_mode: listenMode, reply_style: replyStyle, monitored_channel_ids: monitoredChannelIds, staff_role_name: staffRoleName, handoff_cooldown_minutes: handoffCooldown, handoff_followup_message: handoffFollowup, passive_mode: passiveMode };
+    const update = { is_active: isActive, listen_mode: listenMode, reply_style: replyStyle, monitored_channel_ids: monitoredChannelIds, staff_role_name: staffRoleName, handoff_cooldown_minutes: handoffCooldown, handoff_followup_message: handoffFollowup, passive_mode: passiveMode, draft_agent_enabled: draftAgentEnabled, draft_agent_hold_replies: draftHoldReplies };
     if (token.trim()) update.bot_token = token.trim();
     setSaving(true);
     try { await api.put(`/discord/config`, update); toast.success("Discord settings saved"); setToken(""); loadConfig(); } catch { toast.error("Failed to save"); }
@@ -592,6 +596,76 @@ export default function DiscordSettings() {
                 <strong style={{ color: colors.text.primary }}>Tip:</strong> Best paired with <em>All Channels</em> listen mode in busy servers — the bot will quietly monitor every channel and only chime in when it has a useful answer.
               </p>
             )}
+          </div>
+
+          {/* Draft Agent (Discord Draft Agent service): drafts reviewed on the Discord Drafts page */}
+          <div style={{ ...T.card, marginBottom: "20px", borderColor: draftAgentEnabled ? "rgba(96,165,250,0.3)" : colors.border.default }}>
+            <div style={{ display: "flex", alignItems: "flex-start", gap: "12px" }}>
+              <div style={{ flex: 1 }}>
+                <div style={{ display: "flex", alignItems: "center", gap: "8px", marginBottom: "8px" }}>
+                  <MessageSquare size={15} color={draftAgentEnabled ? colors.brand.light : colors.text.muted} />
+                  <p style={{ fontFamily: fonts.heading, fontSize: "15px", fontWeight: "600", color: colors.text.primary, margin: 0 }}>Draft Agent</p>
+                  {draftAgentEnabled && (
+                    <span style={{ fontFamily: fonts.mono, fontSize: "9px", color: colors.brand.light, backgroundColor: "rgba(96,165,250,0.1)", padding: "2px 8px", borderRadius: "6px", textTransform: "uppercase", letterSpacing: "0.05em" }}>
+                      Active
+                    </span>
+                  )}
+                </div>
+                <p style={{ fontFamily: fonts.body, fontSize: "12px", color: colors.text.secondary, margin: 0, lineHeight: "1.6" }}>
+                  For member questions in the monitored channels (every channel when none are selected), the Draft Agent
+                  prepares a reply checked against your knowledge base and live chain data. Drafts wait on the{" "}
+                  <a href="/admin/discord-drafts" style={{ color: colors.brand.light }}>Discord Drafts</a> page for staff to edit
+                  and post. Nothing from a draft is posted until staff post it.
+                </p>
+                {draftAgentEnabled && (
+                  <label style={{ display: "flex", alignItems: "flex-start", gap: "8px", marginTop: "12px", cursor: "pointer" }}>
+                    <input
+                      type="checkbox"
+                      data-testid="draft-hold-replies"
+                      checked={draftHoldReplies}
+                      onChange={(e) => setDraftHoldReplies(e.target.checked)}
+                      style={{ marginTop: "3px" }}
+                    />
+                    <span style={{ fontFamily: fonts.body, fontSize: "12px", color: colors.text.secondary, lineHeight: "1.6" }}>
+                      <strong style={{ color: colors.text.primary }}>Hold bot replies for review.</strong> The bot doesn’t answer
+                      messages it sends for drafting, so members only get a reply once staff post it. DMs and channels not
+                      watched for drafts keep the bot’s normal replies. When off, the bot replies as usual and the draft waits as well.
+                    </span>
+                  </label>
+                )}
+              </div>
+              <button
+                onClick={() => setDraftAgentEnabled(!draftAgentEnabled)}
+                data-testid="draft-agent-toggle"
+                role="switch"
+                aria-checked={draftAgentEnabled}
+                aria-label="Draft Agent"
+                style={{
+                  flexShrink: 0,
+                  width: "42px", height: "24px",
+                  backgroundColor: draftAgentEnabled ? colors.brand.light : colors.bg.panel,
+                  border: `1px solid ${draftAgentEnabled ? colors.brand.light : colors.border.default}`,
+                  borderRadius: "12px",
+                  cursor: "pointer",
+                  position: "relative",
+                  transition: "all 0.2s",
+                  padding: 0,
+                }}
+              >
+                <span
+                  style={{
+                    position: "absolute",
+                    top: "2px",
+                    left: draftAgentEnabled ? "20px" : "2px",
+                    width: "18px", height: "18px",
+                    backgroundColor: "#FFFFFF",
+                    borderRadius: "50%",
+                    transition: "left 0.2s",
+                    boxShadow: "0 1px 3px rgba(0,0,0,0.3)",
+                  }}
+                />
+              </button>
+            </div>
           </div>
 
           {/* Human Takeover */}
