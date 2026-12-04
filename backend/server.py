@@ -1704,6 +1704,36 @@ _handoff_channels: Dict[str, datetime] = {}  # {channel_id: last_staff_timestamp
 _draft_dispatcher = draftagent.DraftDispatcher()
 _draft_store = draftagent.DraftStore(db[draftagent.DRAFTS_COLLECTION])
 _draft_released: set = set()  # held message IDs handed back to the bot's normal reply (nothing to draft)
+_draft_greeted: Dict[str, datetime] = {}         # "instance:channel:member" -> their last greeting
+_draft_greet_replied: Dict[str, datetime] = {}   # "instance:channel:member" -> the bot's last greeting reply
+
+
+async def _draft_greeting(message, instance_id: str) -> None:
+    """Hold replies is on and a member only said hello: react 👋, or for another greeting soon after,
+    greet back and ask how to help. Greetings aren't sent to the Draft Agent."""
+    key = f"{instance_id}:{message.channel.id}:{message.author.id}"
+    now = datetime.now(timezone.utc)
+    if len(_draft_greeted) > 2000:  # forget greetings older than an hour
+        cutoff = now - timedelta(hours=1)
+        for seen in (_draft_greeted, _draft_greet_replied):
+            for k in [k for k, v in seen.items() if v < cutoff]:
+                seen.pop(k, None)
+    try:
+        pending = await _draft_store.has_pending(instance_id, str(message.channel.id), str(message.author.id))
+    except Exception:
+        pending = False
+    action = draftagent.greeting_response(now, _draft_greeted.get(key), _draft_greet_replied.get(key), pending)
+    _draft_greeted[key] = now
+    logger.info(f"[draft-agent] greeting from {message.author.name} in channel {message.channel.id}: {action}")
+    try:
+        if action == "reply":
+            _draft_greet_replied[key] = now
+            name = getattr(message.author, "display_name", None) or message.author.name
+            await message.reply(draftagent.greeting_reply(name), mention_author=False)
+        else:
+            await message.add_reaction(draftagent.REACT_GREETING)
+    except Exception as e:
+        logger.warning(f"[draft-agent] couldn't answer greeting {message.id}: {type(e).__name__}: {e}")
 
 
 async def _resolve_instance_for_guild(guild_id: str) -> Optional[str]:
@@ -1925,10 +1955,18 @@ async def start_shared_discord_bot(token: str):
             released = message.id in _draft_released
             _draft_released.discard(message.id)
             if not released and draftagent.should_draft(message, live_cfg, is_staff):
+                if draftagent.hold_replies(live_cfg) and draftagent.is_greeting(message.content):
+                    await _draft_greeting(message, instance_id)
+                    return
                 async def _save_draft(result, trigger, _instance_id=instance_id, _cfg=live_cfg):
-                    await _draft_store.save(_instance_id, result,
-                                            guild_id=str(trigger.guild.id) if trigger.guild else None,
-                                            jump_url=getattr(trigger, "jump_url", "") or "")
+                    saved = await _draft_store.save(_instance_id, result,
+                                                    guild_id=str(trigger.guild.id) if trigger.guild else None,
+                                                    jump_url=getattr(trigger, "jump_url", "") or "")
+                    if saved and draftagent.hold_replies(_cfg):
+                        try:  # 👀: the question is with the team
+                            await trigger.add_reaction(draftagent.REACT_QUESTION)
+                        except Exception as e:
+                            logger.warning(f"[draft-agent] couldn't react to {trigger.id}: {type(e).__name__}: {e}")
                     if draftagent.answer_after_skip(result, _cfg):
                         staff_at = _handoff_channels.get(str(trigger.channel.id))
                         if staff_at and staff_at >= trigger.created_at:
