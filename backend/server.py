@@ -5950,6 +5950,10 @@ class DiscordDraftPost(BaseModel):
     text: str
 
 
+class DiscordDraftRegenerate(BaseModel):
+    message_id: Optional[str] = None  # answer this message instead (same channel); default: the draft's own
+
+
 class DiscordDraftDismiss(BaseModel):
     reason: Optional[str] = ""
 
@@ -6044,22 +6048,61 @@ async def post_discord_draft(draft_id: str, body: DiscordDraftPost, instance_id:
 
 
 @api_router.post("/discord/drafts/{draft_id}/regenerate")
-async def regenerate_discord_draft(draft_id: str, instance_id: str = Depends(get_instance_access)):
+async def regenerate_discord_draft(draft_id: str, body: Optional[DiscordDraftRegenerate] = None,
+                                   instance_id: str = Depends(get_instance_access)):
+    """Run the agent again on the conversation as it is now in Discord. With message_id, the draft
+    moves to that message: staff picked which question to answer."""
+    import discord
     doc = await _discord_draft_or_404(instance_id, draft_id)
     if doc.get("state") != draftagent.STATE_PENDING:
         raise HTTPException(409, "Only pending drafts can be regenerated")
     channel = await _discord_draft_channel(doc)
-    trigger = await _discord_draft_trigger(channel, doc)
-    if not trigger:
-        raise HTTPException(409, "The member's message was deleted, so the conversation can't be read again")
     config = await db.discord_config.find_one({"instance_id": instance_id}, {"_id": 0}) or {}
-    payload = await draftagent.build_payload(instance_id, trigger, config.get("staff_role_name") or "",
+    staff_role = config.get("staff_role_name") or ""
+    target_id = (body.message_id or "").strip() if body else ""
+    retarget = bool(target_id) and target_id != str((doc.get("trigger") or {}).get("id"))
+    if retarget:
+        if not target_id.isdigit():
+            raise HTTPException(422, "Unknown message")
+        try:
+            trigger = await channel.fetch_message(int(target_id))
+        except discord.NotFound:
+            raise HTTPException(404, "That message was deleted or isn't in this channel")
+        if trigger.author.bot or draftagent.has_staff_role(trigger.author, staff_role):
+            raise HTTPException(422, "Pick a member's message: that one is from staff or a bot")
+    else:
+        trigger = await _discord_draft_trigger(channel, doc)
+        if not trigger:
+            raise HTTPException(409, "The member's message was deleted, so the conversation can't be read again")
+    payload = await draftagent.build_payload(instance_id, trigger, staff_role,
                                              model=config.get(draftagent.MODEL_FIELD) or None)
     try:
         result = await draftagent.draft(payload)
     except draftagent.DraftAgentError as e:
         raise HTTPException(502, str(e))
-    return draftagent.detail_view(await _draft_store.replace_result(instance_id, draft_id, result))
+    saved = await _draft_store.replace_result(instance_id, draft_id, result, retarget=retarget,
+                                              jump_url=(getattr(trigger, "jump_url", "") or "") if retarget else None)
+    return draftagent.detail_view(saved)
+
+
+@api_router.get("/discord/drafts/{draft_id}/newer")
+async def discord_draft_newer_messages(draft_id: str, instance_id: str = Depends(get_instance_access)):
+    """What was said in the channel after the draft's conversation, read live from Discord."""
+    doc = await _discord_draft_or_404(instance_id, draft_id)
+    ids = [int(m["id"]) for m in doc.get("conversation") or [] if str(m.get("id") or "").isdigit()]
+    trigger_id = str((doc.get("trigger") or {}).get("id") or "")
+    if trigger_id.isdigit():
+        ids.append(int(trigger_id))
+    if not ids:
+        return {"messages": []}
+    channel = await _discord_draft_channel(doc)
+    config = await db.discord_config.find_one({"instance_id": instance_id}, {"_id": 0}) or {}
+    try:
+        messages = await draftagent.newer_messages(channel, str(max(ids)), config.get("staff_role_name") or "")
+    except Exception as e:
+        logger.warning(f"[draft-agent] couldn't read newer messages for {draft_id}: {type(e).__name__}: {e}")
+        raise HTTPException(502, "Couldn't read the channel from Discord right now")
+    return {"messages": messages}
 
 
 @api_router.post("/discord/drafts/{draft_id}/dismiss")

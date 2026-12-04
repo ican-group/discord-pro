@@ -19,6 +19,7 @@ import asyncio
 import logging
 import os
 from datetime import datetime, timezone
+from types import SimpleNamespace
 from typing import Any, Awaitable, Callable, Dict, Iterable, List, Optional, Set
 
 import httpx
@@ -297,6 +298,23 @@ def list_view(doc: Dict[str, Any]) -> Dict[str, Any]:
             "staff_replied_at": doc.get("staff_replied_at"), "dismiss_reason": doc.get("dismiss_reason") or ""}
 
 
+def _role(entry: Dict[str, Any]) -> str:
+    author = entry["author"]
+    return "bot" if author["bot"] else "staff" if author["is_staff"] else "user"
+
+
+async def newer_messages(channel, after_id: str, staff_role_name: str = "", limit: int = 25) -> List[Dict[str, Any]]:
+    """Messages posted in the channel (or thread) after after_id, oldest first: how the conversation
+    has moved on since a draft was made."""
+    out = []
+    async for m in channel.history(limit=limit, after=SimpleNamespace(id=int(after_id)), oldest_first=True):
+        entry = message_payload(m, staff_role_name)
+        out.append({"id": entry["id"], "author_id": entry["author"]["id"], "author_name": entry["author"]["name"],
+                    "role": _role(entry), "content": entry["content"], "created_at": entry["created_at"],
+                    "jump_url": getattr(m, "jump_url", "") or ""})
+    return out
+
+
 def detail_view(doc: Dict[str, Any]) -> Dict[str, Any]:
     return {**{k: v for k, v in doc.items() if k != "_id"}, "id": doc["_id"]}
 
@@ -338,9 +356,23 @@ class DraftStore:
                                 upsert=True)
         return await self.c.find_one({"_id": key})
 
-    async def replace_result(self, instance_id: str, key: str, result: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-        """Regenerate: new agent output on a pending draft (a skip keeps the old draft, with the reason)."""
-        if result.get("status") not in ("draft", "needs_review"):
+    async def replace_result(self, instance_id: str, key: str, result: Dict[str, Any], retarget: bool = False,
+                             jump_url: Optional[str] = None) -> Optional[Dict[str, Any]]:
+        """Regenerate: new agent output on a pending draft (a skip keeps the old draft, with the reason).
+
+        retarget: staff picked another message to answer, so the draft always moves to it, even when the
+        agent finds nothing to draft (then the reply is left for staff to write)."""
+        if retarget:
+            fields = _result_fields(result)
+            note = ""
+            if result.get("status") not in ("draft", "needs_review"):
+                reason = (result.get("draft") or {}).get("reason") or "Nothing useful to add."
+                note = f"The agent found nothing to draft for this message: {reason} Write a reply yourself, or dismiss."
+            extra = {"jump_url": jump_url} if jump_url is not None else {}
+            await self.c.update_one({"_id": key, "instance_id": instance_id, "state": STATE_PENDING},
+                                    {"$set": {**fields, **extra, "regenerate_note": note, "staff_replied_at": None,
+                                              "updated_at": _now()}})
+        elif result.get("status") not in ("draft", "needs_review"):
             reason = (result.get("draft") or {}).get("reason") or "The agent found nothing to add."
             await self.c.update_one({"_id": key, "instance_id": instance_id},
                                     {"$set": {"regenerate_note": f"Regenerated: no draft needed. {reason}", "updated_at": _now()}})
