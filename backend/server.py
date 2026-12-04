@@ -293,6 +293,7 @@ class DiscordConfigUpdate(BaseModel):
     draft_agent_enabled: Optional[bool] = None
     draft_agent_channel_ids: Optional[List[str]] = None  # empty = monitored_channel_ids
     draft_agent_model: Optional[str] = None
+    draft_agent_hold_replies: Optional[bool] = None  # no auto-reply to drafted messages: staff review first
 
 
 # ==================== JWT AUTH HELPERS ====================
@@ -1926,6 +1927,9 @@ async def start_shared_discord_bot(token: str):
                                             guild_id=str(trigger.guild.id) if trigger.guild else None,
                                             jump_url=getattr(trigger, "jump_url", "") or "")
                 _draft_dispatcher.submit(message, instance_id, live_cfg, _save_draft)
+                if draftagent.hold_replies(live_cfg):
+                    logger.info(f"[draft-agent] holding bot reply for review: message {message.id} in channel {channel_id}")
+                    return
             elif is_staff and not is_dm and live_cfg.get(draftagent.ENABLED_FIELD):
                 try:  # staff spoke here: flag this channel's pending drafts (they may be answered already)
                     await _draft_store.note_staff_reply(instance_id, channel_id)

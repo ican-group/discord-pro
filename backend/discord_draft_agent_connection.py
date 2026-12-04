@@ -39,7 +39,8 @@ DEBOUNCE_SECONDS = float(os.environ.get("DISCORD_DRAFT_DEBOUNCE_SECONDS", "20"))
 ENABLED_FIELD = "draft_agent_enabled"                # bool
 CHANNELS_FIELD = "draft_agent_channel_ids"           # channels to watch; empty = monitored_channel_ids
 MODEL_FIELD = "draft_agent_model"                    # optional model override
-CONFIG_FIELDS = (ENABLED_FIELD, CHANNELS_FIELD, MODEL_FIELD)
+HOLD_FIELD = "draft_agent_hold_replies"             # bool: the bot doesn't auto-reply to drafted messages
+CONFIG_FIELDS = (ENABLED_FIELD, CHANNELS_FIELD, MODEL_FIELD, HOLD_FIELD)
 
 
 class DraftAgentError(Exception):
@@ -83,6 +84,11 @@ def _channel_ids(message) -> Set[str]:
     """The channel and, for a thread, its parent: watching a channel also watches its threads."""
     ch = message.channel
     return {str(x) for x in (getattr(ch, "id", None), getattr(ch, "parent_id", None)) if x}
+
+
+def hold_replies(config: Dict[str, Any]) -> bool:
+    """True when a message sent for drafting should get no automatic bot reply: staff review first."""
+    return bool(config.get(ENABLED_FIELD) and config.get(HOLD_FIELD))
 
 
 def should_draft(message, config: Dict[str, Any], is_staff: bool) -> bool:
