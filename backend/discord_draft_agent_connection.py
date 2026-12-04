@@ -92,6 +92,13 @@ def hold_replies(config: Dict[str, Any]) -> bool:
     return bool(config.get(ENABLED_FIELD) and config.get(HOLD_FIELD))
 
 
+def answer_after_skip(result: Dict[str, Any], config: Dict[str, Any]) -> bool:
+    """A held message the agent found nothing to draft for (a greeting, "are you there?"): let the bot
+    give its normal reply, so the member isn't left waiting. Not when staff already answered."""
+    return (hold_replies(config) and result.get("status") == "skipped"
+            and not (result.get("analysis") or {}).get("staff_answered"))
+
+
 def should_draft(message, config: Dict[str, Any], is_staff: bool) -> bool:
     """A non-staff, non-bot guild message in a watched channel (all channels when none are listed)."""
     if not available() or not config.get(ENABLED_FIELD):

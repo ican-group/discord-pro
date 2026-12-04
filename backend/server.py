@@ -1703,6 +1703,7 @@ _handoff_channels: Dict[str, datetime] = {}  # {channel_id: last_staff_timestamp
 # (see discord_draft_agent_connection.py).
 _draft_dispatcher = draftagent.DraftDispatcher()
 _draft_store = draftagent.DraftStore(db[draftagent.DRAFTS_COLLECTION])
+_draft_released: set = set()  # held message IDs handed back to the bot's normal reply (nothing to draft)
 
 
 async def _resolve_instance_for_guild(guild_id: str) -> Optional[str]:
@@ -1921,11 +1922,20 @@ async def start_shared_discord_bot(token: str):
                                 logger.warning(f"[ROLE CHECK] Member fetch failed ({member_resp.status}): {body}")
                 except Exception as e:
                     logger.warning(f"[ROLE CHECK] Exception: {e}")
-            if draftagent.should_draft(message, live_cfg, is_staff):
-                async def _save_draft(result, trigger, _instance_id=instance_id):
+            released = message.id in _draft_released
+            _draft_released.discard(message.id)
+            if not released and draftagent.should_draft(message, live_cfg, is_staff):
+                async def _save_draft(result, trigger, _instance_id=instance_id, _cfg=live_cfg):
                     await _draft_store.save(_instance_id, result,
                                             guild_id=str(trigger.guild.id) if trigger.guild else None,
                                             jump_url=getattr(trigger, "jump_url", "") or "")
+                    if draftagent.answer_after_skip(result, _cfg):
+                        staff_at = _handoff_channels.get(str(trigger.channel.id))
+                        if staff_at and staff_at >= trigger.created_at:
+                            return  # staff spoke in the channel since: leave it to them
+                        logger.info(f"[draft-agent] nothing to draft for message {trigger.id}: bot replies as normal")
+                        _draft_released.add(trigger.id)
+                        await on_message(trigger)
                 _draft_dispatcher.submit(message, instance_id, live_cfg, _save_draft)
                 if draftagent.hold_replies(live_cfg):
                     logger.info(f"[draft-agent] holding bot reply for review: message {message.id} in channel {channel_id}")
