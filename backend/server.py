@@ -5877,9 +5877,11 @@ async def _ticket_agent_analysis(instance_id: str, ticket: dict, history: list[d
     summary and the draft. Claude usage is logged like built-in Zendesk calls."""
     model = _current_model_id(config.get("model"))
     api_key = config.get("api_key") or os.environ.get("ANTHROPIC_API_KEY") or os.environ.get("CLAUDE_API_KEY", "")
+    spam_doc = await db.zendesk_spam.find_one({"_id": _zendesk_spam_key(instance_id, ticket["id"])})
     payload = ticketagent.build_payload(
         instance_id, ticket, history, config, await _zendesk_linked_source_ids(instance_id, ticket["id"]),
-        api_key, model if model in ALLOWED_MODELS else None)
+        api_key, model if model in ALLOWED_MODELS else None,
+        {"state": _zendesk_spam_state(spam_doc), "reason": (spam_doc or {}).get("reason") or ""})
     try:
         result, fresh = await _ticket_agent_cache.get_or_run(
             ticketagent.cache_key(payload), lambda: ticketagent.analyze(payload))
