@@ -60,6 +60,9 @@ def uses_agent(config: Optional[Dict[str, Any]]) -> bool:
     return available() and (config or {}).get(ENGINE_FIELD) == ENGINE_EXTERNAL
 
 
+SPAM_STATES_SENT = ("suspected", "spam")
+
+
 def _comment(comment: Dict[str, Any]) -> Dict[str, Any]:
     out = {k: comment.get(k) for k in ("id", "author_id", "created_at", "public", "body")}
     out["attachments"] = list(comment.get("attachments") or [])
@@ -70,8 +73,9 @@ def _comment(comment: Dict[str, Any]) -> Dict[str, Any]:
 
 def build_payload(instance_id: str, ticket: Dict[str, Any], history: List[Dict[str, Any]],
                   config: Dict[str, Any], linked_source_ids: List[str], api_key: str,
-                  model: Optional[str]) -> Dict[str, Any]:
-    """The agent's /api/analyze request for one Zendesk ticket."""
+                  model: Optional[str], spam: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """The agent's /api/analyze request for one Zendesk ticket. spam is the ticket's spam review
+    (spec 010), sent only when it's suspected or confirmed spam, so the agent can flag it in the summary."""
     payload = {
         "instance_id": instance_id,
         "ticket": {
@@ -86,6 +90,8 @@ def build_payload(instance_id: str, ticket: Dict[str, Any], history: List[Dict[s
         "summary_instructions": config.get("zendesk_summary_instructions") or "",
         "linked_source_ids": list(linked_source_ids),
     }
+    if (spam or {}).get("state") in SPAM_STATES_SENT:
+        payload["spam"] = {"state": spam["state"], "reason": str(spam.get("reason") or "")[:2000]}
     if model:
         payload["model"] = model
     if api_key:

@@ -38,11 +38,14 @@ Knowledge Base groups and returns exactly "Needs agent review" when no supported
   drafts. Adds `engine`, `status` (`supported` | `needs_agent_review`) and `reason`.
 - **One run per ticket state:** the summary and the draft share one agent run. Results are cached
   for 30 minutes per ticket thread, settings, linked KB entries and API key; a new comment, a
-  settings change or a new link starts a new run. Concurrent requests share a run in progress.
+  settings change, a new link or a spam-review change starts a new run. Concurrent requests share a run in progress.
 - **Sent to the agent:** the full comment history with each author's Zendesk role (`include=users`;
   end-users count as the customer), the bot's model, API key (the workspace key, else the server
   key), persona, name, custom instructions, summary instructions and the ticket's linked KB entries.
   Attachments are sent by file name only.
+  When spam review (spec 010) has the ticket as `suspected` (AI flag) or `spam` (operator decision),
+  it is sent as `spam: {state, reason}` so the agent can open the summary with a warning; `clear` and
+  unchecked tickets send nothing. It is part of the cache key, so marking or clearing starts a new run.
 - **Usage:** each agent run is logged in `llm_usage` (platform `zendesk`) with its total tokens.
 - **Errors:** an unreachable agent, a wrong access key or an agent error returns 502 with a readable
   message; the built-in analysis isn't used as a silent fallback.

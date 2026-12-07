@@ -68,7 +68,16 @@ def test_payload_carries_thread_roles_and_settings():
     assert [c["role"] for c in payload["ticket"]["comments"]] == ["end-user", "agent"]
     assert payload["ticket"]["comments"][0]["attachments"] == ["shot.png"]
     bare = ta.build_payload("inst", TICKET, HISTORY, {}, [], "", None)
-    assert "model" not in bare and "api_key" not in bare
+    assert "model" not in bare and "api_key" not in bare and "spam" not in bare
+
+
+def test_payload_carries_suspected_or_confirmed_spam_only():
+    suspected = ta.build_payload("inst", TICKET, HISTORY, {}, [], "", None, {"state": "suspected", "reason": "SEO"})
+    assert suspected["spam"] == {"state": "suspected", "reason": "SEO"}
+    assert ta.build_payload("inst", TICKET, HISTORY, {}, [], "", None, {"state": "spam"})["spam"] == \
+        {"state": "spam", "reason": ""}
+    for state in ("clear", None, "unchecked"):
+        assert "spam" not in ta.build_payload("inst", TICKET, HISTORY, {}, [], "", None, {"state": state})
 
 
 def test_cache_key_changes_with_thread_settings_links_and_key():
@@ -79,7 +88,8 @@ def test_cache_key_changes_with_thread_settings_links_and_key():
     for other in (ta.build_payload("inst", TICKET, HISTORY[:1], {}, [], "sk-a", None),
                   ta.build_payload("inst", TICKET, HISTORY, {"persona": "new"}, [], "sk-a", None),
                   ta.build_payload("inst", TICKET, HISTORY, {}, ["s1"], "sk-a", None),
-                  ta.build_payload("inst", TICKET, HISTORY, {}, [], "sk-b", None)):
+                  ta.build_payload("inst", TICKET, HISTORY, {}, [], "sk-b", None),
+                  ta.build_payload("inst", TICKET, HISTORY, {}, [], "sk-a", None, {"state": "suspected"})):
         assert ta.cache_key(other) != key
 
 
@@ -184,9 +194,10 @@ class FakeCollection:
 
 
 class FakeDB:
-    def __init__(self, config):
+    def __init__(self, config, spam=None):
         self.bot_config = FakeCollection(config)
         self.llm_usage = FakeCollection()
+        self.zendesk_spam = FakeCollection(spam)
 
 
 @pytest.fixture
@@ -223,8 +234,8 @@ def zendesk(monkeypatch, agent_env):
     monkeypatch.setattr(ta, "analyze", analyze)
     monkeypatch.setattr(server, "_ticket_agent_cache", ta.AnalysisCache())
 
-    def use(config):
-        state["db"] = FakeDB(config)
+    def use(config, spam=None):
+        state["db"] = FakeDB(config, spam)
         monkeypatch.setattr(server, "db", state["db"])
         return state
     return use
@@ -246,7 +257,7 @@ def test_summary_and_draft_share_one_agent_run(zendesk):
     assert len(state["analyze_calls"]) == 1 and state["claude_calls"] == 0
     payload = state["analyze_calls"][0]
     assert payload["model"] == "claude-opus-5-5" and payload["api_key"] == "sk-inst"
-    assert payload["linked_source_ids"] == ["s1"] and payload["persona"] == "P"
+    assert payload["linked_source_ids"] == ["s1"] and payload["persona"] == "P" and "spam" not in payload
     usage = state["db"].llm_usage.inserted
     assert len(usage) == 1 and usage[0]["platform"] == "zendesk"
     assert (usage[0]["input_tokens"], usage[0]["output_tokens"]) == (1200, 300)
@@ -306,3 +317,17 @@ def test_bot_config_reports_availability(zendesk, monkeypatch):
     monkeypatch.delenv("TICKET_AGENT_URL")
     config = asyncio.run(server.get_bot_config(instance_id="inst"))
     assert config["ticket_agent_available"] is False and "api_key" not in config
+
+
+def test_suspected_spam_is_sent_to_the_agent(zendesk):
+    state = zendesk({"instance_id": "inst", "zendesk_ticket_engine": "external"},
+                    spam={"_id": "inst:42", "ticket_id": 42, "verdict": "suspected", "reason": "SEO link offer"})
+    asyncio.run(server.zendesk_ticket_summary(42, instance_id="inst"))
+    assert state["analyze_calls"][0]["spam"] == {"state": "suspected", "reason": "SEO link offer"}
+
+
+def test_not_spam_decision_is_not_sent(zendesk):
+    state = zendesk({"instance_id": "inst", "zendesk_ticket_engine": "external"},
+                    spam={"_id": "inst:42", "ticket_id": 42, "verdict": "suspected", "decision": "not_spam"})
+    asyncio.run(server.zendesk_ticket_summary(42, instance_id="inst"))
+    assert "spam" not in state["analyze_calls"][0]
