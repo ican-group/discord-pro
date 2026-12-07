@@ -18,7 +18,9 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
-from datetime import datetime, timezone
+import re
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 from typing import Any, Awaitable, Callable, Dict, Iterable, List, Optional, Set
 
 import httpx
@@ -89,6 +91,60 @@ def _channel_ids(message) -> Set[str]:
 def hold_replies(config: Dict[str, Any]) -> bool:
     """True when a message sent for drafting should get no automatic bot reply: staff review first."""
     return bool(config.get(ENABLED_FIELD) and config.get(HOLD_FIELD))
+
+
+# ---------- reactions while a reply is held for review ----------
+
+REACT_GREETING = "\N{WAVING HAND SIGN}"   # 👋 a greeting or "anyone here?"
+REACT_QUESTION = "\N{EYES}"               # 👀 a question sent to the team for review
+GREETING_WINDOW = timedelta(minutes=15)    # a greeting within this of the last one is "another greeting"
+NUDGE_EVERY = timedelta(minutes=5)         # at most one greeting reply per member and channel in this time
+
+_GREETING_WORD = re.compile(r"^(h+i+|h+e+y+a*|h+e+l+o+|h+e+e*l+o*|hiya|y+o+|gm|gn|sup|howdy|hallo|hola|ola|greetings|"
+                            r"morning|afternoon|evening|good|day)$")
+_PING_WHO = {"anyone", "anybody", "someone", "somebody", "you", "u", "ya", "team", "support", "mods", "admins", "staff"}
+_PING_WHERE = {"here", "there", "around", "online", "available", "awake", "alive"}
+_FILLER = _PING_WHO | _PING_WHERE | {"is", "are", "r", "still", "all", "everyone", "everybody", "guys", "folks", "people",
+                                     "friends", "bot", "there", "again", "please", "pls", "ok", "okay", "ping", "the", "and",
+                                     "o", "oh", "hey", "yall", "y'all"}
+
+
+def is_greeting(text: str) -> bool:
+    """A greeting or presence check with nothing else in it: "hi", "hello?", "anyone here", "are you there".
+    Anything with more words than that (a question, a problem) is left to the agent."""
+    raw = (text or "").lower()
+    words = re.findall(r"[a-z']+", raw)
+    if not words:
+        return "\N{WAVING HAND SIGN}" in raw
+    if len(words) > 8:
+        return False
+    greeting = any(_GREETING_WORD.match(w) for w in words)
+    ping = any(w in _PING_WHO for w in words) and any(w in _PING_WHERE for w in words)
+    return (greeting or ping) and all(_GREETING_WORD.match(w) or w in _FILLER for w in words)
+
+
+def greeting_response(now: datetime, last_greeting: Optional[datetime], last_reply: Optional[datetime],
+                      question_pending: bool) -> str:
+    """"wave" (react 👋) or "reply" (greet back and ask how to help). Another greeting soon after the
+    last one gets a reply, at most one every few minutes. While their question waits for review,
+    greetings only get 👋: the 👀 on the question already shows it was seen."""
+    if question_pending or last_greeting is None or now - last_greeting >= GREETING_WINDOW:
+        return "wave"
+    if last_reply is not None and now - last_reply < NUDGE_EVERY:
+        return "wave"
+    return "reply"
+
+
+def greeting_reply(name: str) -> str:
+    """The fixed reply to another greeting (no AI text, so it needs no review)."""
+    return f"Hi {name}! \N{WAVING HAND SIGN} How can I help?"
+
+
+def answer_after_skip(result: Dict[str, Any], config: Dict[str, Any]) -> bool:
+    """A held message the agent found nothing to draft for (a greeting, "are you there?"): let the bot
+    give its normal reply, so the member isn't left waiting. Not when staff already answered."""
+    return (hold_replies(config) and result.get("status") == "skipped"
+            and not (result.get("analysis") or {}).get("staff_answered"))
 
 
 def should_draft(message, config: Dict[str, Any], is_staff: bool) -> bool:
@@ -297,6 +353,23 @@ def list_view(doc: Dict[str, Any]) -> Dict[str, Any]:
             "staff_replied_at": doc.get("staff_replied_at"), "dismiss_reason": doc.get("dismiss_reason") or ""}
 
 
+def _role(entry: Dict[str, Any]) -> str:
+    author = entry["author"]
+    return "bot" if author["bot"] else "staff" if author["is_staff"] else "user"
+
+
+async def newer_messages(channel, after_id: str, staff_role_name: str = "", limit: int = 25) -> List[Dict[str, Any]]:
+    """Messages posted in the channel (or thread) after after_id, oldest first: how the conversation
+    has moved on since a draft was made."""
+    out = []
+    async for m in channel.history(limit=limit, after=SimpleNamespace(id=int(after_id)), oldest_first=True):
+        entry = message_payload(m, staff_role_name)
+        out.append({"id": entry["id"], "author_id": entry["author"]["id"], "author_name": entry["author"]["name"],
+                    "role": _role(entry), "content": entry["content"], "created_at": entry["created_at"],
+                    "jump_url": getattr(m, "jump_url", "") or ""})
+    return out
+
+
 def detail_view(doc: Dict[str, Any]) -> Dict[str, Any]:
     return {**{k: v for k, v in doc.items() if k != "_id"}, "id": doc["_id"]}
 
@@ -338,9 +411,23 @@ class DraftStore:
                                 upsert=True)
         return await self.c.find_one({"_id": key})
 
-    async def replace_result(self, instance_id: str, key: str, result: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-        """Regenerate: new agent output on a pending draft (a skip keeps the old draft, with the reason)."""
-        if result.get("status") not in ("draft", "needs_review"):
+    async def replace_result(self, instance_id: str, key: str, result: Dict[str, Any], retarget: bool = False,
+                             jump_url: Optional[str] = None) -> Optional[Dict[str, Any]]:
+        """Regenerate: new agent output on a pending draft (a skip keeps the old draft, with the reason).
+
+        retarget: staff picked another message to answer, so the draft always moves to it, even when the
+        agent finds nothing to draft (then the reply is left for staff to write)."""
+        if retarget:
+            fields = _result_fields(result)
+            note = ""
+            if result.get("status") not in ("draft", "needs_review"):
+                reason = (result.get("draft") or {}).get("reason") or "Nothing useful to add."
+                note = f"The agent found nothing to draft for this message: {reason} Write a reply yourself, or dismiss."
+            extra = {"jump_url": jump_url} if jump_url is not None else {}
+            await self.c.update_one({"_id": key, "instance_id": instance_id, "state": STATE_PENDING},
+                                    {"$set": {**fields, **extra, "regenerate_note": note, "staff_replied_at": None,
+                                              "updated_at": _now()}})
+        elif result.get("status") not in ("draft", "needs_review"):
             reason = (result.get("draft") or {}).get("reason") or "The agent found nothing to add."
             await self.c.update_one({"_id": key, "instance_id": instance_id},
                                     {"$set": {"regenerate_note": f"Regenerated: no draft needed. {reason}", "updated_at": _now()}})
@@ -348,6 +435,12 @@ class DraftStore:
             await self.c.update_one({"_id": key, "instance_id": instance_id, "state": STATE_PENDING},
                                     {"$set": {**_result_fields(result), "regenerate_note": "", "updated_at": _now()}})
         return await self.get(instance_id, key)
+
+    async def has_pending(self, instance_id: str, channel_id: str, author_id: str) -> bool:
+        """Does this member have a question waiting for review in this channel?"""
+        return await self.c.count_documents({"instance_id": instance_id, "channel_id": str(channel_id),
+                                             "trigger.author_id": str(author_id),
+                                             "state": {"$in": [STATE_PENDING, STATE_POSTING]}}, limit=1) > 0
 
     async def note_staff_reply(self, instance_id: str, channel_id: str) -> None:
         """Staff spoke in the channel: flag its pending drafts (they may already be answered)."""

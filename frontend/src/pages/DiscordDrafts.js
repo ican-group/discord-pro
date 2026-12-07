@@ -14,6 +14,7 @@ const LISTS = [
 const statusStyles = {
   draft: { color: "#bbf7d0", borderColor: "#22c55e", label: "Draft ready" },
   needs_review: { color: "#fecaca", borderColor: "#ef4444", label: "Needs agent review" },
+  skipped: { color: "#e5e7eb", borderColor: "#9ca3af", label: "Nothing to draft" },
 };
 const ROLE_LABELS = { user: "Member", staff: "Staff", bot: "Bot" };
 const KB_KIND_LABELS = { faq: "FAQ", tech_note: "Tech Note", url: "Web page", document: "Document" };
@@ -22,6 +23,7 @@ const REFRESH_MS = 30000;
 const tagStyle = { display: "inline-block", marginTop: 4, marginRight: 6, padding: "1px 6px", fontSize: 11, borderRadius: 4 };
 const staffTagStyle = { ...tagStyle, color: "#fde68a", border: "1px solid #f59e0b" };
 const kindTagStyle = { ...tagStyle, marginTop: 0, color: "#c4b5fd", border: "1px solid #8b5cf6" };
+const answerButtonStyle = { ...T.btnSecondary, padding: "2px 10px", fontSize: 12, marginTop: 6 };
 
 function detail(error, fallback) {
   const value = error?.response?.data?.detail;
@@ -101,7 +103,47 @@ function DraftDetail({ instanceId, draftId, onChanged }) {
   const [busy, setBusy] = useState("");
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
+  const [newer, setNewer] = useState(null);
+  const [newerStatus, setNewerStatus] = useState("");
   const options = { headers: { "X-Instance-ID": instanceId } };
+  const triggerId = draft?.trigger?.id;
+  const isPending = draft?.state === "pending" || draft?.state === "posting";
+
+  // What's been said in the channel since this draft, read live from Discord each time the draft
+  // opens or moves to another message, so staff know whether the context has changed.
+  useEffect(() => {
+    if (!triggerId || !isPending) {
+      setNewer(null);
+      return undefined;
+    }
+    const controller = new AbortController();
+    setNewerStatus("loading");
+    api.get(`/discord/drafts/${encodeURIComponent(draftId)}/newer`, {
+      headers: { "X-Instance-ID": instanceId }, signal: controller.signal,
+    }).then(({ data }) => {
+      setNewer(data.messages || []);
+      setNewerStatus("");
+    }).catch((requestError) => {
+      if (!controller.signal.aborted) setNewerStatus(detail(requestError, "Couldn’t check Discord for new messages."));
+    });
+    return () => controller.abort();
+  }, [instanceId, draftId, triggerId, isPending]);
+
+  function answer(message) {
+    const edited = reply.trim() && reply !== (draft.draft_reply || "");
+    if (edited && !window.confirm("Draft a reply to this message instead? Your edits to the current reply will be lost.")) return;
+    act("answer", "regenerate", { message_id: message.id },
+      `Now answering ${message.author_name}: “${(message.content || "").slice(0, 60)}”. Context re-read from Discord.`);
+  }
+
+  function AnswerButton({ message }) {
+    if (!isPending || message.role !== "user" || message.is_trigger || message.id === triggerId) return null;
+    return (
+      <button type="button" style={answerButtonStyle} disabled={!!busy} onClick={() => answer(message)}>
+        {busy === "answer" ? "Drafting…" : "Answer this"}
+      </button>
+    );
+  }
 
   function show(data) {
     setDraft(data);
@@ -155,6 +197,12 @@ function DraftDetail({ instanceId, draftId, onChanged }) {
       )}
 
       <h4 style={{ ...T.sectionTitle, marginTop: 16 }}>Conversation</h4>
+      {pending && (
+        <p style={T.sectionSub}>
+          The highlighted message is the one this draft answers. Use <strong>Answer this</strong> on another member message to
+          draft a reply to it instead: the conversation is re-read from Discord first.
+        </p>
+      )}
       {draft.excluded_count > 0 && (
         <p style={T.sectionSub}>{draft.excluded_count} unrelated message{draft.excluded_count === 1 ? "" : "s"} in the channel left out.</p>
       )}
@@ -167,9 +215,39 @@ function DraftDetail({ instanceId, draftId, onChanged }) {
               {message.is_trigger && " · question to answer"}
             </p>
             <p style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{message.content}</p>
+            <AnswerButton message={message} />
           </li>
         ))}
       </ol>
+
+      {pending && (
+        <section aria-label="New messages since this draft" style={{ marginTop: 12 }}>
+          {newerStatus === "loading" && <p role="status" style={T.sectionSub}>Checking Discord for new messages…</p>}
+          {newerStatus && newerStatus !== "loading" && <p role="alert" style={T.sectionSub}>{newerStatus}</p>}
+          {!newerStatus && newer && newer.length === 0 && (
+            <p style={T.sectionSub}>No new messages in {channel} since this draft: the context hasn’t changed.</p>
+          )}
+          {!newerStatus && newer && newer.length > 0 && (
+            <>
+              <p role="alert" style={{ ...staffTagStyle, display: "block", padding: "6px 10px", fontSize: 13 }}>
+                The conversation has moved on: {newer.length} new message{newer.length === 1 ? "" : "s"} in {channel} since this
+                draft. Check the draft still fits, regenerate it, or answer a newer message.
+              </p>
+              <ol style={{ display: "grid", gap: 8, padding: 0, listStyle: "none", maxHeight: "30vh", overflowY: "auto" }}>
+                {newer.map((message) => (
+                  <li key={message.id} style={{ ...T.card, padding: 10, borderStyle: "dashed" }}>
+                    <p style={T.sectionSub}>
+                      {message.author_name} · {ROLE_LABELS[message.role] || message.role} · {when(message.created_at)} · new
+                    </p>
+                    <p style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{message.content || "(no text)"}</p>
+                    <AnswerButton message={message} />
+                  </li>
+                ))}
+              </ol>
+            </>
+          )}
+        </section>
+      )}
 
       <section aria-label="AI summary" style={{
         ...T.card, marginTop: 16, marginBottom: 16, background: "#14263d",
@@ -201,7 +279,7 @@ function DraftDetail({ instanceId, draftId, onChanged }) {
             </button>
             <button type="button" style={T.btnSecondary} disabled={!!busy}
               onClick={() => act("regenerate", "regenerate", null, "Draft regenerated from the latest conversation.")}>
-              {busy === "regenerate" ? "Regenerating… (up to a minute)" : "Regenerate draft"}
+              {busy === "regenerate" ? "Regenerating… (up to a minute)" : "Regenerate with latest context"}
             </button>
           </div>
           <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>

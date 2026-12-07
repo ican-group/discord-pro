@@ -1703,6 +1703,37 @@ _handoff_channels: Dict[str, datetime] = {}  # {channel_id: last_staff_timestamp
 # (see discord_draft_agent_connection.py).
 _draft_dispatcher = draftagent.DraftDispatcher()
 _draft_store = draftagent.DraftStore(db[draftagent.DRAFTS_COLLECTION])
+_draft_released: set = set()  # held message IDs handed back to the bot's normal reply (nothing to draft)
+_draft_greeted: Dict[str, datetime] = {}         # "instance:channel:member" -> their last greeting
+_draft_greet_replied: Dict[str, datetime] = {}   # "instance:channel:member" -> the bot's last greeting reply
+
+
+async def _draft_greeting(message, instance_id: str) -> None:
+    """Hold replies is on and a member only said hello: react 👋, or for another greeting soon after,
+    greet back and ask how to help. Greetings aren't sent to the Draft Agent."""
+    key = f"{instance_id}:{message.channel.id}:{message.author.id}"
+    now = datetime.now(timezone.utc)
+    if len(_draft_greeted) > 2000:  # forget greetings older than an hour
+        cutoff = now - timedelta(hours=1)
+        for seen in (_draft_greeted, _draft_greet_replied):
+            for k in [k for k, v in seen.items() if v < cutoff]:
+                seen.pop(k, None)
+    try:
+        pending = await _draft_store.has_pending(instance_id, str(message.channel.id), str(message.author.id))
+    except Exception:
+        pending = False
+    action = draftagent.greeting_response(now, _draft_greeted.get(key), _draft_greet_replied.get(key), pending)
+    _draft_greeted[key] = now
+    logger.info(f"[draft-agent] greeting from {message.author.name} in channel {message.channel.id}: {action}")
+    try:
+        if action == "reply":
+            _draft_greet_replied[key] = now
+            name = getattr(message.author, "display_name", None) or message.author.name
+            await message.reply(draftagent.greeting_reply(name), mention_author=False)
+        else:
+            await message.add_reaction(draftagent.REACT_GREETING)
+    except Exception as e:
+        logger.warning(f"[draft-agent] couldn't answer greeting {message.id}: {type(e).__name__}: {e}")
 
 
 async def _resolve_instance_for_guild(guild_id: str) -> Optional[str]:
@@ -1921,11 +1952,28 @@ async def start_shared_discord_bot(token: str):
                                 logger.warning(f"[ROLE CHECK] Member fetch failed ({member_resp.status}): {body}")
                 except Exception as e:
                     logger.warning(f"[ROLE CHECK] Exception: {e}")
-            if draftagent.should_draft(message, live_cfg, is_staff):
-                async def _save_draft(result, trigger, _instance_id=instance_id):
-                    await _draft_store.save(_instance_id, result,
-                                            guild_id=str(trigger.guild.id) if trigger.guild else None,
-                                            jump_url=getattr(trigger, "jump_url", "") or "")
+            released = message.id in _draft_released
+            _draft_released.discard(message.id)
+            if not released and draftagent.should_draft(message, live_cfg, is_staff):
+                if draftagent.hold_replies(live_cfg) and draftagent.is_greeting(message.content):
+                    await _draft_greeting(message, instance_id)
+                    return
+                async def _save_draft(result, trigger, _instance_id=instance_id, _cfg=live_cfg):
+                    saved = await _draft_store.save(_instance_id, result,
+                                                    guild_id=str(trigger.guild.id) if trigger.guild else None,
+                                                    jump_url=getattr(trigger, "jump_url", "") or "")
+                    if saved and draftagent.hold_replies(_cfg):
+                        try:  # 👀: the question is with the team
+                            await trigger.add_reaction(draftagent.REACT_QUESTION)
+                        except Exception as e:
+                            logger.warning(f"[draft-agent] couldn't react to {trigger.id}: {type(e).__name__}: {e}")
+                    if draftagent.answer_after_skip(result, _cfg):
+                        staff_at = _handoff_channels.get(str(trigger.channel.id))
+                        if staff_at and staff_at >= trigger.created_at:
+                            return  # staff spoke in the channel since: leave it to them
+                        logger.info(f"[draft-agent] nothing to draft for message {trigger.id}: bot replies as normal")
+                        _draft_released.add(trigger.id)
+                        await on_message(trigger)
                 _draft_dispatcher.submit(message, instance_id, live_cfg, _save_draft)
                 if draftagent.hold_replies(live_cfg):
                     logger.info(f"[draft-agent] holding bot reply for review: message {message.id} in channel {channel_id}")
@@ -5952,6 +6000,10 @@ class DiscordDraftPost(BaseModel):
     text: str
 
 
+class DiscordDraftRegenerate(BaseModel):
+    message_id: Optional[str] = None  # answer this message instead (same channel); default: the draft's own
+
+
 class DiscordDraftDismiss(BaseModel):
     reason: Optional[str] = ""
 
@@ -6046,22 +6098,61 @@ async def post_discord_draft(draft_id: str, body: DiscordDraftPost, instance_id:
 
 
 @api_router.post("/discord/drafts/{draft_id}/regenerate")
-async def regenerate_discord_draft(draft_id: str, instance_id: str = Depends(get_instance_access)):
+async def regenerate_discord_draft(draft_id: str, body: Optional[DiscordDraftRegenerate] = None,
+                                   instance_id: str = Depends(get_instance_access)):
+    """Run the agent again on the conversation as it is now in Discord. With message_id, the draft
+    moves to that message: staff picked which question to answer."""
+    import discord
     doc = await _discord_draft_or_404(instance_id, draft_id)
     if doc.get("state") != draftagent.STATE_PENDING:
         raise HTTPException(409, "Only pending drafts can be regenerated")
     channel = await _discord_draft_channel(doc)
-    trigger = await _discord_draft_trigger(channel, doc)
-    if not trigger:
-        raise HTTPException(409, "The member's message was deleted, so the conversation can't be read again")
     config = await db.discord_config.find_one({"instance_id": instance_id}, {"_id": 0}) or {}
-    payload = await draftagent.build_payload(instance_id, trigger, config.get("staff_role_name") or "",
+    staff_role = config.get("staff_role_name") or ""
+    target_id = (body.message_id or "").strip() if body else ""
+    retarget = bool(target_id) and target_id != str((doc.get("trigger") or {}).get("id"))
+    if retarget:
+        if not target_id.isdigit():
+            raise HTTPException(422, "Unknown message")
+        try:
+            trigger = await channel.fetch_message(int(target_id))
+        except discord.NotFound:
+            raise HTTPException(404, "That message was deleted or isn't in this channel")
+        if trigger.author.bot or draftagent.has_staff_role(trigger.author, staff_role):
+            raise HTTPException(422, "Pick a member's message: that one is from staff or a bot")
+    else:
+        trigger = await _discord_draft_trigger(channel, doc)
+        if not trigger:
+            raise HTTPException(409, "The member's message was deleted, so the conversation can't be read again")
+    payload = await draftagent.build_payload(instance_id, trigger, staff_role,
                                              model=config.get(draftagent.MODEL_FIELD) or None)
     try:
         result = await draftagent.draft(payload)
     except draftagent.DraftAgentError as e:
         raise HTTPException(502, str(e))
-    return draftagent.detail_view(await _draft_store.replace_result(instance_id, draft_id, result))
+    saved = await _draft_store.replace_result(instance_id, draft_id, result, retarget=retarget,
+                                              jump_url=(getattr(trigger, "jump_url", "") or "") if retarget else None)
+    return draftagent.detail_view(saved)
+
+
+@api_router.get("/discord/drafts/{draft_id}/newer")
+async def discord_draft_newer_messages(draft_id: str, instance_id: str = Depends(get_instance_access)):
+    """What was said in the channel after the draft's conversation, read live from Discord."""
+    doc = await _discord_draft_or_404(instance_id, draft_id)
+    ids = [int(m["id"]) for m in doc.get("conversation") or [] if str(m.get("id") or "").isdigit()]
+    trigger_id = str((doc.get("trigger") or {}).get("id") or "")
+    if trigger_id.isdigit():
+        ids.append(int(trigger_id))
+    if not ids:
+        return {"messages": []}
+    channel = await _discord_draft_channel(doc)
+    config = await db.discord_config.find_one({"instance_id": instance_id}, {"_id": 0}) or {}
+    try:
+        messages = await draftagent.newer_messages(channel, str(max(ids)), config.get("staff_role_name") or "")
+    except Exception as e:
+        logger.warning(f"[draft-agent] couldn't read newer messages for {draft_id}: {type(e).__name__}: {e}")
+        raise HTTPException(502, "Couldn't read the channel from Discord right now")
+    return {"messages": messages}
 
 
 @api_router.post("/discord/drafts/{draft_id}/dismiss")
