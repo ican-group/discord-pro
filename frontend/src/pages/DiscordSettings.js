@@ -418,6 +418,9 @@ export default function DiscordSettings() {
             ))}
           </div>
 
+          {/* Persona, custom instructions and tone training for chat replies */}
+          {instanceId && <ChatPersonaSettings key={instanceId} instanceId={instanceId} />}
+
           {/* Manual Token (fallback) */}
           {!oauthConnected && (
             <div style={{ ...T.card, opacity: 0.85 }}>
@@ -778,8 +781,6 @@ export default function DiscordSettings() {
           </div>
         </div>
       </div>
-
-      {instanceId && <ChatPersonaSettings key={instanceId} instanceId={instanceId} />}
     </div>
   );
 }
