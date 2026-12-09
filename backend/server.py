@@ -4984,9 +4984,9 @@ async def zendesk_oauth_callback(
         "expires_at": {"$gt": datetime.now(timezone.utc)},
     })
     if not pending:
-        return RedirectResponse("/admin/zendesk?oauth=expired", status_code=303)
+        return RedirectResponse("/admin/zendesk-settings?oauth=expired", status_code=303)
     if error or not code:
-        return RedirectResponse("/admin/zendesk?oauth=cancelled", status_code=303)
+        return RedirectResponse("/admin/zendesk-settings?oauth=cancelled", status_code=303)
     instance_id = await _verify_instance_access(pending["instance_id"], user)
     if not await db.bot_instances.find_one({"id": instance_id}, {"_id": 1}):
         raise HTTPException(404, "Instance not found")
@@ -5006,13 +5006,13 @@ async def zendesk_oauth_callback(
             tokens = response.json()
         token_fields = _zendesk_token_fields(tokens, credentials["client_secret"], payload["scope"])
     except (httpx.HTTPError, ValueError, TypeError):
-        return RedirectResponse("/admin/zendesk?oauth=failed", status_code=303)
+        return RedirectResponse("/admin/zendesk-settings?oauth=failed", status_code=303)
 
     await db.zendesk_connections.replace_one({"_id": instance_id}, {
         "_id": instance_id, "subdomain": pending["subdomain"],
         "client_id": pending["client_id"], **token_fields,
     }, upsert=True)
-    return RedirectResponse("/admin/zendesk?oauth=connected", status_code=303)
+    return RedirectResponse("/admin/zendesk-settings?oauth=connected", status_code=303)
 
 
 def _zendesk_token_fields(tokens: dict, client_secret: str, scope: str) -> dict:

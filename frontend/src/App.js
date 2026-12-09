@@ -11,6 +11,7 @@ import BotSettings from "@/pages/BotSettings";
 import Analytics from "@/pages/Analytics";
 import DiscordSettings from "@/pages/DiscordSettings";
 import Zendesk from "@/pages/Zendesk";
+import ZendeskSettings from "@/pages/ZendeskSettings";
 import DiscordDrafts from "@/pages/DiscordDrafts";
 import DiscordAppSetup from "@/pages/DiscordAppSetup";
 import EmbedCode from "@/pages/EmbedCode";
@@ -70,6 +71,7 @@ function AppRoutes() {
         <Route path="analytics" element={<Analytics />} />
         <Route path="discord" element={<DiscordSettings />} />
         <Route path="zendesk" element={<Zendesk />} />
+        <Route path="zendesk-settings" element={<ZendeskSettings />} />
         <Route path="discord-drafts" element={<DiscordDrafts />} />
         <Route path="api-integrations" element={<ApiIntegrations />} />
         <Route path="discord-app-setup" element={<AdminOnlyRoute><DiscordAppSetup /></AdminOnlyRoute>} />

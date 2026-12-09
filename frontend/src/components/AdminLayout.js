@@ -2,7 +2,7 @@ import { Outlet, NavLink, useNavigate } from "react-router-dom";
 import { useAuth } from "@/context/AuthContext";
 import {
   LayoutDashboard, BookOpen, MessageSquare, Settings,
-  BarChart2, Zap, Code2, ExternalLink, Bot, LogOut, ChevronDown, Shield, Users, HelpCircle, SlidersHorizontal, Headphones, Plug, Inbox,
+  BarChart2, Zap, Code2, ExternalLink, Bot, LogOut, ChevronDown, Shield, Users, HelpCircle, SlidersHorizontal, Headphones, Plug, Inbox, Wrench,
 } from "lucide-react";
 import { useState } from "react";
 import { colors, fonts, radius } from "@/theme";
@@ -12,9 +12,10 @@ const ALL_NAV_ITEMS = [
   { path: "/admin/instances", label: "Bot Instances", icon: Shield, adminOnly: true },
   { path: "/admin/users", label: "Assign Users", icon: Users, adminOnly: true },
   { path: "/admin/settings", label: "Bot Settings", icon: Settings },
-  { path: "/admin/discord", label: "Discord Channel", icon: Zap },
+  { path: "/admin/discord", label: "Discord Settings", icon: Zap },
   { path: "/admin/discord-drafts", label: "Discord Drafts", icon: Inbox },
-  { path: "/admin/zendesk", label: "Zendesk", icon: Headphones },
+  { path: "/admin/zendesk-settings", label: "Zendesk Settings", icon: Wrench },
+  { path: "/admin/zendesk", label: "Zendesk Drafts", icon: Headphones },
   { path: "/admin/api-integrations", label: "API Integrations", icon: Plug },
   { path: "/admin/knowledge", label: "Knowledge Base", icon: BookOpen },
   { path: "/admin/conversations", label: "Conversations", icon: MessageSquare },
