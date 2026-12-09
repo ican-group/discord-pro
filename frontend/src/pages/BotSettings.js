@@ -3,7 +3,7 @@ import api from "../utils/api";
 import { useAuth } from "../context/AuthContext";
 import { toast } from "sonner";
 import { Link } from "react-router-dom";
-import { Save, Eye, EyeOff, Cpu, Key } from "lucide-react";
+import { Save, Eye, EyeOff, Cpu, Key, Lightbulb } from "lucide-react";
 import { colors, fonts, T, onFocus, onBlur } from "../theme";
 
 // What each model does when no effort is sent (mirrors MODEL_DEFAULT_EFFORT in server.py).
