@@ -31,8 +31,10 @@ Give Zendesk ticket summaries their own instructions, so that:
   always kept.
 - When empty, the summary uses the built-in brief and the persona only. There is no
   fallback to Custom Instructions, so chat rules never shape summaries implicitly.
-- Bot Settings shows a "Zendesk Summary Instructions" box under Custom Instructions, and the
-  Custom Instructions hint says where those rules apply.
+- Zendesk Settings shows a "Zendesk Summary Instructions" box (it was on Bot Settings, under Custom
+  Instructions, until it moved with the other Zendesk settings), and the Custom Instructions hint on
+  Bot Settings says where those rules apply. The Zendesk Settings page saves only its own fields, and
+  Bot Settings no longer sends them, so neither page overwrites the other.
 
 ## Migration
 

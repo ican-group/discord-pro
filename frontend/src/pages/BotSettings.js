@@ -12,13 +12,12 @@ const EFFORT_LABEL = { low: "Low", medium: "Medium", high: "High" };
 export default function BotSettings() {
   const { selectedInstance } = useAuth();
   const instanceId = selectedInstance?.id;
-  const [config, setConfig] = useState({ name: "", persona: "", custom_instructions: "", zendesk_summary_instructions: "", tone_instructions: "", manual_tone_examples: [], model: "claude-sonnet-5-5", effort: null, kb_focus: null, zendesk_ticket_engine: "builtin" });
+  const [config, setConfig] = useState({ name: "", persona: "", custom_instructions: "", tone_instructions: "", manual_tone_examples: [], model: "claude-sonnet-5-5", effort: null, kb_focus: null });
   const [effortRec, setEffortRec] = useState(null);
   const [saving, setSaving] = useState(false);
   const [showPreview, setShowPreview] = useState(false);
   const [apiKeyInput, setApiKeyInput] = useState("");
   const [apiKeySet, setApiKeySet] = useState(false);
-  const [ticketAgentAvailable, setTicketAgentAvailable] = useState(false);
   const [showApiKey, setShowApiKey] = useState(false);
   const [approvedCount, setApprovedCount] = useState(0);
   const [newEx, setNewEx] = useState({ label: "", user_msg: "", bot_msg: "" });
@@ -27,8 +26,7 @@ export default function BotSettings() {
   useEffect(() => {
     api.get(`/admin/bot-config`).then(r => {
       if (r.data) {
-        setConfig({ name: r.data.name || "", persona: r.data.persona || "", custom_instructions: r.data.custom_instructions || "", zendesk_summary_instructions: r.data.zendesk_summary_instructions || "", tone_instructions: r.data.tone_instructions || "", manual_tone_examples: r.data.manual_tone_examples || [], model: r.data.model || "claude-sonnet-5-5", effort: r.data.effort || null, kb_focus: Number.isInteger(r.data.kb_focus) ? r.data.kb_focus : null, zendesk_ticket_engine: r.data.zendesk_ticket_engine === "external" ? "external" : "builtin" });
-        setTicketAgentAvailable(Boolean(r.data.ticket_agent_available));
+        setConfig({ name: r.data.name || "", persona: r.data.persona || "", custom_instructions: r.data.custom_instructions || "", tone_instructions: r.data.tone_instructions || "", manual_tone_examples: r.data.manual_tone_examples || [], model: r.data.model || "claude-sonnet-5-5", effort: r.data.effort || null, kb_focus: Number.isInteger(r.data.kb_focus) ? r.data.kb_focus : null });
         setApiKeySet(r.data.api_key_set || false);
         setApiKeyInput("");
       }
@@ -47,8 +45,6 @@ export default function BotSettings() {
       // "default" clears a saved Knowledge Base Focus so the current behaviour applies.
       const payload = { ...config, effort: config.effort || "default", kb_focus: Number.isInteger(config.kb_focus) ? config.kb_focus : "default" };
       if (apiKeyInput.trim()) payload.api_key = apiKeyInput.trim();
-      // Spec 027: only send the choice when this server offers the agent.
-      if (!ticketAgentAvailable) delete payload.zendesk_ticket_engine;
       await api.put(`/admin/bot-config`, payload);
       if (apiKeyInput.trim()) { setApiKeySet(true); setApiKeyInput(""); }
       toast.success("Settings saved");
@@ -263,44 +259,6 @@ export default function BotSettings() {
               data-testid="bot-instructions-input" onFocus={onFocus} onBlur={onBlur} />
             <p style={T.hint}>These rules override everything else. They apply to chat replies (web, Discord and API) and to Zendesk suggested replies, but not to Zendesk ticket summaries.</p>
           </div>
-
-          <div style={{ ...T.card, marginBottom: "20px" }}>
-            <p style={T.sectionTitle}>Zendesk Summary Instructions</p>
-            <p style={T.sectionSub}>Format and rules for AI ticket summaries on the Zendesk page.</p>
-            <textarea style={{ ...T.textarea, minHeight: "100px" }} value={config.zendesk_summary_instructions}
-              onChange={e => setConfig(p => ({ ...p, zendesk_summary_instructions: e.target.value }))}
-              placeholder="Use the sections Overview, Action Taken and Last Update from Customer. Aim for one to three sentences per section..."
-              data-testid="bot-zendesk-summary-instructions-input" onFocus={onFocus} onBlur={onBlur} />
-            <p style={T.hint}>Used only for Zendesk ticket summaries, and never sent to chat replies. Takes precedence over the built-in summary brief on length, structure and content. Leave blank to use the built-in brief.</p>
-          </div>
-
-          {ticketAgentAvailable && (
-          <div style={{ ...T.card, marginBottom: "20px" }}>
-            <p style={T.sectionTitle}>Zendesk Ticket Analysis</p>
-            <p style={T.sectionSub}>What writes the ticket summaries and suggested solutions on the Zendesk page.</p>
-            <div role="group" aria-label="Zendesk ticket analysis" style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "8px" }}>
-              {[
-                { value: "builtin", label: "Built-in", sub: "BridgeBot" },
-                { value: "external", label: "External agent", sub: "Ticket Analysis Agent" },
-              ].map(({ value, label, sub }) => {
-                const active = config.zendesk_ticket_engine === value;
-                return (
-                  <button key={value} type="button" aria-pressed={active} data-testid={`zendesk-engine-${value}`}
-                    onClick={() => setConfig(p => ({ ...p, zendesk_ticket_engine: value }))}
-                    style={{
-                      padding: "10px 8px", borderRadius: "8px", border: `1px solid ${active ? colors.brand.light : colors.border.default}`,
-                      backgroundColor: active ? "rgba(59,130,246,0.1)" : colors.bg.panel,
-                      cursor: "pointer", textAlign: "center", transition: "all 0.2s",
-                    }}>
-                    <p style={{ fontFamily: fonts.body, fontSize: "12px", fontWeight: "600", color: active ? colors.brand.light : colors.text.primary, margin: 0 }}>{label}</p>
-                    <p style={{ fontFamily: fonts.mono, fontSize: "9px", color: colors.text.muted, margin: "2px 0 0", textTransform: "uppercase", letterSpacing: "0.08em" }}>{sub}</p>
-                  </button>
-                );
-              })}
-            </div>
-            <p style={T.hint}>The external agent reads the whole ticket thread once and writes both the summary and the suggested solution from it. It returns "Needs agent review" instead of follow-up questions when the Knowledge Base doesn't support a fix. It doesn't fill in the solution to save on solved tickets. It uses this bot's model, API key, persona and instructions.</p>
-          </div>
-          )}
 
           <div style={{ display: "flex", gap: "12px" }}>
             <button onClick={save} disabled={saving} data-testid="save-settings-btn"

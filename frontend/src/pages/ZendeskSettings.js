@@ -2,7 +2,9 @@ import { useEffect, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import { useAuth } from "@/context/AuthContext";
 import api from "@/utils/api";
-import { T } from "@/theme";
+import { toast } from "sonner";
+import { Save } from "lucide-react";
+import { colors, fonts, T, onFocus, onBlur } from "@/theme";
 
 const outcomes = {
   connected: "Zendesk authorized successfully.",
@@ -82,12 +84,97 @@ function ZendeskConnection({ instanceId }) {
   );
 }
 
+const ENGINES = [
+  { value: "builtin", label: "Built-in", sub: "BridgeBot" },
+  { value: "external", label: "External agent", sub: "Ticket Analysis Agent" },
+];
+
+// Zendesk Ticket Analysis and Summary Instructions: bot settings used only for Zendesk tickets.
+// Saved on their own, so Bot Settings and this page don't overwrite each other.
+function ZendeskAnalysisSettings({ instanceId }) {
+  const [summaryInstructions, setSummaryInstructions] = useState("");
+  const [engine, setEngine] = useState("builtin");
+  const [agentAvailable, setAgentAvailable] = useState(false);
+  const [loaded, setLoaded] = useState(false);
+  const [saving, setSaving] = useState(false);
+
+  useEffect(() => {
+    setLoaded(false);
+    api.get("/admin/bot-config").then(({ data }) => {
+      setSummaryInstructions(data?.zendesk_summary_instructions || "");
+      setEngine(data?.zendesk_ticket_engine === "external" ? "external" : "builtin");
+      setAgentAvailable(Boolean(data?.ticket_agent_available));
+      setLoaded(true);
+    }).catch(() => toast.error("Couldn’t load the Zendesk ticket settings"));
+  }, [instanceId]);
+
+  async function save() {
+    setSaving(true);
+    try {
+      const payload = { zendesk_summary_instructions: summaryInstructions };
+      // Spec 027: only send the choice when this server offers the agent.
+      if (agentAvailable) payload.zendesk_ticket_engine = engine;
+      await api.put("/admin/bot-config", payload);
+      toast.success("Zendesk settings saved");
+    } catch (requestError) {
+      const detail = requestError.response?.data?.detail;
+      toast.error(typeof detail === "string" ? detail : "Failed to save Zendesk settings");
+    } finally { setSaving(false); }
+  }
+
+  if (!loaded) return null;
+  return (
+    <>
+      {agentAvailable && (
+      <div style={{ ...T.card, maxWidth: 640, marginTop: 20 }}>
+        <p style={T.sectionTitle}>Zendesk Ticket Analysis</p>
+        <p style={T.sectionSub}>What writes the ticket summaries and suggested solutions on the Zendesk Drafts page.</p>
+        <div role="group" aria-label="Zendesk ticket analysis" style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "8px" }}>
+          {ENGINES.map(({ value, label, sub }) => {
+            const active = engine === value;
+            return (
+              <button key={value} type="button" aria-pressed={active} data-testid={`zendesk-engine-${value}`}
+                onClick={() => setEngine(value)}
+                style={{
+                  padding: "10px 8px", borderRadius: "8px", border: `1px solid ${active ? colors.brand.light : colors.border.default}`,
+                  backgroundColor: active ? "rgba(59,130,246,0.1)" : colors.bg.panel,
+                  cursor: "pointer", textAlign: "center", transition: "all 0.2s",
+                }}>
+                <p style={{ fontFamily: fonts.body, fontSize: "12px", fontWeight: "600", color: active ? colors.brand.light : colors.text.primary, margin: 0 }}>{label}</p>
+                <p style={{ fontFamily: fonts.mono, fontSize: "9px", color: colors.text.muted, margin: "2px 0 0", textTransform: "uppercase", letterSpacing: "0.08em" }}>{sub}</p>
+              </button>
+            );
+          })}
+        </div>
+        <p style={T.hint}>The external agent reads the whole ticket thread once and writes both the summary and the suggested solution from it. It returns "Needs agent review" instead of follow-up questions when the Knowledge Base doesn't support a fix. It doesn't fill in the solution to save on solved tickets. It uses this bot's model, API key, persona and instructions.</p>
+      </div>
+      )}
+
+      <div style={{ ...T.card, maxWidth: 640, marginTop: 20 }}>
+        <p style={T.sectionTitle}>Zendesk Summary Instructions</p>
+        <p style={T.sectionSub}>Format and rules for AI ticket summaries on the Zendesk Drafts page.</p>
+        <textarea style={{ ...T.textarea, minHeight: "100px" }} value={summaryInstructions}
+          onChange={(e) => setSummaryInstructions(e.target.value)}
+          placeholder="Use the sections Overview, Action Taken and Last Update from Customer. Aim for one to three sentences per section..."
+          data-testid="bot-zendesk-summary-instructions-input" onFocus={onFocus} onBlur={onBlur} />
+        <p style={T.hint}>Used only for Zendesk ticket summaries, and never sent to chat replies. Takes precedence over the built-in summary brief on length, structure and content. Leave blank to use the built-in brief.</p>
+      </div>
+
+      <button onClick={save} disabled={saving} data-testid="save-zendesk-settings-btn"
+        style={{ ...T.btnPrimary, opacity: saving ? 0.6 : 1, marginTop: 20 }}>
+        <Save size={13} /> {saving ? "Saving..." : "Save Zendesk Settings"}
+      </button>
+    </>
+  );
+}
+
 export default function ZendeskSettings() {
   const { selectedInstance } = useAuth();
   return (
     <div>
       <h1 style={T.h1}>Zendesk Settings</h1>
       {selectedInstance && <ZendeskConnection key={selectedInstance.id} instanceId={selectedInstance.id} />}
+      {selectedInstance && <ZendeskAnalysisSettings key={`analysis-${selectedInstance.id}`} instanceId={selectedInstance.id} />}
     </div>
   );
 }
