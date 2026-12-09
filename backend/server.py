@@ -300,6 +300,10 @@ class DiscordConfigUpdate(BaseModel):
     draft_agent_channel_ids: Optional[List[str]] = None  # empty = monitored_channel_ids
     draft_agent_model: Optional[str] = None
     draft_agent_hold_replies: Optional[bool] = None  # no auto-reply to drafted messages: staff review first
+    # Discord's own Anthropic key: used for Discord replies and sent to the Discord Drafts agent,
+    # instead of the workspace or server key. "" removes it. Never returned.
+    discord_api_key: Optional[str] = None
+    discord_api_key_label: Optional[str] = None
 
 
 # ==================== JWT AUTH HELPERS ====================
@@ -1574,10 +1578,10 @@ async def call_claude(session_id: str, user_message: str, system_prompt: str,
                       instance_id: str = "default", platform: str = "web",
                       model: str = None, instance_api_key: str = None,
                       effort: Optional[str] = None, task: Optional[str] = None,
-                      ref: Optional[str] = None) -> str:
+                      ref: Optional[str] = None, key_source: Optional[str] = None) -> str:
     api_key = instance_api_key or os.environ.get("ANTHROPIC_API_KEY") or os.environ.get("CLAUDE_API_KEY", "")
     # Which key paid and what the call was for, for API key activity (key_usage); never the key itself.
-    usage_extra = {**key_usage.key_fields(instance_api_key), "task": task, "ref": ref}
+    usage_extra = {**key_usage.key_fields(instance_api_key, key_source), "task": task, "ref": ref}
     if not api_key:
         raise HTTPException(status_code=500, detail="LLM API key not configured")
 
@@ -1719,6 +1723,26 @@ _handoff_channels: Dict[str, datetime] = {}  # {channel_id: last_staff_timestamp
 # Discord Draft Agent: drafts run in the background and wait for staff review on the Discord Drafts page
 # (see discord_draft_agent_connection.py).
 _draft_dispatcher = draftagent.DraftDispatcher()
+
+
+async def _log_draft_agent_usage(instance_id: str, cfg: dict, trigger, result: Optional[dict] = None,
+                                 error: Optional[str] = None) -> None:
+    """One llm_usage row per Discord Drafts agent run (API key activity, spec 031): the Discord key
+    when set, else the agent's own key (not known here)."""
+    key = key_usage.discord_key(cfg)
+    model = (result or {}).get("model") or cfg.get(draftagent.MODEL_FIELD) or ""
+    in_tok, out_tok = draftagent.usage(result or {})
+    channel = getattr(getattr(trigger, "channel", None), "name", "") or ""
+    await _log_llm_usage(
+        instance_id, f"discord-draft-{(result or {}).get('run_id') or uuid.uuid4()}", "discord", model, model,
+        error is None, 0, False, None if error is None else "draft_agent", in_tok, out_tok,
+        **key_usage.key_fields(key, "discord" if key else "agent_own"), task="discord_draft",
+        ref=f"#{channel}" if channel else None)
+    if error:
+        _draft_agent_errors[instance_id] = {"at": datetime.now(timezone.utc).isoformat(), "error": error[:300]}
+
+
+_draft_agent_errors: dict = {}  # instance_id -> the latest failed draft run (also in llm_usage)
 _draft_store = draftagent.DraftStore(db[draftagent.DRAFTS_COLLECTION])
 _draft_released: set = set()  # held message IDs handed back to the bot's normal reply (nothing to draft)
 _draft_greeted: Dict[str, datetime] = {}         # "instance:channel:member" -> their last greeting
@@ -1821,7 +1845,7 @@ async def _discord_reply(instance_id: str, live_cfg: dict, user_text: str, sessi
     allow_skip = passive_mode and not is_mentioned and not is_dm
     system_prompt = build_system_prompt(bot_config, knowledge, tone, passive_mode=passive_mode, allow_skip=allow_skip, lookup_context=lookup, lookup_hint=looked.get("hint", ""))
     async with (typing() if typing else contextlib.nullcontext()):
-        response = await call_claude(session_id, user_text, system_prompt, instance_id=instance_id, platform="discord", model=bot_config.get("model"), instance_api_key=bot_config.get("api_key"), effort=bot_config.get("effort"), task="discord_reply", ref="DM" if is_dm else None)
+        response = await call_claude(session_id, user_text, system_prompt, instance_id=instance_id, platform="discord", model=bot_config.get("model"), instance_api_key=key_usage.discord_key(live_cfg) or bot_config.get("api_key"), effort=bot_config.get("effort"), task="discord_reply", ref="DM" if is_dm else None, key_source="discord" if key_usage.discord_key(live_cfg) else None)
     # Passive mode: detect [SKIP] sentinel and stay silent
     if allow_skip and response and response.strip().upper().startswith("[SKIP]"):
         logger.info(f"[PASSIVE] instance={instance_id[:12]} channel={channel_id} — skipped (no confident answer)")
@@ -1975,7 +1999,11 @@ async def start_shared_discord_bot(token: str):
                 if draftagent.hold_replies(live_cfg) and draftagent.is_greeting(message.content):
                     await _draft_greeting(message, instance_id)
                     return
+                async def _draft_failed(error, trigger, _instance_id=instance_id, _cfg=live_cfg):
+                    await _log_draft_agent_usage(_instance_id, _cfg, trigger, error=error)
+
                 async def _save_draft(result, trigger, _instance_id=instance_id, _cfg=live_cfg):
+                    await _log_draft_agent_usage(_instance_id, _cfg, trigger, result=result)
                     saved = await _draft_store.save(_instance_id, result,
                                                     guild_id=str(trigger.guild.id) if trigger.guild else None,
                                                     jump_url=getattr(trigger, "jump_url", "") or "")
@@ -1991,7 +2019,7 @@ async def start_shared_discord_bot(token: str):
                         logger.info(f"[draft-agent] nothing to draft for message {trigger.id}: bot replies as normal")
                         _draft_released.add(trigger.id)
                         await on_message(trigger)
-                _draft_dispatcher.submit(message, instance_id, live_cfg, _save_draft)
+                _draft_dispatcher.submit(message, instance_id, live_cfg, _save_draft, on_error=_draft_failed)
                 if draftagent.hold_replies(live_cfg):
                     logger.info(f"[draft-agent] holding bot reply for review: message {message.id} in channel {channel_id}")
                     return
@@ -3574,23 +3602,35 @@ _USAGE_FIELDS = {"_id": 0, "timestamp": 1, "instance_id": 1, "session_id": 1, "p
                  "used_fallback": 1, "key_source": 1, "key_id": 1, "key_last4": 1, "task": 1, "ref": 1}
 
 
+async def _discord_key_configs() -> list:
+    return await db.discord_config.find(
+        {key_usage.DISCORD_KEY_FIELD: {"$nin": [None, ""]}},
+        {"_id": 0, "instance_id": 1, key_usage.DISCORD_KEY_FIELD: 1, key_usage.DISCORD_LABEL_FIELD: 1}).to_list(1000)
+
+
 async def _key_labels() -> dict:
     configs = await db.bot_config.find({"api_key": {"$nin": [None, ""]}},
                                        {"_id": 0, "api_key": 1, "api_key_label": 1}).to_list(1000)
-    return key_usage.labels_for(configs)
+    return key_usage.labels_for(configs, await _discord_key_configs())
 
 
 @api_router.get("/admin/key-activity")
 async def key_activity(instance_id: str = Depends(get_instance_access), task: Optional[str] = None,
-                       model: Optional[str] = None, limit: int = 200):
+                       model: Optional[str] = None, limit: int = 200, scope: Optional[str] = None):
     """This workspace's Claude calls in the last 30 days: when, what for, model, tokens, estimated
-    cost and which key paid, plus the key its calls use now."""
+    cost and which key paid, plus the key its calls use now. scope=discord: Discord work only
+    (replies and Drafts agent runs), with the keys Discord uses."""
     config = await db.bot_config.find_one({"instance_id": instance_id}, {"_id": 0}) or {}
     rows = await db.llm_usage.find(
         {"instance_id": instance_id, "timestamp": {"$gte": key_usage.since(KEY_ACTIVITY_DAYS)}}, _USAGE_FIELDS,
     ).sort("timestamp", -1).to_list(5000)
     labels = await _key_labels()
     activity = [key_usage.activity_row(r, labels) for r in rows]
+    discord_keys = None
+    if scope == "discord":
+        activity = [a for a in activity if a["task"] in key_usage.DISCORD_TASKS]
+        dcfg = await db.discord_config.find_one({"instance_id": instance_id}, {"_id": 0}) or {}
+        discord_keys = key_usage.discord_keys_in_use(dcfg, config)
     shown = [a for a in activity if (not task or a["task"] == task) and (not model or a["model"] == model)]
     return {
         "key": key_usage.workspace_key(config),
@@ -3599,8 +3639,10 @@ async def key_activity(instance_id: str = Depends(get_instance_access), task: Op
                   if any(a["task"] == t for a in activity)],
         "models": sorted({a["model"] for a in activity if a["model"]}),
         "rows": shown[:max(1, min(limit, KEY_ACTIVITY_ROWS))],
-        "own_key_agents_note": "The Discord Drafts agent and the GridScan agent use their own keys, "
-                               "set in their own .env files; their usage isn't shown here.",
+        "discord_keys": discord_keys,
+        "own_key_agents_note": "The Discord Drafts agent shows here when it runs; it uses the Discord key "
+                               "(Discord Settings) when one is set, else its own. The GridScan agent uses "
+                               "its own key and isn't shown.",
     }
 
 
@@ -3615,9 +3657,10 @@ async def keys_overview(current_user: dict = Depends(require_admin)):
         {"timestamp": {"$gte": key_usage.since(KEY_ACTIVITY_DAYS)}, "key_id": {"$nin": [None, ""]}},
         _USAGE_FIELDS,
     ).to_list(50000)
-    labels = key_usage.labels_for(configs)
+    discord_configs = await _discord_key_configs()
+    labels = key_usage.labels_for(configs, discord_configs)
     activity = [{**key_usage.activity_row(r, labels), "key_id": r.get("key_id")} for r in rows]
-    return {"keys": key_usage.keys_overview(configs, names, activity),
+    return {"keys": key_usage.keys_overview(configs, names, activity, discord_configs),
             "server_label_env": key_usage.SERVER_KEY_LABEL_ENV}
 
 
@@ -4673,6 +4716,9 @@ async def get_discord_config(instance_id: str = Depends(get_instance_access)):
         config["has_bot_token"] = has_token
         config.pop("bot_token", None)
         config.pop("oauth_access_token", None)
+        discord_key = config.pop(key_usage.DISCORD_KEY_FIELD, None) or ""
+        config["discord_api_key_set"] = bool(discord_key.strip())
+        config["discord_api_key_last4"] = key_usage.last4(discord_key.strip())
     else:
         config = {"is_active": False, "has_bot_token": bool(app_creds["bot_token"]), "oauth_connected": False}
     config["oauth_enabled"] = bool(app_creds["client_id"])
@@ -4682,6 +4728,8 @@ async def get_discord_config(instance_id: str = Depends(get_instance_access)):
 @api_router.put("/discord/config")
 async def update_discord_config(body: DiscordConfigUpdate, instance_id: str = Depends(get_instance_access)):
     update = {k: v for k, v in body.dict().items() if v is not None}
+    if key_usage.DISCORD_KEY_FIELD in update:
+        update[key_usage.DISCORD_KEY_FIELD] = update[key_usage.DISCORD_KEY_FIELD].strip()
     update["updated_at"] = datetime.now(timezone.utc).isoformat()
     update["instance_id"] = instance_id
     await db.discord_config.update_one({"instance_id": instance_id}, {"$set": update}, upsert=True)
@@ -6145,6 +6193,36 @@ async def discord_draft_agent_health(instance_id: str = Depends(get_instance_acc
     return await draftagent.health()
 
 
+@api_router.get("/discord/draft-agent/status")
+async def discord_draft_agent_status(instance_id: str = Depends(get_instance_access)):
+    """Is the Discord Drafts agent connected and working for this workspace: configured, reachable
+    and healthy now, drafting turned on, the key it uses, and its latest successful and failed runs."""
+    config = await db.discord_config.find_one({"instance_id": instance_id}, {"_id": 0}) or {}
+    bot_config = await db.bot_config.find_one({"instance_id": instance_id}, {"_id": 0}) or {}
+    health = await draftagent.health() if draftagent.available() else {"ok": False, "error": "not configured"}
+    runs = {"instance_id": instance_id, "task": "discord_draft"}
+    last_ok = await db.llm_usage.find_one({**runs, "success": True}, {"_id": 0, "timestamp": 1, "ref": 1},
+                                          sort=[("timestamp", -1)])
+    last_fail = await db.llm_usage.find_one({**runs, "success": False}, {"_id": 0, "timestamp": 1, "ref": 1},
+                                            sort=[("timestamp", -1)])
+    day = key_usage.since(1)
+    counts = await _draft_store.counts(instance_id)
+    fail_detail = _draft_agent_errors.get(instance_id)
+    return {
+        "configured": draftagent.available(),
+        "health": health,
+        "enabled": bool(config.get(draftagent.ENABLED_FIELD)),
+        "bot_online": bool(_shared_discord_client and _shared_discord_client.is_ready()),
+        "key": key_usage.discord_keys_in_use(config, bot_config)["drafts"],
+        "last_success": last_ok,
+        "last_failure": {**(last_fail or {}), **({"error": fail_detail["error"]} if fail_detail and last_fail
+                                                 and fail_detail["at"] >= last_fail["timestamp"] else {})} or None,
+        "runs_24h": await db.llm_usage.count_documents({**runs, "timestamp": {"$gte": day}}),
+        "failures_24h": await db.llm_usage.count_documents({**runs, "success": False, "timestamp": {"$gte": day}}),
+        "pending_drafts": (counts or {}).get("pending", 0),
+    }
+
+
 @api_router.get("/discord/drafts/{draft_id}")
 async def get_discord_draft(draft_id: str, instance_id: str = Depends(get_instance_access)):
     return draftagent.detail_view(await _discord_draft_or_404(instance_id, draft_id))
@@ -6218,11 +6296,14 @@ async def regenerate_discord_draft(draft_id: str, body: Optional[DiscordDraftReg
         if not trigger:
             raise HTTPException(409, "The member's message was deleted, so the conversation can't be read again")
     payload = await draftagent.build_payload(instance_id, trigger, staff_role,
-                                             model=config.get(draftagent.MODEL_FIELD) or None)
+                                             model=config.get(draftagent.MODEL_FIELD) or None,
+                                             api_key=draftagent.discord_api_key(config) or None)
     try:
         result = await draftagent.draft(payload)
     except draftagent.DraftAgentError as e:
+        await _log_draft_agent_usage(instance_id, config, trigger, error=str(e))
         raise HTTPException(502, str(e))
+    await _log_draft_agent_usage(instance_id, config, trigger, result=result)
     saved = await _draft_store.replace_result(instance_id, draft_id, result, retarget=retarget,
                                               jump_url=(getattr(trigger, "jump_url", "") or "") if retarget else None)
     return draftagent.detail_view(saved)

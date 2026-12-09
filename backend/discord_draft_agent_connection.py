@@ -181,7 +181,8 @@ def message_payload(message, staff_role_name: str = "", staff_ids: Optional[Iter
 
 
 async def build_payload(instance_id: str, trigger, staff_role_name: str = "", limit: int = HISTORY_LIMIT,
-                        staff_ids: Optional[Iterable[str]] = None, model: Optional[str] = None) -> Dict[str, Any]:
+                        staff_ids: Optional[Iterable[str]] = None, model: Optional[str] = None,
+                        api_key: Optional[str] = None) -> Dict[str, Any]:
     """The trigger plus recent history from the same channel or thread."""
     history: List = [m async for m in trigger.channel.history(limit=limit, before=trigger)]
     staff = set(staff_ids) if staff_ids is not None else None
@@ -192,7 +193,13 @@ async def build_payload(instance_id: str, trigger, staff_role_name: str = "", li
                "trigger_message_id": str(trigger.id), "messages": messages}
     if model:
         payload["model"] = model
+    if api_key:  # the workspace's Discord key (Discord Settings); else the agent uses its own
+        payload["api_key"] = api_key
     return payload
+
+
+def discord_api_key(config: Optional[Dict[str, Any]]) -> str:
+    return ((config or {}).get("discord_api_key") or "").strip()
 
 
 # ---------- calling the agent ----------
@@ -247,7 +254,9 @@ async def health() -> Dict[str, Any]:
             return {"ok": False, "error": f"HTTP {r.status_code}"}
         data = r.json()
         return {"ok": bool(data.get("ok")), "warnings": data.get("warnings") or [],
-                "kb": (data.get("kb") or {}).get("mode"), "gridscan": (data.get("gridscan") or {}).get("mode")}
+                "kb": (data.get("kb") or {}).get("mode"), "gridscan": (data.get("gridscan") or {}).get("mode"),
+                "own_key_configured": bool(data.get("llm_key_configured")),
+                "default_model": data.get("default_model")}
     except Exception as e:
         return {"ok": False, "error": type(e).__name__}
 
@@ -508,18 +517,19 @@ class DraftDispatcher:
 
     def submit(self, trigger, instance_id: str, config: Dict[str, Any],
                on_result: Callable[[Dict[str, Any], Any], Awaitable[None]],
-               staff_ids: Optional[Iterable[str]] = None) -> asyncio.Task:
+               staff_ids: Optional[Iterable[str]] = None,
+               on_error: Optional[Callable[[str, Any], Awaitable[None]]] = None) -> asyncio.Task:
         key = f"{instance_id}:{trigger.channel.id}:{trigger.author.id}"
         earlier = self._waiting.get(key)
         if earlier and not earlier.done():
             earlier.cancel()  # still in its wait: the newer message replaces it
-        task = asyncio.create_task(self._run(key, trigger, instance_id, config, on_result, staff_ids))
+        task = asyncio.create_task(self._run(key, trigger, instance_id, config, on_result, staff_ids, on_error))
         self._waiting[key] = task
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
         return task
 
-    async def _run(self, key, trigger, instance_id, config, on_result, staff_ids):
+    async def _run(self, key, trigger, instance_id, config, on_result, staff_ids, on_error=None):
         try:
             await asyncio.sleep(self.debounce)
         except asyncio.CancelledError:
@@ -528,11 +538,27 @@ class DraftDispatcher:
             del self._waiting[key]  # from here on a newer message starts its own run
         try:
             payload = await build_payload(instance_id, trigger, config.get("staff_role_name") or "",
-                                          staff_ids=staff_ids, model=config.get(MODEL_FIELD) or None)
+                                          staff_ids=staff_ids, model=config.get(MODEL_FIELD) or None,
+                                          api_key=discord_api_key(config) or None)
             result = await draft(payload)
             logger.info("[draft-agent] trigger=%s status=%s", trigger.id, result.get("status"))
-            await on_result(result, trigger)
         except DraftAgentError as e:
             logger.warning("[draft-agent] trigger=%s: %s", trigger.id, e)
-        except Exception:
+            await self._report(on_error, str(e), trigger)
+            return
+        except Exception as e:
             logger.exception("[draft-agent] trigger=%s failed", trigger.id)
+            await self._report(on_error, f"{type(e).__name__}: {str(e)[:200]}", trigger)
+            return
+        try:
+            await on_result(result, trigger)
+        except Exception:
+            logger.exception("[draft-agent] trigger=%s: saving the draft failed", trigger.id)
+
+    @staticmethod
+    async def _report(on_error, message: str, trigger) -> None:
+        if on_error:
+            try:
+                await on_error(message, trigger)
+            except Exception:
+                logger.exception("[draft-agent] trigger=%s: recording the failure failed", trigger.id)

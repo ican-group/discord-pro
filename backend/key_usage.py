@@ -38,7 +38,14 @@ TASK_LABELS = {
     "zendesk_summary": "Zendesk ticket summary",
     "zendesk_draft": "Zendesk suggested reply",
     "ticket_agent": "ZD agent ticket analysis",
+    "discord_draft": "Discord Drafts agent draft",
 }
+DISCORD_TASKS = ("discord_reply", "discord_draft")
+# Discord Settings' own key: used for Discord replies and sent to the Discord Drafts agent.
+DISCORD_KEY_FIELD = "discord_api_key"
+DISCORD_LABEL_FIELD = "discord_api_key_label"
+SOURCE_LABELS = {"server": "Server key", "workspace": "Workspace key", "discord": "Discord key",
+                 "agent_own": "Drafts agent's own key"}
 # Rows logged before tasks were recorded: work it out from the platform and session id.
 _PLATFORM_TASKS = {"discord": "discord_reply", "web": "web_chat", "api": "api_chat"}
 _SESSION_TASKS = (("ticket-agent-", "ticket_agent"), ("zendesk-spam-", "zendesk_spam_check"),
@@ -63,11 +70,30 @@ def last4(api_key: Optional[str]) -> Optional[str]:
     return api_key[-4:] if api_key and len(api_key) >= 8 else None
 
 
-def key_fields(instance_api_key: Optional[str]) -> Dict[str, Optional[str]]:
-    """The llm_usage fields for the key a call used: the workspace key when set, else the server key."""
-    source = "workspace" if instance_api_key else "server"
+def key_fields(instance_api_key: Optional[str], source: Optional[str] = None) -> Dict[str, Optional[str]]:
+    """The llm_usage fields for the key a call used: the given key (as source, default "workspace")
+    when set, else the server key. source "agent_own": the Drafts agent's own key, unknown here."""
+    if source == "agent_own":
+        return {"key_source": "agent_own", "key_id": None, "key_last4": None}
+    source = (source or "workspace") if instance_api_key else "server"
     key = instance_api_key or server_api_key()
     return {"key_source": source, "key_id": key_id(key), "key_last4": last4(key)}
+
+
+def discord_key(discord_config: Optional[Dict[str, Any]]) -> str:
+    return ((discord_config or {}).get(DISCORD_KEY_FIELD) or "").strip()
+
+
+def discord_keys_in_use(discord_config: Optional[Dict[str, Any]], bot_config: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """What pays for Discord work: replies and drafts use the Discord key when set; otherwise replies
+    use the workspace or server key and drafts the Drafts agent's own key."""
+    k = discord_key(discord_config)
+    if k:
+        own = key_summary("discord", k, (discord_config or {}).get(DISCORD_LABEL_FIELD) or "Discord key")
+        return {"discord_key_set": True, "replies": own, "drafts": own}
+    return {"discord_key_set": False, "replies": workspace_key(bot_config),
+            "drafts": {"source": "agent_own", "key_id": None, "last4": None,
+                       "label": SOURCE_LABELS["agent_own"], "set": True}}
 
 
 def estimate_cost(model: Optional[str], input_tokens: int, output_tokens: int) -> Optional[float]:
@@ -97,7 +123,7 @@ def work_label(row: Dict[str, Any]) -> str:
         return f"{label}, ticket #{ref}"
     if ref and task == "zendesk_spam_check":
         return f"{label} ({ref} tickets)"
-    if ref and task == "discord_reply":
+    if ref and task in ("discord_reply", "discord_draft"):
         return f"{label} ({ref})"
     return label
 
@@ -165,8 +191,9 @@ def workspace_key(config: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     return key_summary("server", server_api_key(), server_key_label())
 
 
-def labels_for(configs: Iterable[Dict[str, Any]]) -> Dict[str, str]:
-    """key_id -> label, for the server key and every workspace key that has one."""
+def labels_for(configs: Iterable[Dict[str, Any]],
+               discord_configs: Iterable[Dict[str, Any]] = ()) -> Dict[str, str]:
+    """key_id -> label, for the server key, every workspace key and every Discord key."""
     out: Dict[str, str] = {}
     server = server_api_key()
     if server:
@@ -174,6 +201,10 @@ def labels_for(configs: Iterable[Dict[str, Any]]) -> Dict[str, str]:
     for c in configs:
         if c.get("api_key"):
             out.setdefault(key_id(c["api_key"]), c.get("api_key_label") or f"Workspace key …{last4(c['api_key'])}")
+    for d in discord_configs:
+        k = discord_key(d)
+        if k:
+            out.setdefault(key_id(k), d.get(DISCORD_LABEL_FIELD) or f"Discord key …{last4(k)}")
     return out
 
 
@@ -182,7 +213,8 @@ def since(days: int, now: Optional[datetime] = None) -> str:
 
 
 def keys_overview(configs: List[Dict[str, Any]], names: Dict[str, str],
-                  rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+                  rows: List[Dict[str, Any]],
+                  discord_configs: Iterable[Dict[str, Any]] = ()) -> List[Dict[str, Any]]:
     """Super admin view: every key on the server, the workspaces using it now, and its last 30 days.
     rows are activity rows that carry instance_id and the raw key_id (activity_row + "key_id")."""
     keys: Dict[str, Dict[str, Any]] = {}
@@ -197,8 +229,17 @@ def keys_overview(configs: List[Dict[str, Any]], names: Dict[str, str],
         entry = keys.setdefault(kid, {**key_summary("workspace", k, c.get("api_key_label")), "workspaces": []})
         entry["workspaces"].append({"id": c.get("instance_id"), "name": names.get(c.get("instance_id"), c.get("instance_id")),
                                     "own_key": bool(k)})
+    for d in discord_configs:
+        k = discord_key(d)
+        if not k:
+            continue
+        entry = keys.setdefault(key_id(k), {**key_summary("discord", k, d.get(DISCORD_LABEL_FIELD) or "Discord key"),
+                                            "workspaces": []})
+        entry["workspaces"].append({"id": d.get("instance_id"), "name": names.get(d.get("instance_id"), d.get("instance_id")),
+                                    "own_key": True, "discord": True})
     for kid, entry in keys.items():
         mine = [r for r in rows if r.get("key_id") == kid]
         entry["usage"] = totals(mine)["days_30"]
         entry["last_used"] = max((r["timestamp"] for r in mine), default=None)
-    return sorted(keys.values(), key=lambda e: (e["source"] != "server", (e["label"] or "").lower()))
+    order = {"server": 0, "workspace": 1, "discord": 2}
+    return sorted(keys.values(), key=lambda e: (order.get(e["source"], 3), (e["label"] or "").lower()))
