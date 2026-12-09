@@ -6,6 +6,8 @@ import { toast } from "sonner";
 import { Zap, CheckCircle, AlertCircle, ExternalLink, RefreshCw, Radio, Hash, MessageSquare, AtSign, Link2, Server, Shield, Settings, Save, Eye, EyeOff, UserCheck } from "lucide-react";
 import { colors, fonts, T, onFocus, onBlur } from "../theme";
 import ChatPersonaSettings from "../components/ChatPersonaSettings";
+import DiscordKeySettings from "../components/DiscordKeySettings";
+import DraftAgentStatus from "../components/DraftAgentStatus";
 
 const LISTEN_MODES = [
   { key: "mention_only", icon: AtSign, label: "Mention Only", desc: "Responds when @tagged or in DMs" },
@@ -602,6 +604,9 @@ export default function DiscordSettings() {
             )}
           </div>
 
+          {/* Is the Discord Drafts agent connected and working */}
+          {instanceId && <DraftAgentStatus key={`status-${instanceId}`} instanceId={instanceId} />}
+
           {/* Draft Agent (Discord Draft Agent service): drafts reviewed on the Discord Drafts page */}
           <div style={{ ...T.card, marginBottom: "20px", borderColor: draftAgentEnabled ? "rgba(96,165,250,0.3)" : colors.border.default }}>
             <div style={{ display: "flex", alignItems: "flex-start", gap: "12px" }}>
@@ -779,6 +784,9 @@ export default function DiscordSettings() {
               <Zap size={13} /> {starting ? "Starting..." : "Start Bot"}
             </button>
           </div>
+
+          {/* Discord's own Anthropic key and what it was spent on */}
+          {instanceId && <div style={{ marginTop: "20px" }}><DiscordKeySettings key={`key-${instanceId}`} instanceId={instanceId} /></div>}
         </div>
       </div>
     </div>

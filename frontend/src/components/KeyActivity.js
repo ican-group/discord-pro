@@ -22,9 +22,11 @@ export function keyText(k) {
   return k.last4 ? `${label} …${k.last4}` : label;
 }
 
+const SOURCE_LABELS = { server: "Server key", workspace: "Workspace key", discord: "Discord key", agent_own: "Drafts agent's own key" };
+
 export function rowKey(r) {
   if (!r.key_source) return "Not recorded";
-  const label = r.key_label || (r.key_source === "server" ? "Server key" : "Workspace key");
+  const label = r.key_label || SOURCE_LABELS[r.key_source] || "Key";
   return r.key_last4 ? `${label} …${r.key_last4}` : label;
 }
 
@@ -89,7 +91,8 @@ export function ActivityTable({ rows, showWorkspace = false }) {
 }
 
 // This workspace's Claude calls in the last 30 days, and which Anthropic key paid for each.
-export default function KeyActivity({ instanceId }) {
+// scope="discord": Discord work only (replies and Drafts agent runs), with the keys Discord uses.
+export default function KeyActivity({ instanceId, scope = "", style }) {
   const [data, setData] = useState(null);
   const [error, setError] = useState("");
   const [task, setTask] = useState("");
@@ -100,20 +103,25 @@ export default function KeyActivity({ instanceId }) {
     const params = new URLSearchParams();
     if (task) params.set("task", task);
     if (model) params.set("model", model);
+    if (scope) params.set("scope", scope);
     setError("");
     api.get(`/admin/key-activity?${params}`).then(({ data }) => setData(data))
       .catch(() => setError("Couldn’t load the API key activity."));
-  }, [instanceId, task, model, reload]);
+  }, [instanceId, task, model, reload, scope]);
+  const discord = scope === "discord";
 
   return (
-    <div style={T.card} data-testid="key-activity">
+    <div style={{ ...T.card, ...style }} data-testid={discord ? "discord-key-activity" : "key-activity"}>
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: "12px" }}>
         <div>
-          <p style={T.sectionTitle}>API Key Activity</p>
+          <p style={T.sectionTitle}>{discord ? "Discord API Key Activity" : "API Key Activity"}</p>
           <p style={T.sectionSub}>
-            Every Claude call this workspace made in the last 30 days, and the key that paid for it.
-            {data?.key && <> Calls now use <strong style={{ color: colors.text.primary }}>{keyText(data.key)}</strong>
+            {discord ? "Every Discord reply and Discord Drafts agent run in the last 30 days, and the key that paid for it."
+              : "Every Claude call this workspace made in the last 30 days, and the key that paid for it."}
+            {!discord && data?.key && <> Calls now use <strong style={{ color: colors.text.primary }}>{keyText(data.key)}</strong>
               {data.key.source === "server" ? " (the server-wide key, because this workspace has no key of its own)." : " (this workspace's own key)."}</>}
+            {discord && data?.discord_keys && <> Replies now use <strong style={{ color: colors.text.primary }}>{keyText(data.discord_keys.replies)}</strong>;
+              drafts use <strong style={{ color: colors.text.primary }}>{keyText(data.discord_keys.drafts)}</strong>.</>}
           </p>
         </div>
         <button onClick={() => setReload((n) => n + 1)} style={T.btnGhost} data-testid="key-activity-refresh">
@@ -136,7 +144,8 @@ export default function KeyActivity({ instanceId }) {
         <ActivityTable rows={data.rows} />
         <p style={T.hint}>
           Costs are estimates from token counts and each model's price; the Anthropic Console has the actual bill.
-          Calls made before key tracking was added show the key as "Not recorded". {data.own_key_agents_note}
+          Calls made before key tracking was added show the key as "Not recorded".{" "}
+          {discord ? "Without a Discord key, the Drafts agent uses the key in its own .env, so its runs show as \"Drafts agent's own key\"." : data.own_key_agents_note}
         </p>
       </>}
     </div>
