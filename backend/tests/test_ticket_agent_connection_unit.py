@@ -57,6 +57,28 @@ def test_uses_agent_only_when_chosen(agent_env):
     assert not ta.uses_agent(None)
 
 
+def test_zendesk_persona_and_instructions_fall_back_to_the_chat_bot_until_saved():
+    chat = {"persona": "Chat P", "custom_instructions": "Chat C"}
+    payload = ta.build_payload("inst", TICKET, HISTORY, chat, [], "", None)
+    assert (payload["persona"], payload["custom_instructions"]) == ("Chat P", "Chat C")
+    own = {**chat, "zendesk_persona": "ZD P", "zendesk_custom_instructions": ""}
+    payload = ta.build_payload("inst", TICKET, HISTORY, own, [], "", None)
+    assert (payload["persona"], payload["custom_instructions"]) == ("ZD P", "")  # saved empty stays empty
+    assert ta.zendesk_setting(None, "persona") == ""
+
+
+def test_zendesk_prompt_uses_the_zendesk_persona_and_instructions():
+    import server
+    config = {"name": "Bot", "persona": "Chat persona", "custom_instructions": "Chat rules",
+              "zendesk_persona": "Zendesk persona", "zendesk_custom_instructions": "Zendesk rules",
+              "zendesk_summary_instructions": "Summary rules"}
+    draft = server._zendesk_bot_settings_prompt(config, "draft")
+    assert "Zendesk persona" in draft and "Zendesk rules" in draft
+    assert "Chat persona" not in draft and "Chat rules" not in draft
+    summary = server._zendesk_bot_settings_prompt(config, "summary")
+    assert "Zendesk persona" in summary and "Summary rules" in summary and "Zendesk rules" not in summary
+
+
 def test_payload_carries_thread_roles_and_settings():
     config = {"persona": "P", "name": "Bot", "custom_instructions": "C", "zendesk_summary_instructions": "S"}
     payload = ta.build_payload("inst", TICKET, HISTORY, config, ["s1"], "sk-x", "claude-opus-5-5")

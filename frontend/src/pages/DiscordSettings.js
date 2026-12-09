@@ -5,6 +5,7 @@ import { useAuth } from "../context/AuthContext";
 import { toast } from "sonner";
 import { Zap, CheckCircle, AlertCircle, ExternalLink, RefreshCw, Radio, Hash, MessageSquare, AtSign, Link2, Server, Shield, Settings, Save, Eye, EyeOff, UserCheck } from "lucide-react";
 import { colors, fonts, T, onFocus, onBlur } from "../theme";
+import ChatPersonaSettings from "../components/ChatPersonaSettings";
 
 const LISTEN_MODES = [
   { key: "mention_only", icon: AtSign, label: "Mention Only", desc: "Responds when @tagged or in DMs" },
@@ -777,6 +778,8 @@ export default function DiscordSettings() {
           </div>
         </div>
       </div>
+
+      {instanceId && <ChatPersonaSettings key={instanceId} instanceId={instanceId} />}
     </div>
   );
 }

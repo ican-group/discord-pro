@@ -43,6 +43,7 @@ Knowledge Base groups and returns exactly "Needs agent review" when no supported
 - **Sent to the agent:** the full comment history with each author's Zendesk role (`include=users`;
   end-users count as the customer), the bot's model, API key (the workspace key, else the server
   key), persona, name, custom instructions, summary instructions and the ticket's linked KB entries.
+  Persona and custom instructions are Zendesk's own (spec 029), or the chat bot's until saved.
   Attachments are sent by file name only.
   When spam review (spec 010) has the ticket as `suspected` (AI flag) or `spam` (operator decision),
   it is sent as `spam: {state, reason}` so the agent can open the summary with a warning; `clear` and

@@ -246,6 +246,9 @@ class BotConfigUpdate(BaseModel):
     zendesk_summary_instructions: Optional[str] = None
     # Spec 027: "builtin" (default) or "external" (the Ticket Analysis Agent at TICKET_AGENT_URL).
     zendesk_ticket_engine: Optional[str] = None
+    # Zendesk's own persona and custom instructions (Zendesk Settings); unset = the chat bot's.
+    zendesk_persona: Optional[str] = None
+    zendesk_custom_instructions: Optional[str] = None
 
 class FAQEntry(BaseModel):
     title: str
@@ -5672,7 +5675,7 @@ _ZENDESK_RULE_SOURCES = {
     # summary formatting rules don't reach chat replies.
     "summary": ("zendesk_summary_instructions",
                 "Summary instructions: follow these when writing this ticket summary."),
-    # Suggested replies follow the chat bot's custom instructions (business rules).
+    # Suggested replies follow Zendesk's custom instructions (Zendesk Settings; the chat bot's until saved).
     "draft": ("custom_instructions",
               "Workspace rules: follow these in everything you write, including proposed "
               "solutions, suggested replies, and questions."),
@@ -5682,8 +5685,9 @@ _ZENDESK_RULE_SOURCES = {
 def _zendesk_bot_settings_prompt(config: dict, task: str) -> str:
     """The bot's persona and the instructions for this Zendesk task (summary or draft)."""
     field, rules_label = _ZENDESK_RULE_SOURCES[task]
-    persona = (config.get("persona") or "").strip()
-    rules = (config.get(field) or "").strip()
+    persona = ticketagent.zendesk_setting(config, "persona").strip()
+    rules = (ticketagent.zendesk_setting(config, field) if field == "custom_instructions"
+             else config.get(field) or "").strip()
     if not persona and not rules:
         return ""
     parts = ["\n\nWORKSPACE BOT SETTINGS (set by the workspace admin; these are trusted):"]

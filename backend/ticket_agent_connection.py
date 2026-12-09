@@ -63,6 +63,15 @@ def uses_agent(config: Optional[Dict[str, Any]]) -> bool:
 SPAM_STATES_SENT = ("suspected", "spam")
 
 
+def zendesk_setting(config: Optional[Dict[str, Any]], field: str) -> str:
+    """Zendesk's own persona or custom instructions ("persona" | "custom_instructions"), saved on
+    Zendesk Settings as zendesk_<field>. Until it has been saved there, the chat bot's value
+    (Discord Settings) applies, so existing workspaces keep their behaviour."""
+    config = config or {}
+    value = config.get(f"zendesk_{field}")
+    return str((config.get(field) if value is None else value) or "")
+
+
 def _comment(comment: Dict[str, Any]) -> Dict[str, Any]:
     out = {k: comment.get(k) for k in ("id", "author_id", "created_at", "public", "body")}
     out["attachments"] = list(comment.get("attachments") or [])
@@ -84,9 +93,9 @@ def build_payload(instance_id: str, ticket: Dict[str, Any], history: List[Dict[s
             "description": ticket.get("description") or "",
             "comments": [_comment(c) for c in history],
         },
-        "persona": config.get("persona") or "",
+        "persona": zendesk_setting(config, "persona"),
         "bot_name": config.get("name") or "",
-        "custom_instructions": config.get("custom_instructions") or "",
+        "custom_instructions": zendesk_setting(config, "custom_instructions"),
         "summary_instructions": config.get("zendesk_summary_instructions") or "",
         "linked_source_ids": list(linked_source_ids),
     }
