@@ -64,7 +64,7 @@ export default function BotSettings() {
       <p style={T.overline}>Configuration</p>
       <h1 style={T.h1}>Bot Settings</h1>
 
-      <div style={{ maxWidth: 720 }}>
+      <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr) minmax(0, 1fr)", gap: "24px", alignItems: "start" }}>
         <div>
           <p style={{ ...T.sectionSub, marginBottom: "20px" }}>Persona, custom instructions and tone training are set for each integration:
             {" "}<Link to="/admin/discord">Discord Settings</Link> (also used by web chat and the External API) and
@@ -240,9 +240,12 @@ export default function BotSettings() {
             </button>
           </div>
         </div>
-      </div>
 
-      {instanceId && <KeyActivity key={instanceId} instanceId={instanceId} />}
+        {/* RIGHT: what the API key is spent on */}
+        <div>
+          {instanceId && <KeyActivity key={instanceId} instanceId={instanceId} />}
+        </div>
+      </div>
     </div>
   );
 }
