@@ -20,8 +20,9 @@ Knowledge Base groups and returns exactly "Needs agent review" when no supported
 
 ## Workspace choice
 
-- Bot Settings → **Zendesk Ticket Analysis**: **Built-in** (default) or **External agent**. The card
-  only appears when the server has `TICKET_AGENT_URL`.
+- Zendesk Settings → **Zendesk Ticket Analysis**: **Built-in** (default) or **External agent**. The card
+  only appears when the server has `TICKET_AGENT_URL`. (It was on Bot Settings until it moved with the
+  other Zendesk settings.)
 - Stored as `zendesk_ticket_engine` (`builtin` | `external`) in `bot_config`. `PUT
   /api/admin/bot-config` rejects other values, and `external` when the server has no agent.
 - `GET /api/admin/bot-config` adds `ticket_agent_available`.
