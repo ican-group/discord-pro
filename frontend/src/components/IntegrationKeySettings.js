@@ -18,6 +18,12 @@ const INTEGRATIONS = {
     covers: "all Zendesk work: the ZD agent's ticket summaries and suggested replies, and the queue's spam check",
     fallback: "Zendesk goes back to the workspace or server key.",
   },
+  gridscan: {
+    url: "/admin/bot-config", field: "gridscan_api_key", name: "API Integrations",
+    covers: "every live lookup the GridScan agent makes for this bot (Discord, web chat and the External API)",
+    fallback: "Lookups go back to the GridScan agent's own key.",
+    otherwise: "the GridScan agent's own key (its .env)",
+  },
 };
 
 export default function IntegrationKeySettings({ instanceId, integration = "discord" }) {
@@ -57,8 +63,8 @@ export default function IntegrationKeySettings({ instanceId, integration = "disc
       <div style={{ ...T.card, marginBottom: "20px" }} data-testid={`${integration}-key-settings`}>
         <p style={T.sectionTitle}>Anthropic API Key for {cfg.name}</p>
         <p style={T.sectionSub}>
-          When set, this key pays for {cfg.covers}. It overrides the workspace key on Bot Settings and the
-          server-wide key, for {cfg.name} only.
+          When set, this key pays for {cfg.covers}.{" "}
+          {cfg.otherwise ? `Without it, they use ${cfg.otherwise}.` : `It overrides the workspace key on Bot Settings and the server-wide key, for ${cfg.name} only.`}
         </p>
         {status && (
           <div style={{ display: "flex", alignItems: "center", gap: "8px", marginBottom: "12px", padding: "8px 12px",
@@ -66,7 +72,7 @@ export default function IntegrationKeySettings({ instanceId, integration = "disc
             border: `1px solid ${status.set ? "rgba(34,197,94,0.2)" : colors.border.subtle}`, borderRadius: "8px" }}>
             <Key size={12} color={status.set ? colors.brand.success : colors.text.secondary} />
             <span style={{ fontFamily: fonts.mono, fontSize: "11px", color: status.set ? colors.brand.success : colors.text.secondary }}>
-              {status.set ? `${cfg.name} key saved${label ? `: ${label}` : ""} …${status.last4 || ""}` : `No ${cfg.name} key: ${cfg.name} uses the workspace or server key`}
+              {status.set ? `${cfg.name} key saved${label ? `: ${label}` : ""} …${status.last4 || ""}` : (cfg.otherwise ? `No ${cfg.name} key: lookups use ${cfg.otherwise}` : `No ${cfg.name} key: ${cfg.name} uses the workspace or server key`)}
             </span>
           </div>
         )}
