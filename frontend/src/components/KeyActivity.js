@@ -32,7 +32,7 @@ const PERIODS = [["today", "Today"], ["days_7", "Last 7 days"], ["days_30", "Las
 
 function Totals({ totals }) {
   return (
-    <div style={{ display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: "12px", marginBottom: "16px" }}>
+    <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(140px, 1fr))", gap: "10px", marginBottom: "16px" }}>
       {PERIODS.map(([key, label]) => {
         const t = totals?.[key] || {};
         return (
@@ -106,7 +106,7 @@ export default function KeyActivity({ instanceId }) {
   }, [instanceId, task, model, reload]);
 
   return (
-    <div style={{ ...T.card, marginTop: "24px" }} data-testid="key-activity">
+    <div style={T.card} data-testid="key-activity">
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: "12px" }}>
         <div>
           <p style={T.sectionTitle}>API Key Activity</p>
@@ -123,7 +123,7 @@ export default function KeyActivity({ instanceId }) {
       {error && <p role="alert">{error}</p>}
       {data && <>
         <Totals totals={data.totals} />
-        <div style={{ display: "flex", gap: "8px", marginBottom: "12px" }}>
+        <div style={{ display: "flex", flexWrap: "wrap", gap: "8px", marginBottom: "12px" }}>
           <select value={task} onChange={(e) => setTask(e.target.value)} style={{ ...T.input, width: "auto" }} aria-label="Agent or feature">
             <option value="">All agents and features</option>
             {data.tasks.map((t) => <option key={t.value} value={t.value}>{t.label}</option>)}
