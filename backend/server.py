@@ -32,6 +32,7 @@ import embed_loader
 import api_integrations as apiint
 import agent_connection as agentconn
 import ticket_agent_connection as ticketagent
+import key_usage
 import discord_draft_agent_connection as draftagent
 import api_routing as apiroute
 from collections import deque
@@ -246,6 +247,8 @@ class BotConfigUpdate(BaseModel):
     zendesk_summary_instructions: Optional[str] = None
     # Spec 027: "builtin" (default) or "external" (the Ticket Analysis Agent at TICKET_AGENT_URL).
     zendesk_ticket_engine: Optional[str] = None
+    # A name for this workspace's own Anthropic key (which account it belongs to), shown in key activity.
+    api_key_label: Optional[str] = None
     # Zendesk's own persona and custom instructions (Zendesk Settings); unset = the chat bot's.
     zendesk_persona: Optional[str] = None
     zendesk_custom_instructions: Optional[str] = None
@@ -1570,8 +1573,11 @@ class LLMEmptyReply(Exception):
 async def call_claude(session_id: str, user_message: str, system_prompt: str,
                       instance_id: str = "default", platform: str = "web",
                       model: str = None, instance_api_key: str = None,
-                      effort: Optional[str] = None) -> str:
+                      effort: Optional[str] = None, task: Optional[str] = None,
+                      ref: Optional[str] = None) -> str:
     api_key = instance_api_key or os.environ.get("ANTHROPIC_API_KEY") or os.environ.get("CLAUDE_API_KEY", "")
+    # Which key paid and what the call was for, for API key activity (key_usage); never the key itself.
+    usage_extra = {**key_usage.key_fields(instance_api_key), "task": task, "ref": ref}
     if not api_key:
         raise HTTPException(status_code=500, detail="LLM API key not configured")
 
@@ -1611,7 +1617,7 @@ async def call_claude(session_id: str, user_message: str, system_prompt: str,
             result, in_tok, out_tok = await _attempt(primary_model)
             await _log_llm_usage(instance_id, session_id, platform, primary_model,
                                  primary_model, True, retry_count, False, None,
-                                 in_tok, out_tok)
+                                 in_tok, out_tok, **usage_extra)
             return result
         except Exception as e:
             last_error = e  # noqa: F841
@@ -1639,19 +1645,22 @@ async def call_claude(session_id: str, user_message: str, system_prompt: str,
         logger.info(f"Fallback to {fallback_model} succeeded for session {session_id}")
         await _log_llm_usage(instance_id, session_id, platform, fallback_model,
                              primary_model, True, retry_count, True, error_type,
-                             in_tok, out_tok)
+                             in_tok, out_tok, **usage_extra)
         return result
     except Exception as e:
         logger.error(f"Fallback model also failed: {e}")
         await _log_llm_usage(instance_id, session_id, platform, fallback_model,
-                             primary_model, False, retry_count, True, error_type)
+                             primary_model, False, retry_count, True, error_type, **usage_extra)
         raise HTTPException(status_code=500, detail="AI service temporarily unavailable. Please try again in a moment.")
 
 
 async def _log_llm_usage(instance_id: str, session_id: str, platform: str,
                           model_used: str, model_attempted: str, success: bool,
                           retry_count: int, used_fallback: bool, error_type: str,
-                          input_tokens: int = 0, output_tokens: int = 0):
+                          input_tokens: int = 0, output_tokens: int = 0,
+                          key_source: Optional[str] = None, key_id: Optional[str] = None,
+                          key_last4: Optional[str] = None, task: Optional[str] = None,
+                          ref: Optional[str] = None):
     try:
         await db.llm_usage.insert_one({
             "id": str(uuid.uuid4()),
@@ -1668,6 +1677,11 @@ async def _log_llm_usage(instance_id: str, session_id: str, platform: str,
             "input_tokens": input_tokens,
             "output_tokens": output_tokens,
             "total_tokens": input_tokens + output_tokens,
+            "key_source": key_source,
+            "key_id": key_id,
+            "key_last4": key_last4,
+            "task": task,
+            "ref": ref,
         })
     except Exception as e:
         logger.warning(f"Failed to log LLM usage: {e}")
@@ -1807,7 +1821,7 @@ async def _discord_reply(instance_id: str, live_cfg: dict, user_text: str, sessi
     allow_skip = passive_mode and not is_mentioned and not is_dm
     system_prompt = build_system_prompt(bot_config, knowledge, tone, passive_mode=passive_mode, allow_skip=allow_skip, lookup_context=lookup, lookup_hint=looked.get("hint", ""))
     async with (typing() if typing else contextlib.nullcontext()):
-        response = await call_claude(session_id, user_text, system_prompt, instance_id=instance_id, platform="discord", model=bot_config.get("model"), instance_api_key=bot_config.get("api_key"), effort=bot_config.get("effort"))
+        response = await call_claude(session_id, user_text, system_prompt, instance_id=instance_id, platform="discord", model=bot_config.get("model"), instance_api_key=bot_config.get("api_key"), effort=bot_config.get("effort"), task="discord_reply", ref="DM" if is_dm else None)
     # Passive mode: detect [SKIP] sentinel and stay silent
     if allow_skip and response and response.strip().upper().startswith("[SKIP]"):
         logger.info(f"[PASSIVE] instance={instance_id[:12]} channel={channel_id} — skipped (no confident answer)")
@@ -2083,6 +2097,7 @@ async def startup_event():
         await db.bot_instances.create_index([("id", 1)])
         await db.llm_usage.create_index([("instance_id", 1)])
         await db.llm_usage.create_index([("timestamp", -1)])
+        await db.llm_usage.create_index([("key_id", 1), ("timestamp", -1)])
         await db.users.create_index([("email", 1)], unique=True)
         await db.users.create_index([("id", 1)])
         await db.zendesk_oauth_requests.create_index("expires_at", expireAfterSeconds=0)
@@ -3436,7 +3451,7 @@ async def send_chat_message(body: ChatMessage):
         tone = await get_tone_examples_text(instance_id, bot_config)
         system_prompt = build_system_prompt(bot_config, knowledge, tone, lookup_context=lookup, lookup_hint=looked.get("hint", ""))
         response = await call_claude(session_id, body.message, system_prompt,
-                                    instance_id=instance_id, platform="web", model=bot_config.get("model"), instance_api_key=bot_config.get("api_key"), effort=bot_config.get("effort"))
+                                    instance_id=instance_id, platform="web", model=bot_config.get("model"), instance_api_key=bot_config.get("api_key"), effort=bot_config.get("effort"), task="web_chat")
     await save_conversation(session_id, body.message, response, platform="web", instance_id=instance_id)
     result = {"response": response, "session_id": session_id}
     if looked.get("lookup"):
@@ -3538,13 +3553,85 @@ async def get_bot_config(instance_id: str = Depends(get_instance_access)):
     if not config:
         return {"ticket_agent_available": ticketagent.available()}
     config["ticket_agent_available"] = ticketagent.available()
-    # Never return the raw API key — send a boolean so the UI knows one is set
+    # Never return the raw API key — send a boolean, its last 4 characters and label instead
+    config["key_in_use"] = key_usage.workspace_key(config)
     if config.get("api_key"):
         config["api_key_set"] = True
+        config["api_key_last4"] = key_usage.last4(config["api_key"])
         del config["api_key"]
     else:
         config["api_key_set"] = False
     return config
+
+
+# ==================== API KEY ACTIVITY ====================
+# Which Anthropic key each Claude call used, what it did, and its estimated cost (key_usage).
+
+KEY_ACTIVITY_DAYS = 30
+KEY_ACTIVITY_ROWS = 500
+_USAGE_FIELDS = {"_id": 0, "timestamp": 1, "instance_id": 1, "session_id": 1, "platform": 1, "model_used": 1,
+                 "model_attempted": 1, "input_tokens": 1, "output_tokens": 1, "success": 1, "error_type": 1,
+                 "used_fallback": 1, "key_source": 1, "key_id": 1, "key_last4": 1, "task": 1, "ref": 1}
+
+
+async def _key_labels() -> dict:
+    configs = await db.bot_config.find({"api_key": {"$nin": [None, ""]}},
+                                       {"_id": 0, "api_key": 1, "api_key_label": 1}).to_list(1000)
+    return key_usage.labels_for(configs)
+
+
+@api_router.get("/admin/key-activity")
+async def key_activity(instance_id: str = Depends(get_instance_access), task: Optional[str] = None,
+                       model: Optional[str] = None, limit: int = 200):
+    """This workspace's Claude calls in the last 30 days: when, what for, model, tokens, estimated
+    cost and which key paid, plus the key its calls use now."""
+    config = await db.bot_config.find_one({"instance_id": instance_id}, {"_id": 0}) or {}
+    rows = await db.llm_usage.find(
+        {"instance_id": instance_id, "timestamp": {"$gte": key_usage.since(KEY_ACTIVITY_DAYS)}}, _USAGE_FIELDS,
+    ).sort("timestamp", -1).to_list(5000)
+    labels = await _key_labels()
+    activity = [key_usage.activity_row(r, labels) for r in rows]
+    shown = [a for a in activity if (not task or a["task"] == task) and (not model or a["model"] == model)]
+    return {
+        "key": key_usage.workspace_key(config),
+        "totals": key_usage.totals(activity),
+        "tasks": [{"value": t, "label": key_usage.TASK_LABELS[t]} for t in key_usage.TASK_LABELS
+                  if any(a["task"] == t for a in activity)],
+        "models": sorted({a["model"] for a in activity if a["model"]}),
+        "rows": shown[:max(1, min(limit, KEY_ACTIVITY_ROWS))],
+        "own_key_agents_note": "The Discord Drafts agent and the GridScan agent use their own keys, "
+                               "set in their own .env files; their usage isn't shown here.",
+    }
+
+
+@api_router.get("/admin/keys")
+async def keys_overview(current_user: dict = Depends(require_admin)):
+    """Super admins: every Anthropic key on this server (server-wide and workspace keys), the
+    workspaces using it, and its last 30 days. Keys are shown by label and last 4 characters only."""
+    configs = await db.bot_config.find({}, {"_id": 0, "instance_id": 1, "api_key": 1, "api_key_label": 1}).to_list(1000)
+    names = {i["id"]: i.get("name") or i["id"] for i in
+             await db.bot_instances.find({}, {"_id": 0, "id": 1, "name": 1}).to_list(1000)}
+    rows = await db.llm_usage.find(
+        {"timestamp": {"$gte": key_usage.since(KEY_ACTIVITY_DAYS)}, "key_id": {"$nin": [None, ""]}},
+        _USAGE_FIELDS,
+    ).to_list(50000)
+    labels = key_usage.labels_for(configs)
+    activity = [{**key_usage.activity_row(r, labels), "key_id": r.get("key_id")} for r in rows]
+    return {"keys": key_usage.keys_overview(configs, names, activity),
+            "server_label_env": key_usage.SERVER_KEY_LABEL_ENV}
+
+
+@api_router.get("/admin/keys/{key_id}/activity")
+async def key_activity_by_key(key_id: str, current_user: dict = Depends(require_admin), limit: int = 200):
+    """Super admins: the latest calls made with one key, across workspaces."""
+    rows = await db.llm_usage.find(
+        {"key_id": key_id, "timestamp": {"$gte": key_usage.since(KEY_ACTIVITY_DAYS)}}, _USAGE_FIELDS,
+    ).sort("timestamp", -1).to_list(max(1, min(limit, KEY_ACTIVITY_ROWS)))
+    names = {i["id"]: i.get("name") or i["id"] for i in
+             await db.bot_instances.find({}, {"_id": 0, "id": 1, "name": 1}).to_list(1000)}
+    labels = await _key_labels()
+    return {"rows": [{**key_usage.activity_row(r, labels), "workspace": names.get(r.get("instance_id"))}
+                     for r in rows]}
 
 
 @api_router.put("/admin/bot-config")
@@ -4839,7 +4926,7 @@ async def external_chat(
             instance_id=instance_id, platform="api",
             model=bot_config.get("model"),
             instance_api_key=bot_config.get("api_key"),
-            effort=bot_config.get("effort"),
+            effort=bot_config.get("effort"), task="api_chat",
         )
     await save_conversation(
         session_id, body.message, reply,
@@ -5532,7 +5619,7 @@ async def _zendesk_spam_classify(instance_id: str, tickets: list[dict]) -> dict[
             platform="zendesk",
             model=config.get("model"),
             instance_api_key=config.get("api_key"),
-            effort="low",
+            effort="low", task="zendesk_spam_check", ref=str(len(tickets)),
         )
     finally:
         for model in ALLOWED_MODELS:
@@ -5750,7 +5837,7 @@ async def zendesk_ticket_summary(ticket_id: int, instance_id: str = Depends(get_
             platform="zendesk",
             model=config.get("model"),
             instance_api_key=config.get("api_key"),
-            effort=config.get("effort"),
+            effort=config.get("effort"), task="zendesk_summary", ref=str(ticket_id),
         )
     finally:
         for model in ALLOWED_MODELS:
@@ -5896,7 +5983,9 @@ async def _ticket_agent_analysis(instance_id: str, ticket: dict, history: list[d
         in_tok, out_tok = ticketagent.usage(result)
         await _log_llm_usage(instance_id, f"ticket-agent-{result.get('run_id')}", "zendesk",
                              result.get("model") or payload.get("model"), payload.get("model") or result.get("model"),
-                             True, 0, False, None, in_tok, out_tok)
+                             True, 0, False, None, in_tok, out_tok,
+                             **key_usage.key_fields(config.get("api_key")), task="ticket_agent",
+                             ref=str(ticket.get("id")))
     return result
 
 
@@ -5961,7 +6050,7 @@ async def zendesk_draft_note(ticket_id: int, instance_id: str = Depends(get_inst
             platform="zendesk",
             model=config.get("model"),
             instance_api_key=config.get("api_key"),
-            effort=config.get("effort"),
+            effort=config.get("effort"), task="zendesk_draft", ref=str(ticket_id),
         )
     finally:
         for model in ALLOWED_MODELS:

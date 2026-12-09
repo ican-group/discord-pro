@@ -2,7 +2,7 @@ import { Outlet, NavLink, useNavigate } from "react-router-dom";
 import { useAuth } from "@/context/AuthContext";
 import {
   LayoutDashboard, BookOpen, MessageSquare, Settings,
-  BarChart2, Zap, Code2, ExternalLink, Bot, LogOut, ChevronDown, Shield, Users, HelpCircle, SlidersHorizontal, Headphones, Plug, Inbox, Wrench,
+  BarChart2, Zap, Code2, ExternalLink, Bot, LogOut, ChevronDown, Shield, Users, HelpCircle, SlidersHorizontal, Headphones, Plug, Inbox, Wrench, KeyRound,
 } from "lucide-react";
 import { useState } from "react";
 import { colors, fonts, radius } from "@/theme";
@@ -11,6 +11,7 @@ const ALL_NAV_ITEMS = [
   { path: "/admin/discord-app-setup", label: "Discord App Setup", icon: SlidersHorizontal, adminOnly: true },
   { path: "/admin/instances", label: "Bot Instances", icon: Shield, adminOnly: true },
   { path: "/admin/users", label: "Assign Users", icon: Users, adminOnly: true },
+  { path: "/admin/api-keys", label: "API Keys", icon: KeyRound, adminOnly: true },
   { path: "/admin/settings", label: "Bot Settings", icon: Settings },
   { path: "/admin/discord", label: "Discord Settings", icon: Zap },
   { path: "/admin/discord-drafts", label: "Discord Drafts", icon: Inbox },

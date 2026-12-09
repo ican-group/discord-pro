@@ -5,6 +5,7 @@ import { toast } from "sonner";
 import { Link } from "react-router-dom";
 import { Save, Eye, EyeOff, Cpu, Key, Lightbulb } from "lucide-react";
 import { colors, fonts, T, onFocus, onBlur } from "../theme";
+import KeyActivity, { keyText } from "../components/KeyActivity";
 
 // What each model does when no effort is sent (mirrors MODEL_DEFAULT_EFFORT in server.py).
 const MODEL_DEFAULT_EFFORT = { "claude-sonnet-5-5": "high", "claude-opus-5-5": "medium", "claude-haiku-5-5": "medium" };
@@ -19,12 +20,18 @@ export default function BotSettings() {
   const [apiKeyInput, setApiKeyInput] = useState("");
   const [apiKeySet, setApiKeySet] = useState(false);
   const [showApiKey, setShowApiKey] = useState(false);
+  const [apiKeyLabel, setApiKeyLabel] = useState("");
+  const [apiKeyLast4, setApiKeyLast4] = useState(null);
+  const [keyInUse, setKeyInUse] = useState(null);
 
   useEffect(() => {
     api.get(`/admin/bot-config`).then(r => {
       if (r.data) {
         setConfig({ name: r.data.name || "", model: r.data.model || "claude-sonnet-5-5", effort: r.data.effort || null, kb_focus: Number.isInteger(r.data.kb_focus) ? r.data.kb_focus : null });
         setApiKeySet(r.data.api_key_set || false);
+        setApiKeyLabel(r.data.api_key_label || "");
+        setApiKeyLast4(r.data.api_key_last4 || null);
+        setKeyInUse(r.data.key_in_use || null);
         setApiKeyInput("");
       }
     }).catch(() => {});
@@ -40,8 +47,13 @@ export default function BotSettings() {
       // "default" clears a saved Knowledge Base Focus so the current behaviour applies.
       const payload = { ...config, effort: config.effort || "default", kb_focus: Number.isInteger(config.kb_focus) ? config.kb_focus : "default" };
       if (apiKeyInput.trim()) payload.api_key = apiKeyInput.trim();
+      payload.api_key_label = apiKeyLabel.trim();
       await api.put(`/admin/bot-config`, payload);
-      if (apiKeyInput.trim()) { setApiKeySet(true); setApiKeyInput(""); }
+      const r = await api.get(`/admin/bot-config`);
+      setApiKeySet(r.data?.api_key_set || false);
+      setApiKeyLast4(r.data?.api_key_last4 || null);
+      setKeyInUse(r.data?.key_in_use || null);
+      setApiKeyInput("");
       toast.success("Settings saved");
     } catch { toast.error("Failed to save settings"); }
     finally { setSaving(false); }
@@ -190,13 +202,19 @@ export default function BotSettings() {
 
           <div style={{ ...T.card, marginBottom: "20px" }}>
             <p style={T.sectionTitle}>Anthropic API Key</p>
-            <p style={T.sectionSub}>Override the platform-wide key with one specific to this instance.</p>
-            {apiKeySet && (
-              <div style={{ display: "flex", alignItems: "center", gap: "8px", marginBottom: "12px", padding: "8px 12px", backgroundColor: "rgba(34,197,94,0.08)", border: "1px solid rgba(34,197,94,0.2)", borderRadius: "8px" }}>
-                <Key size={12} color={colors.brand.success} />
-                <span style={{ fontFamily: fonts.mono, fontSize: "11px", color: colors.brand.success }}>Custom API key saved for this instance</span>
+            <p style={T.sectionSub}>The Anthropic account that pays for this workspace's Claude calls: Discord, web chat, the External API, Zendesk and the ZD agent.</p>
+            {keyInUse && (
+              <div data-testid="key-in-use" style={{ display: "flex", alignItems: "center", gap: "8px", marginBottom: "12px", padding: "8px 12px", backgroundColor: apiKeySet ? "rgba(34,197,94,0.08)" : colors.bg.base, border: `1px solid ${apiKeySet ? "rgba(34,197,94,0.2)" : colors.border.subtle}`, borderRadius: "8px" }}>
+                <Key size={12} color={apiKeySet ? colors.brand.success : colors.text.secondary} />
+                <span style={{ fontFamily: fonts.mono, fontSize: "11px", color: apiKeySet ? colors.brand.success : colors.text.secondary }}>
+                  In use: {keyText(keyInUse)} ({apiKeySet ? "this workspace's own key" : keyInUse.set ? "server-wide key" : "no key configured"})
+                </span>
               </div>
             )}
+            <label style={T.label}>Key label</label>
+            <input value={apiKeyLabel} onChange={e => setApiKeyLabel(e.target.value)} maxLength={80}
+              placeholder="Which Anthropic account this key belongs to, e.g. Nassau Engineering"
+              style={{ ...T.input, marginBottom: "12px" }} onFocus={onFocus} onBlur={onBlur} data-testid="api-key-label-input" />
             <div style={{ position: "relative" }}>
               <input
                 type={showApiKey ? "text" : "password"}
@@ -212,7 +230,7 @@ export default function BotSettings() {
                 {showApiKey ? <EyeOff size={14} /> : <Eye size={14} />}
               </button>
             </div>
-            <p style={T.hint}>Leave blank to use the platform-wide key. Saved on next "Save All Settings".</p>
+            <p style={T.hint}>{apiKeySet && apiKeyLast4 ? `Saved key ends in …${apiKeyLast4}. ` : ""}Leave blank to {apiKeySet ? "keep the saved key" : "use the server-wide key"}. The key is never shown again after saving. Saved on "Save All Settings".</p>
           </div>
 
           <div style={{ display: "flex", gap: "12px" }}>
@@ -223,6 +241,8 @@ export default function BotSettings() {
           </div>
         </div>
       </div>
+
+      {instanceId && <KeyActivity key={instanceId} instanceId={instanceId} />}
     </div>
   );
 }
