@@ -283,6 +283,11 @@ def test_summary_and_draft_share_one_agent_run(zendesk):
     usage = state["db"].llm_usage.inserted
     assert len(usage) == 1 and usage[0]["platform"] == "zendesk"
     assert (usage[0]["input_tokens"], usage[0]["output_tokens"]) == (1200, 300)
+    # API key activity: the workspace key that paid (fingerprint only) and the work done.
+    import key_usage
+    assert (usage[0]["key_source"], usage[0]["key_id"], usage[0]["task"], usage[0]["ref"]) == \
+        ("workspace", key_usage.key_id("sk-inst"), "ticket_agent", "42")
+    assert "sk-inst" not in str(usage[0])
 
 
 def test_solved_ticket_summary_has_no_solution_line(zendesk, monkeypatch):

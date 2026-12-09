@@ -1,0 +1,144 @@
+import { useEffect, useState } from "react";
+import api from "@/utils/api";
+import { RefreshCw } from "lucide-react";
+import { colors, fonts, T } from "@/theme";
+
+export const MODEL_NAMES = {
+  "claude-haiku-5-5": "Haiku 5.5", "claude-sonnet-5-5": "Sonnet 5.5", "claude-opus-5-5": "Opus 5.5",
+  "claude-fable-5-2": "Fable 5.2",
+};
+
+export function money(value) {
+  if (value === null || value === undefined) return "—";
+  if (value > 0 && value < 0.01) return "<$0.01";
+  return `$${value.toFixed(2)}`;
+}
+
+export const num = (n) => (n || 0).toLocaleString();
+
+export function keyText(k) {
+  if (!k) return "—";
+  const label = k.label || (k.source === "server" ? "Server key" : "Workspace key");
+  return k.last4 ? `${label} …${k.last4}` : label;
+}
+
+export function rowKey(r) {
+  if (!r.key_source) return "Not recorded";
+  const label = r.key_label || (r.key_source === "server" ? "Server key" : "Workspace key");
+  return r.key_last4 ? `${label} …${r.key_last4}` : label;
+}
+
+const PERIODS = [["today", "Today"], ["days_7", "Last 7 days"], ["days_30", "Last 30 days"]];
+
+function Totals({ totals }) {
+  return (
+    <div style={{ display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: "12px", marginBottom: "16px" }}>
+      {PERIODS.map(([key, label]) => {
+        const t = totals?.[key] || {};
+        return (
+          <div key={key} style={{ backgroundColor: colors.bg.base, border: `1px solid ${colors.border.subtle}`, borderRadius: "10px", padding: "12px 14px" }}>
+            <p style={{ ...T.monoLabel, margin: 0 }}>{label}</p>
+            <p style={{ fontFamily: fonts.heading, fontSize: "20px", fontWeight: 600, color: colors.text.primary, margin: "6px 0 2px" }}>{money(t.cost)}</p>
+            <p style={{ fontFamily: fonts.body, fontSize: "11px", color: colors.text.secondary, margin: 0 }}>
+              {num(t.requests)} requests · {num(t.input_tokens)} in / {num(t.output_tokens)} out tokens
+              {t.unpriced ? ` · ${t.unpriced} without a price` : ""}
+            </p>
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+export function ActivityTable({ rows, showWorkspace = false }) {
+  if (!rows?.length) return <p style={T.sectionSub}>No Claude calls in the last 30 days.</p>;
+  return (
+    <div style={{ overflowX: "auto", maxHeight: "520px", overflowY: "auto" }}>
+      <table style={{ width: "100%", borderCollapse: "collapse" }} data-testid="key-activity-table">
+        <thead>
+          <tr>
+            <th style={T.th}>Date and time</th>
+            {showWorkspace && <th style={T.th}>Workspace</th>}
+            <th style={T.th}>Work done</th>
+            <th style={T.th}>Model</th>
+            <th style={{ ...T.th, textAlign: "right" }}>Tokens in / out</th>
+            <th style={{ ...T.th, textAlign: "right" }}>Est. cost</th>
+            <th style={T.th}>Key</th>
+          </tr>
+        </thead>
+        <tbody>
+          {rows.map((r, i) => (
+            <tr key={`${r.timestamp}-${i}`}>
+              <td style={{ ...T.td, whiteSpace: "nowrap", fontFamily: fonts.mono, fontSize: "11px" }}>{new Date(r.timestamp).toLocaleString()}</td>
+              {showWorkspace && <td style={T.td}>{r.workspace || r.instance_id}</td>}
+              <td style={T.td}>
+                {r.work}
+                {!r.success && <span style={{ color: colors.brand.error, marginLeft: 6 }}>failed{r.error_type ? ` (${r.error_type})` : ""}</span>}
+                {r.success && r.used_fallback && <span style={{ color: colors.brand.warning, marginLeft: 6 }}>fallback model</span>}
+              </td>
+              <td style={{ ...T.td, whiteSpace: "nowrap" }}>{MODEL_NAMES[r.model] || r.model || "—"}</td>
+              <td style={{ ...T.td, textAlign: "right", whiteSpace: "nowrap", fontFamily: fonts.mono, fontSize: "11px" }}>{num(r.input_tokens)} / {num(r.output_tokens)}</td>
+              <td style={{ ...T.td, textAlign: "right", fontFamily: fonts.mono, fontSize: "11px" }}>{money(r.cost)}</td>
+              <td style={{ ...T.td, whiteSpace: "nowrap", color: r.key_source ? colors.text.primary : colors.text.muted }}>{rowKey(r)}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
+// This workspace's Claude calls in the last 30 days, and which Anthropic key paid for each.
+export default function KeyActivity({ instanceId }) {
+  const [data, setData] = useState(null);
+  const [error, setError] = useState("");
+  const [task, setTask] = useState("");
+  const [model, setModel] = useState("");
+  const [reload, setReload] = useState(0);
+
+  useEffect(() => {
+    const params = new URLSearchParams();
+    if (task) params.set("task", task);
+    if (model) params.set("model", model);
+    setError("");
+    api.get(`/admin/key-activity?${params}`).then(({ data }) => setData(data))
+      .catch(() => setError("Couldn’t load the API key activity."));
+  }, [instanceId, task, model, reload]);
+
+  return (
+    <div style={{ ...T.card, marginTop: "24px" }} data-testid="key-activity">
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: "12px" }}>
+        <div>
+          <p style={T.sectionTitle}>API Key Activity</p>
+          <p style={T.sectionSub}>
+            Every Claude call this workspace made in the last 30 days, and the key that paid for it.
+            {data?.key && <> Calls now use <strong style={{ color: colors.text.primary }}>{keyText(data.key)}</strong>
+              {data.key.source === "server" ? " (the server-wide key, because this workspace has no key of its own)." : " (this workspace's own key)."}</>}
+          </p>
+        </div>
+        <button onClick={() => setReload((n) => n + 1)} style={T.btnGhost} data-testid="key-activity-refresh">
+          <RefreshCw size={11} /> Refresh
+        </button>
+      </div>
+      {error && <p role="alert">{error}</p>}
+      {data && <>
+        <Totals totals={data.totals} />
+        <div style={{ display: "flex", gap: "8px", marginBottom: "12px" }}>
+          <select value={task} onChange={(e) => setTask(e.target.value)} style={{ ...T.input, width: "auto" }} aria-label="Agent or feature">
+            <option value="">All agents and features</option>
+            {data.tasks.map((t) => <option key={t.value} value={t.value}>{t.label}</option>)}
+          </select>
+          <select value={model} onChange={(e) => setModel(e.target.value)} style={{ ...T.input, width: "auto" }} aria-label="Model">
+            <option value="">All models</option>
+            {data.models.map((m) => <option key={m} value={m}>{MODEL_NAMES[m] || m}</option>)}
+          </select>
+        </div>
+        <ActivityTable rows={data.rows} />
+        <p style={T.hint}>
+          Costs are estimates from token counts and each model's price; the Anthropic Console has the actual bill.
+          Calls made before key tracking was added show the key as "Not recorded". {data.own_key_agents_note}
+        </p>
+      </>}
+    </div>
+  );
+}
