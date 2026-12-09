@@ -41,11 +41,15 @@ TASK_LABELS = {
     "discord_draft": "Discord Drafts agent draft",
 }
 DISCORD_TASKS = ("discord_reply", "discord_draft")
+ZENDESK_TASKS = ("zendesk_spam_check", "zendesk_summary", "zendesk_draft", "ticket_agent")
+# Zendesk Settings' own key (bot config): used for all Zendesk work, the ZD agent included.
+ZENDESK_KEY_FIELD = "zendesk_api_key"
+ZENDESK_LABEL_FIELD = "zendesk_api_key_label"
 # Discord Settings' own key: used for Discord replies and sent to the Discord Drafts agent.
 DISCORD_KEY_FIELD = "discord_api_key"
 DISCORD_LABEL_FIELD = "discord_api_key_label"
 SOURCE_LABELS = {"server": "Server key", "workspace": "Workspace key", "discord": "Discord key",
-                 "agent_own": "Drafts agent's own key"}
+                 "zendesk": "Zendesk key", "agent_own": "Drafts agent's own key"}
 # Rows logged before tasks were recorded: work it out from the platform and session id.
 _PLATFORM_TASKS = {"discord": "discord_reply", "web": "web_chat", "api": "api_chat"}
 _SESSION_TASKS = (("ticket-agent-", "ticket_agent"), ("zendesk-spam-", "zendesk_spam_check"),
@@ -82,6 +86,27 @@ def key_fields(instance_api_key: Optional[str], source: Optional[str] = None) ->
 
 def discord_key(discord_config: Optional[Dict[str, Any]]) -> str:
     return ((discord_config or {}).get(DISCORD_KEY_FIELD) or "").strip()
+
+
+def zendesk_key(bot_config: Optional[Dict[str, Any]]) -> str:
+    return ((bot_config or {}).get(ZENDESK_KEY_FIELD) or "").strip()
+
+
+def zendesk_api_key(bot_config: Optional[Dict[str, Any]]) -> tuple:
+    """(key, source) for a Zendesk call: the Zendesk key, else the workspace key (source "workspace"),
+    else None and the server key applies (key_fields falls back to it)."""
+    k = zendesk_key(bot_config)
+    if k:
+        return k, "zendesk"
+    return ((bot_config or {}).get("api_key") or None), None
+
+
+def zendesk_key_in_use(bot_config: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    k = zendesk_key(bot_config)
+    if k:
+        return {"zendesk_key_set": True,
+                "key": key_summary("zendesk", k, (bot_config or {}).get(ZENDESK_LABEL_FIELD) or "Zendesk key")}
+    return {"zendesk_key_set": False, "key": workspace_key(bot_config)}
 
 
 def discord_keys_in_use(discord_config: Optional[Dict[str, Any]], bot_config: Optional[Dict[str, Any]]) -> Dict[str, Any]:
@@ -205,6 +230,10 @@ def labels_for(configs: Iterable[Dict[str, Any]],
         k = discord_key(d)
         if k:
             out.setdefault(key_id(k), d.get(DISCORD_LABEL_FIELD) or f"Discord key …{last4(k)}")
+    for c in configs:
+        k = zendesk_key(c)
+        if k:
+            out.setdefault(key_id(k), c.get(ZENDESK_LABEL_FIELD) or f"Zendesk key …{last4(k)}")
     return out
 
 
@@ -237,9 +266,17 @@ def keys_overview(configs: List[Dict[str, Any]], names: Dict[str, str],
                                             "workspaces": []})
         entry["workspaces"].append({"id": d.get("instance_id"), "name": names.get(d.get("instance_id"), d.get("instance_id")),
                                     "own_key": True, "discord": True})
+    for c in configs:
+        k = zendesk_key(c)
+        if not k:
+            continue
+        entry = keys.setdefault(key_id(k), {**key_summary("zendesk", k, c.get(ZENDESK_LABEL_FIELD) or "Zendesk key"),
+                                            "workspaces": []})
+        entry["workspaces"].append({"id": c.get("instance_id"), "name": names.get(c.get("instance_id"), c.get("instance_id")),
+                                    "own_key": True, "zendesk": True})
     for kid, entry in keys.items():
         mine = [r for r in rows if r.get("key_id") == kid]
         entry["usage"] = totals(mine)["days_30"]
         entry["last_used"] = max((r["timestamp"] for r in mine), default=None)
-    order = {"server": 0, "workspace": 1, "discord": 2}
+    order = {"server": 0, "workspace": 1, "discord": 2, "zendesk": 3}
     return sorted(keys.values(), key=lambda e: (order.get(e["source"], 3), (e["label"] or "").lower()))

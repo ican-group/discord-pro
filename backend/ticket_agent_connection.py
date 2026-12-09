@@ -55,9 +55,11 @@ def _headers() -> Dict[str, str]:
     return {"X-Access-Key": key} if key else {}
 
 
-def uses_agent(config: Optional[Dict[str, Any]]) -> bool:
-    """Whether this workspace's Zendesk summaries and drafts go to the agent."""
-    return available() and (config or {}).get(ENGINE_FIELD) == ENGINE_EXTERNAL
+def uses_agent(config: Optional[Dict[str, Any]] = None) -> bool:
+    """Whether Zendesk summaries and drafts go to the agent: always, when this server has one
+    (spec 032; the old per-workspace Built-in / External choice is no longer used). BridgeBot's
+    built-in analysis runs only on servers without TICKET_AGENT_URL."""
+    return available()
 
 
 SPAM_STATES_SENT = ("suspected", "spam")
@@ -201,7 +203,16 @@ async def health() -> Dict[str, Any]:
         if response.status_code != 200:
             return {"ok": False, "error": f"HTTP {response.status_code}"}
         data = response.json()
-        return {"ok": bool(data.get("ok")), "warnings": data.get("warnings") or []}
+        db = data.get("database") or {}
+        embedder = data.get("embedder") or {}
+        gridscan = data.get("gridscan_agent") or {}
+        return {"ok": bool(data.get("ok")), "warnings": data.get("warnings") or [],
+                "database_connected": bool(db.get("connected")), "database_error": db.get("error"),
+                "bm25_mode": data.get("bm25_mode"), "vector_search": data.get("vector_search"),
+                "embedder": embedder.get("status") if isinstance(embedder.get("status"), str) else embedder.get("model"),
+                "default_model": data.get("default_model"),
+                "own_key_configured": bool(data.get("anthropic_key_configured")),
+                "gridscan": gridscan if isinstance(gridscan, dict) else {"status": gridscan}}
     except Exception as e:
         return {"ok": False, "error": type(e).__name__}
 

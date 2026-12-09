@@ -249,6 +249,9 @@ class BotConfigUpdate(BaseModel):
     zendesk_ticket_engine: Optional[str] = None
     # A name for this workspace's own Anthropic key (which account it belongs to), shown in key activity.
     api_key_label: Optional[str] = None
+    # Zendesk's own Anthropic key (Zendesk Settings): all Zendesk work, the ZD agent included. "" removes it.
+    zendesk_api_key: Optional[str] = None
+    zendesk_api_key_label: Optional[str] = None
     # Zendesk's own persona and custom instructions (Zendesk Settings); unset = the chat bot's.
     zendesk_persona: Optional[str] = None
     zendesk_custom_instructions: Optional[str] = None
@@ -3583,6 +3586,9 @@ async def get_bot_config(instance_id: str = Depends(get_instance_access)):
     config["ticket_agent_available"] = ticketagent.available()
     # Never return the raw API key — send a boolean, its last 4 characters and label instead
     config["key_in_use"] = key_usage.workspace_key(config)
+    zendesk_key = (config.pop(key_usage.ZENDESK_KEY_FIELD, None) or "").strip()
+    config["zendesk_api_key_set"] = bool(zendesk_key)
+    config["zendesk_api_key_last4"] = key_usage.last4(zendesk_key)
     if config.get("api_key"):
         config["api_key_set"] = True
         config["api_key_last4"] = key_usage.last4(config["api_key"])
@@ -3609,8 +3615,10 @@ async def _discord_key_configs() -> list:
 
 
 async def _key_labels() -> dict:
-    configs = await db.bot_config.find({"api_key": {"$nin": [None, ""]}},
-                                       {"_id": 0, "api_key": 1, "api_key_label": 1}).to_list(1000)
+    configs = await db.bot_config.find(
+        {"$or": [{"api_key": {"$nin": [None, ""]}}, {key_usage.ZENDESK_KEY_FIELD: {"$nin": [None, ""]}}]},
+        {"_id": 0, "api_key": 1, "api_key_label": 1, key_usage.ZENDESK_KEY_FIELD: 1,
+         key_usage.ZENDESK_LABEL_FIELD: 1}).to_list(1000)
     return key_usage.labels_for(configs, await _discord_key_configs())
 
 
@@ -3626,7 +3634,10 @@ async def key_activity(instance_id: str = Depends(get_instance_access), task: Op
     ).sort("timestamp", -1).to_list(5000)
     labels = await _key_labels()
     activity = [key_usage.activity_row(r, labels) for r in rows]
-    discord_keys = None
+    discord_keys = zendesk_keys = None
+    if scope == "zendesk":
+        activity = [a for a in activity if a["task"] in key_usage.ZENDESK_TASKS]
+        zendesk_keys = key_usage.zendesk_key_in_use(config)
     if scope == "discord":
         activity = [a for a in activity if a["task"] in key_usage.DISCORD_TASKS]
         dcfg = await db.discord_config.find_one({"instance_id": instance_id}, {"_id": 0}) or {}
@@ -3640,6 +3651,7 @@ async def key_activity(instance_id: str = Depends(get_instance_access), task: Op
         "models": sorted({a["model"] for a in activity if a["model"]}),
         "rows": shown[:max(1, min(limit, KEY_ACTIVITY_ROWS))],
         "discord_keys": discord_keys,
+        "zendesk_keys": zendesk_keys,
         "own_key_agents_note": "The Discord Drafts agent shows here when it runs; it uses the Discord key "
                                "(Discord Settings) when one is set, else its own. The GridScan agent uses "
                                "its own key and isn't shown.",
@@ -3650,7 +3662,8 @@ async def key_activity(instance_id: str = Depends(get_instance_access), task: Op
 async def keys_overview(current_user: dict = Depends(require_admin)):
     """Super admins: every Anthropic key on this server (server-wide and workspace keys), the
     workspaces using it, and its last 30 days. Keys are shown by label and last 4 characters only."""
-    configs = await db.bot_config.find({}, {"_id": 0, "instance_id": 1, "api_key": 1, "api_key_label": 1}).to_list(1000)
+    configs = await db.bot_config.find({}, {"_id": 0, "instance_id": 1, "api_key": 1, "api_key_label": 1,
+                                            key_usage.ZENDESK_KEY_FIELD: 1, key_usage.ZENDESK_LABEL_FIELD: 1}).to_list(1000)
     names = {i["id"]: i.get("name") or i["id"] for i in
              await db.bot_instances.find({}, {"_id": 0, "id": 1, "name": 1}).to_list(1000)}
     rows = await db.llm_usage.find(
@@ -3683,6 +3696,8 @@ async def update_bot_config(body: BotConfigUpdate, instance_id: str = Depends(ge
     for k, v in body.dict().items():
         if v is not None:
             update_data[k] = v
+    if key_usage.ZENDESK_KEY_FIELD in update_data:
+        update_data[key_usage.ZENDESK_KEY_FIELD] = update_data[key_usage.ZENDESK_KEY_FIELD].strip()
     unset_fields = {}
     if "effort" in update_data:
         if update_data["effort"] == "default":
@@ -5666,7 +5681,8 @@ async def _zendesk_spam_classify(instance_id: str, tickets: list[dict]) -> dict[
             instance_id=instance_id,
             platform="zendesk",
             model=config.get("model"),
-            instance_api_key=config.get("api_key"),
+            instance_api_key=key_usage.zendesk_api_key(config)[0],
+            key_source=key_usage.zendesk_api_key(config)[1],
             effort="low", task="zendesk_spam_check", ref=str(len(tickets)),
         )
     finally:
@@ -5884,7 +5900,8 @@ async def zendesk_ticket_summary(ticket_id: int, instance_id: str = Depends(get_
             instance_id=instance_id,
             platform="zendesk",
             model=config.get("model"),
-            instance_api_key=config.get("api_key"),
+            instance_api_key=key_usage.zendesk_api_key(config)[0],
+            key_source=key_usage.zendesk_api_key(config)[1],
             effort=config.get("effort"), task="zendesk_summary", ref=str(ticket_id),
         )
     finally:
@@ -6015,7 +6032,9 @@ async def _ticket_agent_analysis(instance_id: str, ticket: dict, history: list[d
     """Spec 027: one external agent run per ticket thread state and settings, shared by the
     summary and the draft. Claude usage is logged like built-in Zendesk calls."""
     model = _current_model_id(config.get("model"))
-    api_key = config.get("api_key") or os.environ.get("ANTHROPIC_API_KEY") or os.environ.get("CLAUDE_API_KEY", "")
+    own_key, key_source = key_usage.zendesk_api_key(config)
+    api_key = own_key or os.environ.get("ANTHROPIC_API_KEY") or os.environ.get("CLAUDE_API_KEY", "")
+    key_fields = key_usage.key_fields(own_key, key_source)
     spam_doc = await db.zendesk_spam.find_one({"_id": _zendesk_spam_key(instance_id, ticket["id"])})
     payload = ticketagent.build_payload(
         instance_id, ticket, history, config, await _zendesk_linked_source_ids(instance_id, ticket["id"]),
@@ -6026,13 +6045,17 @@ async def _ticket_agent_analysis(instance_id: str, ticket: dict, history: list[d
             ticketagent.cache_key(payload), lambda: ticketagent.analyze(payload))
     except ticketagent.TicketAgentError as e:
         logger.error(f"ticket agent failed instance={instance_id} ticket={ticket.get('id')}: {e}")
+        await _log_llm_usage(instance_id, f"ticket-agent-failed-{uuid.uuid4()}", "zendesk", payload.get("model") or "",
+                             payload.get("model") or "", False, 0, False, "ticket_agent", **key_fields,
+                             task="ticket_agent", ref=str(ticket.get("id")))
+        _ticket_agent_errors[instance_id] = {"at": datetime.now(timezone.utc).isoformat(), "error": str(e)[:300]}
         raise HTTPException(502, str(e)) from e
     if fresh:
         in_tok, out_tok = ticketagent.usage(result)
         await _log_llm_usage(instance_id, f"ticket-agent-{result.get('run_id')}", "zendesk",
                              result.get("model") or payload.get("model"), payload.get("model") or result.get("model"),
                              True, 0, False, None, in_tok, out_tok,
-                             **key_usage.key_fields(config.get("api_key")), task="ticket_agent",
+                             **key_fields, task="ticket_agent",
                              ref=str(ticket.get("id")))
     return result
 
@@ -6097,7 +6120,8 @@ async def zendesk_draft_note(ticket_id: int, instance_id: str = Depends(get_inst
             instance_id=instance_id,
             platform="zendesk",
             model=config.get("model"),
-            instance_api_key=config.get("api_key"),
+            instance_api_key=key_usage.zendesk_api_key(config)[0],
+            key_source=key_usage.zendesk_api_key(config)[1],
             effort=config.get("effort"), task="zendesk_draft", ref=str(ticket_id),
         )
     finally:
@@ -6191,6 +6215,41 @@ async def list_discord_drafts(state: str = "pending", instance_id: str = Depends
 @api_router.get("/discord/draft-agent/health")
 async def discord_draft_agent_health(instance_id: str = Depends(get_instance_access)):
     return await draftagent.health()
+
+
+_ticket_agent_errors: dict = {}  # instance_id -> the latest failed ZD agent run (also in llm_usage)
+
+
+@api_router.get("/zendesk/agent/status")
+async def zendesk_agent_status(instance_id: str = Depends(get_instance_access)):
+    """How Zendesk is wired to the ZD agent (Ticket Analysis Agent) and whether it works: the URL
+    BridgeBot calls, whether an access key is set, the agent's health, the key it's sent, and its
+    latest successful and failed runs for this workspace (spec 032)."""
+    config = await db.bot_config.find_one({"instance_id": instance_id}, {"_id": 0}) or {}
+    health = await ticketagent.health() if ticketagent.available() else {"ok": False, "error": "not configured"}
+    runs = {"instance_id": instance_id, "task": "ticket_agent"}
+    last_ok = await db.llm_usage.find_one({**runs, "success": True}, {"_id": 0, "timestamp": 1, "ref": 1},
+                                          sort=[("timestamp", -1)])
+    last_fail = await db.llm_usage.find_one({**runs, "success": False}, {"_id": 0, "timestamp": 1, "ref": 1},
+                                            sort=[("timestamp", -1)])
+    detail = _ticket_agent_errors.get(instance_id)
+    if last_fail and detail and detail["at"] >= last_fail["timestamp"]:
+        last_fail = {**last_fail, "error": detail["error"]}
+    day = key_usage.since(1)
+    zendesk = await db.zendesk_connections.find_one({"_id": instance_id}, {"_id": 0, "subdomain": 1}) or {}
+    return {
+        "configured": ticketagent.available(),
+        "url": ticketagent.agent_url(),
+        "access_key_configured": bool((os.environ.get("TICKET_AGENT_ACCESS_KEY") or "").strip()),
+        "health": health,
+        "zendesk_subdomain": zendesk.get("subdomain"),
+        "key": key_usage.zendesk_key_in_use(config)["key"],
+        "model": _current_model_id(config.get("model")) or DEFAULT_MODEL,
+        "last_success": last_ok,
+        "last_failure": last_fail,
+        "runs_24h": await db.llm_usage.count_documents({**runs, "timestamp": {"$gte": day}}),
+        "failures_24h": await db.llm_usage.count_documents({**runs, "success": False, "timestamp": {"$gte": day}}),
+    }
 
 
 @api_router.get("/discord/draft-agent/status")

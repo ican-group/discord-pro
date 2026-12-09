@@ -49,12 +49,12 @@ def test_not_available_without_url(monkeypatch):
     assert not ta.uses_agent({"zendesk_ticket_engine": "external"})
 
 
-def test_uses_agent_only_when_chosen(agent_env):
+def test_zendesk_always_uses_the_agent_when_the_server_has_one(agent_env):
+    # Spec 032: the per-workspace Built-in / External choice is no longer used.
     assert ta.agent_url() == "http://127.0.0.1:8001"
     assert ta.uses_agent({"zendesk_ticket_engine": "external"})
-    assert not ta.uses_agent({"zendesk_ticket_engine": "builtin"})
-    assert not ta.uses_agent({})
-    assert not ta.uses_agent(None)
+    assert ta.uses_agent({"zendesk_ticket_engine": "builtin"})
+    assert ta.uses_agent({}) and ta.uses_agent(None)
 
 
 def test_zendesk_persona_and_instructions_fall_back_to_the_chat_bot_until_saved():
@@ -300,19 +300,41 @@ def test_solved_ticket_summary_has_no_solution_line(zendesk, monkeypatch):
     assert result["solution"] == "" and result["engine"] == "external"
 
 
-def test_builtin_is_default(zendesk):
-    state = zendesk({"instance_id": "inst"})
+def test_agent_is_used_even_when_the_workspace_chose_builtin(zendesk):
+    # Spec 032: with an agent on the server, Zendesk never uses the built-in analysis.
+    state = zendesk({"instance_id": "inst", "zendesk_ticket_engine": "builtin"})
     summary = asyncio.run(server.zendesk_ticket_summary(42, instance_id="inst"))
     draft = asyncio.run(server.zendesk_draft_note(42, instance_id="inst"))
-    assert "engine" not in summary and "engine" not in draft
-    assert state["analyze_calls"] == [] and state["claude_calls"] == 2
+    assert summary["engine"] == draft["engine"] == "external"
+    assert len(state["analyze_calls"]) == 1 and state["claude_calls"] == 0
 
 
-def test_external_choice_ignored_when_server_has_no_agent(zendesk, monkeypatch):
+def test_builtin_only_when_the_server_has_no_agent(zendesk, monkeypatch):
     state = zendesk({"instance_id": "inst", "zendesk_ticket_engine": "external"})
     monkeypatch.delenv("TICKET_AGENT_URL")
     asyncio.run(server.zendesk_ticket_summary(42, instance_id="inst"))
     assert state["analyze_calls"] == [] and state["claude_calls"] == 1
+
+
+def test_zendesk_key_pays_for_the_agent_and_failures_are_logged(zendesk, monkeypatch):
+    import key_usage
+    zd_key = "sk-ant-zendesk-key-000000000ZDK1"
+    state = zendesk({"instance_id": "inst", "api_key": "sk-ant-workspace-000000WSP2", "zendesk_api_key": zd_key})
+    asyncio.run(server.zendesk_ticket_summary(42, instance_id="inst"))
+    assert state["analyze_calls"][0]["api_key"] == zd_key
+    row = state["db"].llm_usage.inserted[-1]
+    assert (row["key_source"], row["key_id"], row["success"]) == ("zendesk", key_usage.key_id(zd_key), True)
+
+    async def broken(payload):
+        raise ta.TicketAgentError("Ticket Analysis Agent isn't reachable: ConnectError.")
+    monkeypatch.setattr(ta, "analyze", broken)
+    monkeypatch.setattr(server, "_ticket_agent_cache", ta.AnalysisCache())
+    with pytest.raises(server.HTTPException):
+        asyncio.run(server.zendesk_draft_note(42, instance_id="inst"))
+    failed = state["db"].llm_usage.inserted[-1]
+    assert (failed["task"], failed["success"], failed["key_source"]) == ("ticket_agent", False, "zendesk")
+    assert server._ticket_agent_errors["inst"]["error"].startswith("Ticket Analysis Agent isn't reachable")
+    assert zd_key not in str(state["db"].llm_usage.inserted)
 
 
 def test_agent_failure_is_a_502_with_its_message(zendesk, monkeypatch):
