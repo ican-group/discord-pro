@@ -93,6 +93,8 @@ const ENGINES = [
 // Saved on their own, so Bot Settings and this page don't overwrite each other.
 function ZendeskAnalysisSettings({ instanceId }) {
   const [summaryInstructions, setSummaryInstructions] = useState("");
+  const [persona, setPersona] = useState("");
+  const [customInstructions, setCustomInstructions] = useState("");
   const [engine, setEngine] = useState("builtin");
   const [agentAvailable, setAgentAvailable] = useState(false);
   const [loaded, setLoaded] = useState(false);
@@ -102,6 +104,9 @@ function ZendeskAnalysisSettings({ instanceId }) {
     setLoaded(false);
     api.get("/admin/bot-config").then(({ data }) => {
       setSummaryInstructions(data?.zendesk_summary_instructions || "");
+      // Until saved here, Zendesk uses the chat bot's persona and instructions (Discord Settings).
+      setPersona(data?.zendesk_persona ?? data?.persona ?? "");
+      setCustomInstructions(data?.zendesk_custom_instructions ?? data?.custom_instructions ?? "");
       setEngine(data?.zendesk_ticket_engine === "external" ? "external" : "builtin");
       setAgentAvailable(Boolean(data?.ticket_agent_available));
       setLoaded(true);
@@ -111,7 +116,8 @@ function ZendeskAnalysisSettings({ instanceId }) {
   async function save() {
     setSaving(true);
     try {
-      const payload = { zendesk_summary_instructions: summaryInstructions };
+      const payload = { zendesk_summary_instructions: summaryInstructions, zendesk_persona: persona,
+        zendesk_custom_instructions: customInstructions };
       // Spec 027: only send the choice when this server offers the agent.
       if (agentAvailable) payload.zendesk_ticket_engine = engine;
       await api.put("/admin/bot-config", payload);
@@ -149,6 +155,26 @@ function ZendeskAnalysisSettings({ instanceId }) {
         <p style={T.hint}>The external agent reads the whole ticket thread once and writes both the summary and the suggested solution from it. It returns "Needs agent review" instead of follow-up questions when the Knowledge Base doesn't support a fix. It doesn't fill in the solution to save on solved tickets. It uses this bot's model, API key, persona and instructions.</p>
       </div>
       )}
+
+      <div style={{ ...T.card, maxWidth: 640, marginTop: 20 }}>
+        <p style={T.sectionTitle}>Zendesk Persona</p>
+        <p style={T.sectionSub}>Who the bot is when it writes Zendesk summaries and suggested replies.</p>
+        <textarea style={{ ...T.textarea, minHeight: "110px" }} value={persona}
+          onChange={(e) => setPersona(e.target.value)}
+          placeholder="You are a support specialist for [Company] who writes internal notes for support agents..."
+          data-testid="zendesk-persona-input" onFocus={onFocus} onBlur={onBlur} />
+        <p style={T.hint}>Domain knowledge, terminology and the voice of anything written for the customer. Starts as the Discord persona until you save it here.</p>
+      </div>
+
+      <div style={{ ...T.card, maxWidth: 640, marginTop: 20 }}>
+        <p style={T.sectionTitle}>Zendesk Custom Instructions</p>
+        <p style={T.sectionSub}>Guardrails and rules for Zendesk suggested replies.</p>
+        <textarea style={{ ...T.textarea, minHeight: "100px" }} value={customInstructions}
+          onChange={(e) => setCustomInstructions(e.target.value)}
+          placeholder="Never promise a date for redemption fixes. Always ask for the full destination address..."
+          data-testid="zendesk-custom-instructions-input" onFocus={onFocus} onBlur={onBlur} />
+        <p style={T.hint}>Apply to suggested replies and solutions, not to ticket summaries (those follow the Summary Instructions below). Starts as the Discord custom instructions until you save them here.</p>
+      </div>
 
       <div style={{ ...T.card, maxWidth: 640, marginTop: 20 }}>
         <p style={T.sectionTitle}>Zendesk Summary Instructions</p>

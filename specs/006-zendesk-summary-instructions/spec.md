@@ -23,6 +23,9 @@ Give Zendesk ticket summaries their own instructions, so that:
 | Zendesk ticket summary | yes | **no** | yes |
 | Zendesk suggested reply (draft) | yes | yes | no |
 
+Since spec 029, Zendesk prompts use Zendesk's own persona and custom instructions (Zendesk Settings),
+which start as the chat bot's until saved.
+
 - New bot config field `zendesk_summary_instructions` (string, optional), saved through
   `PUT /api/admin/bot-config` like the other text fields. An empty string clears it.
 - When set, the summary prompt includes it after the persona, and it takes precedence over
