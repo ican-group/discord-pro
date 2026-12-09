@@ -4,13 +4,22 @@ import { useAuth } from "@/context/AuthContext";
 import api from "@/utils/api";
 import { T } from "@/theme";
 
-// Drafts from the Discord Draft Agent wait here for review, like Zendesk tickets. Nothing reaches
-// Discord until a reviewer posts it; then BridgeBot replies to the member's message.
+// The Discord feed (spec 034): every member message in the watched channels arrives as New. Answer this
+// has the Draft Agent draft a reply; nothing reaches Discord until a reviewer posts it. Answered messages
+// (posted here, answered with a staff Reply in Discord, or No reply needed) are under Replied.
 const LISTS = [
-  { state: "pending", label: "Pending" },
-  { state: "posted", label: "Posted" },
-  { state: "dismissed", label: "Dismissed" },
+  { state: "new", label: "New" },
+  { state: "replied", label: "Replied" },
 ];
+const OPEN_STATES = ["new", "pending", "posting"];
+const REPLY_KINDS = {
+  posted: { label: "Replied from BridgeBot", color: "#bbf7d0", borderColor: "#22c55e" },
+  discord: { label: "Answered in Discord", color: "#bfdbfe", borderColor: "#3b82f6" },
+  no_reply: { label: "No reply needed", color: "#e5e7eb", borderColor: "#9ca3af" },
+  superseded: { label: "Replaced by a newer draft", color: "#e5e7eb", borderColor: "#9ca3af" },
+};
+const followUpTagStyle = { display: "inline-block", marginTop: 4, marginRight: 6, padding: "1px 6px", fontSize: 11, borderRadius: 4,
+  color: "#fed7aa", border: "1px solid #f97316" };
 const statusStyles = {
   draft: { color: "#bbf7d0", borderColor: "#22c55e", label: "Draft ready" },
   needs_review: { color: "#fecaca", borderColor: "#ef4444", label: "Needs agent review" },
@@ -107,7 +116,7 @@ function DraftDetail({ instanceId, draftId, onChanged }) {
   const [newerStatus, setNewerStatus] = useState("");
   const options = { headers: { "X-Instance-ID": instanceId } };
   const triggerId = draft?.trigger?.id;
-  const isPending = draft?.state === "pending" || draft?.state === "posting";
+  const isPending = OPEN_STATES.includes(draft?.state) && !!draft?.agent_status;
 
   // What's been said in the channel since this draft, read live from Discord each time the draft
   // opens or moves to another message, so staff know whether the context has changed.
@@ -180,9 +189,51 @@ function DraftDetail({ instanceId, draftId, onChanged }) {
   }
 
   if (error && !draft) return <p role="alert">{error}</p>;
-  if (!draft) return <p role="status">Loading draft…</p>;
-  const pending = draft.state === "pending" || draft.state === "posting";
+  if (!draft) return <p role="status">Loading message…</p>;
+  const open = OPEN_STATES.includes(draft.state);
+  const pending = open && !!draft.agent_status;     // drafted: review, edit and post
   const channel = draft.channel_name ? `#${draft.channel_name}` : "the channel";
+  const kind = REPLY_KINDS[draft.reply_kind];
+  const noReplyButton = (
+    <button type="button" style={T.btnSecondary} disabled={!!busy}
+      onClick={() => act("dismiss", "dismiss", { reason: dismissReason }, "Marked No reply needed: it's under Replied. Nothing was posted.")}>
+      {busy === "dismiss" ? "Saving…" : "No reply needed"}
+    </button>
+  );
+
+  if (open && !draft.agent_status) {
+    return (
+      <div>
+        <h3 style={T.sectionTitle}>{channel} · {draft.trigger?.author_name || "Member"}</h3>
+        <p style={T.sectionSub}>
+          {when(draft.trigger?.created_at || draft.created_at)}
+          {draft.jump_url && <> · <a href={draft.jump_url} target="_blank" rel="noopener noreferrer">Open in Discord</a></>}
+        </p>
+        {draft.follow_up && <span style={followUpTagStyle}>Replied to the bot’s answer</span>}
+        {draft.staff_replied_at && (
+          <span style={staffTagStyle}>Staff spoke in {channel} at {when(draft.staff_replied_at)}: check it isn’t already answered</span>
+        )}
+        <blockquote style={{ ...T.card, marginTop: 12, padding: 12, whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>
+          {draft.trigger?.content || "(no text)"}
+        </blockquote>
+        {draft.follow_up && (
+          <p style={T.sectionSub}>
+            This member replied to an answer the bot posted. Answer this reads the conversation again, including the earlier
+            question and answer it replies to, so the new reply follows on from them.
+          </p>
+        )}
+        <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginTop: 12 }}>
+          <button type="button" style={T.btnPrimary} disabled={!!busy} data-testid="answer-this"
+            onClick={() => act("answer", "answer", null, "Draft ready: review it, edit if needed, then post.")}>
+            {busy === "answer" ? "Drafting… (up to a minute)" : "Answer this"}
+          </button>
+          {noReplyButton}
+        </div>
+        {notice && <p role="status">{notice}</p>}
+        {error && <p role="alert">{error}</p>}
+      </div>
+    );
+  }
 
   return (
     <div>
@@ -192,6 +243,8 @@ function DraftDetail({ instanceId, draftId, onChanged }) {
         {draft.jump_url && <> · <a href={draft.jump_url} target="_blank" rel="noopener noreferrer">Open in Discord</a></>}
       </p>
       <StatusTag status={draft.agent_status} />
+      {draft.follow_up && <span style={followUpTagStyle}>Replied to the bot’s answer</span>}
+      {kind && <span style={{ ...tagStyle, color: kind.color, border: `1px solid ${kind.borderColor}` }}>{kind.label}</span>}
       {draft.staff_replied_at && pending && (
         <span style={staffTagStyle}>Staff replied in Discord at {when(draft.staff_replied_at)}: check it isn’t already answered</span>
       )}
@@ -266,7 +319,7 @@ function DraftDetail({ instanceId, draftId, onChanged }) {
         <form onSubmit={(event) => { event.preventDefault(); act("post", "post", { text: reply }, `Reply posted in ${channel}.`); }}
           style={{ display: "grid", gap: 12 }}>
           {draft.agent_status === "needs_review" && (
-            <p style={T.sectionSub}>The agent couldn’t back an answer with the Knowledge Base or live data. Write a reply yourself, or dismiss.</p>
+            <p style={T.sectionSub}>The agent couldn’t back an answer with the Knowledge Base or live data. Write a reply yourself, or choose No reply needed.</p>
           )}
           <label style={T.label}>Reply
             <textarea style={T.textarea} rows={8} value={reply} maxLength={MAX_CHARS} disabled={!!busy}
@@ -284,14 +337,19 @@ function DraftDetail({ instanceId, draftId, onChanged }) {
           </div>
           <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
             <input style={{ ...T.input, flex: "1 1 200px" }} value={dismissReason} maxLength={300} disabled={!!busy}
-              aria-label="Reason for dismissing (optional)" placeholder="Reason for dismissing (optional)"
+              aria-label="Note (optional)" placeholder="Note for No reply needed (optional)"
               onChange={(event) => setDismissReason(event.target.value)} />
-            <button type="button" style={T.btnSecondary} disabled={!!busy}
-              onClick={() => act("dismiss", "dismiss", { reason: dismissReason }, "Draft dismissed. Nothing was posted.")}>
-              {busy === "dismiss" ? "Dismissing…" : "Dismiss"}
-            </button>
+            {noReplyButton}
           </div>
         </form>
+      )}
+
+      {draft.state === "answered" && (
+        <section style={{ ...T.card, padding: 12 }}>
+          <h4 style={T.sectionTitle}>Answered in Discord</h4>
+          <p style={T.sectionSub}>{draft.answered_by} replied in Discord on {when(draft.answered_at)}</p>
+          <p style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{draft.answered_text}</p>
+        </section>
       )}
 
       {draft.state === "posted" && (
@@ -304,10 +362,10 @@ function DraftDetail({ instanceId, draftId, onChanged }) {
 
       {draft.state === "dismissed" && (
         <section style={{ ...T.card, padding: 12 }}>
-          <p>Dismissed by {draft.dismissed_by} on {when(draft.dismissed_at)}.{draft.dismiss_reason && ` ${draft.dismiss_reason}`}</p>
+          <p>{draft.dismiss_reason || "No reply needed"}: chosen by {draft.dismissed_by} on {when(draft.dismissed_at)}.</p>
           <button type="button" style={T.btnSecondary} disabled={!!busy}
-            onClick={() => act("restore", "restore", null, "Draft restored to Pending.")}>
-            {busy === "restore" ? "Restoring…" : "Restore to Pending"}
+            onClick={() => act("restore", "restore", null, "Moved back to New.")}>
+            {busy === "restore" ? "Moving…" : "Move back to New"}
           </button>
         </section>
       )}
@@ -318,7 +376,7 @@ function DraftDetail({ instanceId, draftId, onChanged }) {
 }
 
 function DraftQueue({ instanceId }) {
-  const [listState, setListState] = useState("pending");
+  const [listState, setListState] = useState("new");
   const [data, setData] = useState(null);
   const [error, setError] = useState("");
   const [refresh, setRefresh] = useState(0);
@@ -336,7 +394,7 @@ function DraftQueue({ instanceId }) {
   }, [instanceId, listState, refresh]);
 
   useEffect(() => {
-    if (listState !== "pending") return undefined;
+    if (listState !== "new") return undefined;
     const timer = setInterval(() => setRefresh((value) => value + 1), REFRESH_MS);
     return () => clearInterval(timer);
   }, [listState]);
@@ -366,7 +424,7 @@ function DraftQueue({ instanceId }) {
       )}
       <div className="grid items-start gap-5 min-[950px]:grid-cols-[minmax(0,5fr)_minmax(0,7fr)]">
         <section style={{ ...T.card, minWidth: 0 }}>
-          <h2 style={T.sectionTitle}>Drafts</h2>
+          <h2 style={T.sectionTitle}>Discord messages</h2>
           <div role="group" aria-label="Draft list" style={{ display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 12 }}>
             {LISTS.map(({ state, label }) => (
               <button key={state} type="button" aria-pressed={listState === state}
@@ -377,13 +435,18 @@ function DraftQueue({ instanceId }) {
             <button type="button" style={T.btnSecondary} onClick={changed}>Refresh</button>
           </div>
           {error && <p role="alert">{error}</p>}
-          {!data && !error && <p role="status">Loading drafts…</p>}
+          {data?.counts?.follow_ups > 0 && listState === "new" && (
+            <p style={{ ...followUpTagStyle, display: "block", padding: "6px 10px", fontSize: 13 }}>
+              {data.counts.follow_ups} member{data.counts.follow_ups === 1 ? "" : "s"} replied to the bot’s answer.
+            </p>
+          )}
+          {!data && !error && <p role="status">Loading messages…</p>}
           {data && drafts.length === 0 && (
-            <p style={T.sectionSub}>{listState === "pending" ? "No drafts waiting for review." : `No ${listState} drafts.`}</p>
+            <p style={T.sectionSub}>{listState === "new" ? "No new messages." : "Nothing replied yet."}</p>
           )}
           <ul style={{ display: "grid", gap: 8, paddingLeft: 0, listStyle: "none" }}>
             {drafts.map((item) => {
-              const style = statusStyles[item.agent_status];
+              const style = listState === "new" ? statusStyles[item.agent_status] : REPLY_KINDS[item.reply_kind];
               return (
                 <li key={item.id}>
                   <button type="button" aria-current={selected === item.id}
@@ -393,9 +456,13 @@ function DraftQueue({ instanceId }) {
                       {item.channel_name ? `#${item.channel_name}` : ""} · {item.author_name} · {when(item.created_at)}
                     </span>
                     <span style={{ display: "block", overflowWrap: "anywhere" }}>{item.trigger_preview || "(no text)"}</span>
-                    {style && <span style={{ display: "block", fontSize: 11 }}>{style.label}</span>}
-                    {item.staff_replied_at && listState === "pending" && <span style={staffTagStyle}>Staff replied in Discord</span>}
-                    {item.dismiss_reason && <span style={{ display: "block", fontSize: 11 }}>{item.dismiss_reason}</span>}
+                    {item.follow_up && listState === "new" && <span style={followUpTagStyle}>Replied to the bot’s answer</span>}
+                    {style && <span style={{ display: "block", fontSize: 11 }}>{style.label}{item.replied_by && listState === "replied" ? ` · ${item.replied_by}` : ""}</span>}
+                    {listState === "new" && !item.has_draft && <span style={{ display: "block", fontSize: 11, color: "#9ca3af" }}>Not drafted yet</span>}
+                    {item.staff_replied_at && listState === "new" && <span style={staffTagStyle}>Staff spoke in the channel</span>}
+                    {listState === "replied" && item.reply_preview && (
+                      <span style={{ display: "block", fontSize: 11, color: "#d1d5db", overflowWrap: "anywhere" }}>↳ {item.reply_preview}</span>
+                    )}
                   </button>
                 </li>
               );
@@ -403,7 +470,7 @@ function DraftQueue({ instanceId }) {
           </ul>
         </section>
         <section aria-label="Selected draft" style={{ ...T.card, minWidth: 0 }}>
-          {!selected && <p style={T.sectionSub}>Select a draft to review the conversation and reply.</p>}
+          {!selected && <p style={T.sectionSub}>Select a message to answer it, or to see how it was answered.</p>}
           {selected && <DraftDetail key={selected} instanceId={instanceId} draftId={selected} onChanged={changed} />}
         </section>
       </div>
@@ -417,8 +484,9 @@ export default function DiscordDrafts() {
     <div>
       <h1 style={T.h1}>Discord Drafts</h1>
       <p style={{ ...T.sectionSub, marginBottom: 20 }}>
-        Replies the Draft Agent prepared for member questions in Discord, checked against the Knowledge Base and live chain
-        data. Nothing is sent until you post it.
+        Every member message in the watched Discord channels. Choose Answer this to have the Draft Agent draft a reply,
+        checked against the Knowledge Base and live chain data; nothing is sent until you post it. A member replying to the
+        bot’s answer comes back here as a follow-up.
       </p>
       {selectedInstance && <DraftQueue key={selectedInstance.id} instanceId={selectedInstance.id} />}
     </div>

@@ -61,34 +61,6 @@ def test_payload_carries_the_discord_key_only_when_set():
     assert da.discord_api_key({"discord_api_key": "  " + DISCORD_KEY + " "}) == DISCORD_KEY
 
 
-def test_dispatcher_sends_the_key_and_reports_failures(monkeypatch):
-    sent, results, errors = [], [], []
-
-    async def fake_draft(payload, model=None, client=None):
-        sent.append(payload)
-        if payload.get("model") == "fail":
-            raise da.DraftAgentError("Discord Draft Agent isn't reachable: ConnectError.")
-        return {"status": "draft", "run_id": "r1"}
-    monkeypatch.setattr(da, "draft", fake_draft)
-
-    async def on_result(result, trig):
-        results.append(result)
-
-    async def on_error(message, trig):
-        errors.append(message)
-
-    async def main():
-        d = da.DraftDispatcher(debounce=0)
-        await d.submit(trigger(), "inst", {"discord_api_key": DISCORD_KEY}, on_result, on_error=on_error)
-        t = trigger()
-        t.author = SimpleNamespace(**{**vars(t.author), "id": 8})
-        await d.submit(t, "inst", {"draft_agent_model": "fail"}, on_result, on_error=on_error)
-    asyncio.run(main())
-    assert sent[0]["api_key"] == DISCORD_KEY and "api_key" not in sent[1]
-    assert results == [{"status": "draft", "run_id": "r1"}]
-    assert errors == ["Discord Draft Agent isn't reachable: ConnectError."]
-
-
 def test_draft_usage_row_records_the_discord_key(monkeypatch):
     import server
     rows = []

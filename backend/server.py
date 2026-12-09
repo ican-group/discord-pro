@@ -1720,9 +1720,8 @@ async def save_conversation(session_id: str, user_message: str, bot_response: st
 _shared_discord_client = None
 _shared_discord_task = None
 _handoff_channels: Dict[str, datetime] = {}  # {channel_id: last_staff_timestamp}
-# Discord Draft Agent: drafts run in the background and wait for staff review on the Discord Drafts page
-# (see discord_draft_agent_connection.py).
-_draft_dispatcher = draftagent.DraftDispatcher()
+# Discord Drafts feed (spec 034): member messages in watched channels are stored as New; staff click
+# Answer this to have the Discord Draft Agent draft a reply (see discord_draft_agent_connection.py).
 
 
 async def _log_draft_agent_usage(instance_id: str, cfg: dict, trigger, result: Optional[dict] = None,
@@ -1743,8 +1742,30 @@ async def _log_draft_agent_usage(instance_id: str, cfg: dict, trigger, result: O
 
 
 _draft_agent_errors: dict = {}  # instance_id -> the latest failed draft run (also in llm_usage)
+
+
+async def _feed_ingest(message, instance_id: str, cfg: dict) -> None:
+    """Store a member message in the Discord Drafts feed as New (spec 034), with no agent run. A Reply to
+    the bot's own message is a follow-up: it's flagged so staff are notified, and linked to the feed
+    item whose answer it replies to."""
+    try:
+        follow_up, follow_up_of = False, None
+        referenced = await draftagent.referenced_message(message)
+        me = getattr(_shared_discord_client, "user", None)
+        if referenced is not None and me is not None and referenced.author.id == me.id:
+            follow_up = True
+            answered = await _draft_store.find_posted(instance_id, str(referenced.id))
+            follow_up_of = answered["_id"] if answered else None
+        saved = await _draft_store.ingest(instance_id, message, guild_id=str(message.guild.id) if message.guild else None,
+                                          follow_up=follow_up, follow_up_of=follow_up_of)
+        if saved and draftagent.hold_replies(cfg):
+            try:  # 👀: the question is with the team
+                await message.add_reaction(draftagent.REACT_QUESTION)
+            except Exception as e:
+                logger.warning(f"[discord-feed] couldn't react to {message.id}: {type(e).__name__}: {e}")
+    except Exception as e:
+        logger.warning(f"[discord-feed] couldn't store message {getattr(message, 'id', '?')}: {type(e).__name__}: {e}")
 _draft_store = draftagent.DraftStore(db[draftagent.DRAFTS_COLLECTION])
-_draft_released: set = set()  # held message IDs handed back to the bot's normal reply (nothing to draft)
 _draft_greeted: Dict[str, datetime] = {}         # "instance:channel:member" -> their last greeting
 _draft_greet_replied: Dict[str, datetime] = {}   # "instance:channel:member" -> the bot's last greeting reply
 
@@ -1993,41 +2014,25 @@ async def start_shared_discord_bot(token: str):
                                 logger.warning(f"[ROLE CHECK] Member fetch failed ({member_resp.status}): {body}")
                 except Exception as e:
                     logger.warning(f"[ROLE CHECK] Exception: {e}")
-            released = message.id in _draft_released
-            _draft_released.discard(message.id)
-            if not released and draftagent.should_draft(message, live_cfg, is_staff):
+            if draftagent.should_draft(message, live_cfg, is_staff):
                 if draftagent.hold_replies(live_cfg) and draftagent.is_greeting(message.content):
                     await _draft_greeting(message, instance_id)
                     return
-                async def _draft_failed(error, trigger, _instance_id=instance_id, _cfg=live_cfg):
-                    await _log_draft_agent_usage(_instance_id, _cfg, trigger, error=error)
-
-                async def _save_draft(result, trigger, _instance_id=instance_id, _cfg=live_cfg):
-                    await _log_draft_agent_usage(_instance_id, _cfg, trigger, result=result)
-                    saved = await _draft_store.save(_instance_id, result,
-                                                    guild_id=str(trigger.guild.id) if trigger.guild else None,
-                                                    jump_url=getattr(trigger, "jump_url", "") or "")
-                    if saved and draftagent.hold_replies(_cfg):
-                        try:  # 👀: the question is with the team
-                            await trigger.add_reaction(draftagent.REACT_QUESTION)
-                        except Exception as e:
-                            logger.warning(f"[draft-agent] couldn't react to {trigger.id}: {type(e).__name__}: {e}")
-                    if draftagent.answer_after_skip(result, _cfg):
-                        staff_at = _handoff_channels.get(str(trigger.channel.id))
-                        if staff_at and staff_at >= trigger.created_at:
-                            return  # staff spoke in the channel since: leave it to them
-                        logger.info(f"[draft-agent] nothing to draft for message {trigger.id}: bot replies as normal")
-                        _draft_released.add(trigger.id)
-                        await on_message(trigger)
-                _draft_dispatcher.submit(message, instance_id, live_cfg, _save_draft, on_error=_draft_failed)
+                await _feed_ingest(message, instance_id, live_cfg)
                 if draftagent.hold_replies(live_cfg):
-                    logger.info(f"[draft-agent] holding bot reply for review: message {message.id} in channel {channel_id}")
+                    logger.info(f"[discord-feed] holding bot reply for staff: message {message.id} in channel {channel_id}")
                     return
             elif is_staff and not is_dm and live_cfg.get(draftagent.ENABLED_FIELD):
-                try:  # staff spoke here: flag this channel's pending drafts (they may be answered already)
+                try:  # staff spoke here: flag this channel's New messages (they may be answered already)
                     await _draft_store.note_staff_reply(instance_id, channel_id)
+                    ref = getattr(message, "reference", None)
+                    if ref and getattr(ref, "message_id", None):  # a staff Reply answers that member message
+                        await _draft_store.mark_answered(
+                            instance_id, draftagent.draft_key(instance_id, str(ref.message_id)),
+                            getattr(message.author, "display_name", None) or message.author.name,
+                            message.content or "", str(message.id))
                 except Exception as e:
-                    logger.warning(f"[draft-agent] couldn't flag staff reply: {e}")
+                    logger.warning(f"[discord-feed] couldn't record the staff reply: {e}")
             if is_staff and not is_dm:
                 _handoff_channels[channel_id] = datetime.now(timezone.utc)
                 logger.info(f"Human takeover: '{message.author.name}' has role '{staff_role_name}' in channel {channel_id}")
@@ -6179,13 +6184,25 @@ async def _discord_draft_trigger(channel, doc: dict):
         return None
 
 
+_FEED_ALIASES = {"pending": "new", "posted": "replied", "dismissed": "replied"}   # the old list names
+
+
 @api_router.get("/discord/drafts")
-async def list_discord_drafts(state: str = "pending", instance_id: str = Depends(get_instance_access)):
-    if state not in draftagent.LIST_STATES:
-        raise HTTPException(422, "Unknown draft list")
+async def list_discord_drafts(state: str = "new", instance_id: str = Depends(get_instance_access)):
+    """The Discord Drafts feed (spec 034): state "new" (waiting for an answer, follow-ups flagged) or
+    "replied" (posted from BridgeBot, answered in Discord, or No reply needed)."""
+    feed = _FEED_ALIASES.get(state, state)
+    if feed not in draftagent.LIST_STATES:
+        raise HTTPException(422, "Unknown list")
     config = await db.discord_config.find_one({"instance_id": instance_id}, {"_id": 0}) or {}
-    return {"drafts": await _draft_store.list(instance_id, state), "counts": await _draft_store.counts(instance_id),
+    return {"drafts": await _draft_store.list(instance_id, feed), "counts": await _draft_store.counts(instance_id),
             "enabled": bool(config.get(draftagent.ENABLED_FIELD)), "agent_configured": draftagent.available()}
+
+
+@api_router.get("/discord/drafts-counts")
+async def discord_feed_counts(instance_id: str = Depends(get_instance_access)):
+    """New messages and follow-ups waiting, for the sidebar badge and notifications."""
+    return await _draft_store.counts(instance_id)
 
 
 @api_router.get("/discord/draft-agent/health")
@@ -6219,7 +6236,7 @@ async def discord_draft_agent_status(instance_id: str = Depends(get_instance_acc
                                                  and fail_detail["at"] >= last_fail["timestamp"] else {})} or None,
         "runs_24h": await db.llm_usage.count_documents({**runs, "timestamp": {"$gte": day}}),
         "failures_24h": await db.llm_usage.count_documents({**runs, "success": False, "timestamp": {"$gte": day}}),
-        "pending_drafts": (counts or {}).get("pending", 0),
+        "pending_drafts": (counts or {}).get("new", 0),
     }
 
 
@@ -6268,15 +6285,22 @@ async def post_discord_draft(draft_id: str, body: DiscordDraftPost, instance_id:
     return draftagent.detail_view(saved)
 
 
+@api_router.post("/discord/drafts/{draft_id}/answer")
+async def answer_discord_message(draft_id: str, instance_id: str = Depends(get_instance_access)):
+    """Answer this (spec 034): the Draft Agent drafts a reply to this message from the conversation as it
+    is now in Discord, including the messages it replies to (a follow-up keeps the earlier answer)."""
+    return await regenerate_discord_draft(draft_id, None, instance_id=instance_id)
+
+
 @api_router.post("/discord/drafts/{draft_id}/regenerate")
 async def regenerate_discord_draft(draft_id: str, body: Optional[DiscordDraftRegenerate] = None,
                                    instance_id: str = Depends(get_instance_access)):
-    """Run the agent again on the conversation as it is now in Discord. With message_id, the draft
+    """Run the agent again on the conversation as it is now in Discord. With message_id, the item
     moves to that message: staff picked which question to answer."""
     import discord
     doc = await _discord_draft_or_404(instance_id, draft_id)
-    if doc.get("state") != draftagent.STATE_PENDING:
-        raise HTTPException(409, "Only pending drafts can be regenerated")
+    if doc.get("state") not in draftagent.OPEN_STATES:
+        raise HTTPException(409, "This message is already answered")
     channel = await _discord_draft_channel(doc)
     config = await db.discord_config.find_one({"instance_id": instance_id}, {"_id": 0}) or {}
     staff_role = config.get("staff_role_name") or ""
@@ -6338,7 +6362,9 @@ async def dismiss_discord_draft(draft_id: str, body: DiscordDraftDismiss, instan
 
 @api_router.post("/discord/drafts/{draft_id}/restore")
 async def restore_discord_draft(draft_id: str, instance_id: str = Depends(get_instance_access)):
-    await _discord_draft_or_404(instance_id, draft_id)
+    doc = await _discord_draft_or_404(instance_id, draft_id)
+    if doc.get("state") != draftagent.STATE_DISMISSED:
+        raise HTTPException(409, "Only messages marked No reply needed can go back to New")
     return draftagent.detail_view(await _draft_store.restore(instance_id, draft_id))
 
 

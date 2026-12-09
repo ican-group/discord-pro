@@ -4,7 +4,9 @@ import {
   LayoutDashboard, BookOpen, MessageSquare, Settings,
   BarChart2, Zap, Code2, ExternalLink, Bot, LogOut, ChevronDown, Shield, Users, HelpCircle, SlidersHorizontal, Headphones, Plug, Inbox, Wrench, KeyRound,
 } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { toast } from "sonner";
+import api from "@/utils/api";
 import { colors, fonts, radius } from "@/theme";
 
 const ALL_NAV_ITEMS = [
@@ -90,6 +92,30 @@ export default function AdminLayout() {
   const { user, instances, selectedInstance, selectInstance, logout } = useAuth();
   const navigate = useNavigate();
   const [dropdownOpen, setDropdownOpen] = useState(false);
+
+  // Discord Drafts feed (spec 034): New messages and follow-ups for the sidebar badge, checked every
+  // minute; a new follow-up (a member replied to the bot's answer) also shows a notification.
+  const [feed, setFeed] = useState(null);
+  const lastFollowUps = useRef(null);
+  useEffect(() => {
+    if (!selectedInstance) { setFeed(null); return undefined; }
+    lastFollowUps.current = null;
+    let stopped = false;
+    const check = () => api.get("/discord/drafts-counts").then(({ data }) => {
+      if (stopped) return;
+      setFeed(data);
+      if (lastFollowUps.current !== null && data.follow_ups > lastFollowUps.current) {
+        toast("A member replied to an answer in Discord", {
+          description: "It's in Discord Drafts → New, marked as a follow-up.",
+          action: { label: "Open", onClick: () => navigate("/admin/discord-drafts") },
+        });
+      }
+      lastFollowUps.current = data.follow_ups;
+    }).catch(() => {});
+    check();
+    const timer = setInterval(check, 60000);
+    return () => { stopped = true; clearInterval(timer); };
+  }, [selectedInstance]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const navItems = ALL_NAV_ITEMS.filter(
     (item) => !item.adminOnly || user?.role === "superadmin"
@@ -244,6 +270,13 @@ export default function AdminLayout() {
                 >
                   <Icon size={16} />
                   {label}
+                  {path === "/admin/discord-drafts" && feed?.new > 0 && (
+                    <span data-testid="discord-feed-badge" title={`${feed.new} new${feed.follow_ups ? `, ${feed.follow_ups} follow-up${feed.follow_ups === 1 ? "" : "s"}` : ""}`}
+                      style={{ marginLeft: "auto", minWidth: "20px", padding: "1px 6px", borderRadius: "10px", fontSize: "11px", fontWeight: 600, textAlign: "center",
+                        color: "#fff", backgroundColor: feed.follow_ups ? colors.brand.warning : colors.brand.blue }}>
+                      {feed.new}
+                    </span>
+                  )}
                 </NavLink>
               </div>
             );
