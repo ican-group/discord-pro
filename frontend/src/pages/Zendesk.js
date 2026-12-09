@@ -1,15 +1,8 @@
 import { useEffect, useRef, useState } from "react";
-import { useSearchParams } from "react-router-dom";
+import { Link } from "react-router-dom";
 import { useAuth } from "@/context/AuthContext";
 import api from "@/utils/api";
 import { T } from "@/theme";
-
-const outcomes = {
-  connected: "Zendesk authorized successfully.",
-  cancelled: "Zendesk authorization was cancelled.",
-  expired: "This authorization request expired. Select Connect to Zendesk to try again.",
-  failed: "Zendesk couldn’t complete the connection. Check the OAuth client settings and try again.",
-};
 
 const reviewStyles = {
   needs_summary: { color: "#fecaca", borderColor: "#ef4444", label: "Needs summary" },
@@ -207,7 +200,6 @@ const LIST_MODES = [
 const SPAM_CHECK_MODES = ["new", "open", "pending"];
 // Whether a foldable card is unfolded, remembered per browser. Storage can be unavailable.
 const LIST_OPEN_KEY = "bf_zendesk_ticket_list_open";
-const CONNECTION_OPEN_KEY = "bf_zendesk_connection_open";
 function readOpen(key) {
   try { return window.localStorage.getItem(key) !== "false"; } catch { return true; }
 }
@@ -773,90 +765,41 @@ function ZendeskTickets({ instanceId, canPostNotes }) {
   );
 }
 
-function ZendeskConnection({ instanceId }) {
-  const [params] = useSearchParams();
+function ZendeskDraftsPage({ instanceId }) {
   const [status, setStatus] = useState(null);
   const [error, setError] = useState("");
-  const [subdomain, setSubdomain] = useState("");
-  const [clientId, setClientId] = useState("");
-  const [clientSecret, setClientSecret] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [open, setOpen] = useState(() => readOpen(CONNECTION_OPEN_KEY));
 
   useEffect(() => {
     const controller = new AbortController();
     api.get("/zendesk", {
       headers: { "X-Instance-ID": instanceId }, signal: controller.signal,
-    }).then(({ data }) => {
-      setStatus(data);
-      setSubdomain(data.subdomain || "");
-      // Not connected, or the token expired: show the form so it can be (re)connected.
-      if (!data.connected || data.expired) setOpen(true);
-    }).catch(() => {
+    }).then(({ data }) => setStatus(data)).catch(() => {
       if (!controller.signal.aborted) setError("Couldn’t load the Zendesk connection.");
     });
     return () => controller.abort();
   }, [instanceId]);
 
-  async function connect(event) {
-    event.preventDefault();
-    setBusy(true);
-    setError("");
-    try {
-      const { data } = await api.post("/zendesk/oauth/start", {
-        subdomain, client_id: clientId, client_secret: clientSecret,
-      }, { headers: { "X-Instance-ID": instanceId } });
-      window.location.assign(data.authorization_url);
-    } catch (requestError) {
-      const detail = requestError.response?.data?.detail;
-      setError(typeof detail === "string" ? detail : "Couldn’t start Zendesk authorization.");
-      setBusy(false);
-    }
-  }
-
-  return (
-    <>
+  if (error) return <p role="alert">{error}</p>;
+  if (!status) return <p style={T.sectionSub}>Loading…</p>;
+  if (!status.connected || status.expired) {
+    return (
       <div style={{ ...T.card, maxWidth: 640 }}>
-        <FoldHeader title="Zendesk connection" open={open} controls="zendesk-connection-details"
-          onToggle={() => setOpen((current) => { writeOpen(CONNECTION_OPEN_KEY, !current); return !current; })}
-          summary={!status ? "Loading…" : status.expired ? "Token expired"
-            : status.connected ? `Connected to ${status.subdomain}.zendesk.com` : "Not connected"} />
-        {status?.expired && <p style={T.sectionSub}>The access token expired. Reconnect to authorize again.</p>}
-        {outcomes[params.get("oauth")] && <p role="status">{outcomes[params.get("oauth")]}</p>}
-        {error && <p role="alert">{error}</p>}
-        {status && <div id="zendesk-connection-details" hidden={!open}>
-          <p style={T.sectionSub}>Add this redirect URL to your Zendesk OAuth client.</p>
-          <code style={{ overflowWrap: "anywhere" }}>{status.redirect_uri}</code>
-          <form onSubmit={connect} style={{ display: "grid", gap: 12, marginTop: 20 }}>
-            <label style={T.label}>Zendesk subdomain
-              <input style={T.input} value={subdomain} onChange={(e) => setSubdomain(e.target.value)}
-                placeholder="midnight-gd" autoComplete="off" required />
-            </label>
-            <label style={T.label}>OAuth client identifier
-              <input style={T.input} value={clientId} onChange={(e) => setClientId(e.target.value)}
-                autoComplete="off" required />
-            </label>
-            <label style={T.label}>OAuth client secret
-              <input style={T.input} type="password" value={clientSecret}
-                onChange={(e) => setClientSecret(e.target.value)} autoComplete="off" required />
-            </label>
-            <button type="submit" style={T.btnPrimary} disabled={busy}>
-              {busy ? "Opening Zendesk…" : status.connected ? "Reconnect Zendesk" : "Connect to Zendesk"}
-            </button>
-          </form>
-        </div>}
+        <p style={{ ...T.sectionSub, margin: 0 }}>
+          {status.expired ? "The Zendesk access token expired." : "Zendesk isn’t connected for this workspace."}{" "}
+          {status.expired ? "Reconnect" : "Connect"} it in <Link to="/admin/zendesk-settings">Zendesk Settings</Link>.
+        </p>
       </div>
-      {status?.connected && <ZendeskTickets instanceId={instanceId} canPostNotes={status.can_post_notes} />}
-    </>
-  );
+    );
+  }
+  return <ZendeskTickets instanceId={instanceId} canPostNotes={status.can_post_notes} />;
 }
 
 export default function Zendesk() {
   const { selectedInstance } = useAuth();
   return (
     <div>
-      <h1 style={T.h1}>Zendesk</h1>
-      {selectedInstance && <ZendeskConnection key={selectedInstance.id} instanceId={selectedInstance.id} />}
+      <h1 style={T.h1}>Zendesk Drafts</h1>
+      {selectedInstance && <ZendeskDraftsPage key={selectedInstance.id} instanceId={selectedInstance.id} />}
     </div>
   );
 }

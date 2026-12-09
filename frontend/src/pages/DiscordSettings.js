@@ -315,7 +315,7 @@ export default function DiscordSettings() {
   return (
     <div style={T.page}>
       <p style={T.overline}>Integration</p>
-      <h1 style={T.h1}>Discord Bot</h1>
+      <h1 style={T.h1}>Discord Settings</h1>
 
       <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "24px" }}>
         {/* Left: Admin creds + Invite + Guide */}

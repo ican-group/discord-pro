@@ -361,7 +361,7 @@ function DraftQueue({ instanceId }) {
       )}
       {data && data.agent_configured && !data.enabled && (
         <p style={{ ...T.card, marginBottom: 16 }}>
-          Drafting is off for this workspace. Turn on <strong>Draft Agent</strong> in <Link to="/admin/discord">Discord Channel</Link> settings.
+          Drafting is off for this workspace. Turn on <strong>Draft Agent</strong> in <Link to="/admin/discord">Discord Settings</Link>.
         </p>
       )}
       <div className="grid items-start gap-5 min-[950px]:grid-cols-[minmax(0,5fr)_minmax(0,7fr)]">
