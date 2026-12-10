@@ -15,13 +15,12 @@ Per-workspace settings live in discord_config (see CONFIG_FIELDS).
 """
 from __future__ import annotations
 
-import asyncio
 import logging
 import os
 import re
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
-from typing import Any, Awaitable, Callable, Dict, Iterable, List, Optional, Set
+from typing import Any, Dict, Iterable, List, Optional, Set
 
 import httpx
 
@@ -34,8 +33,7 @@ HEALTH_TIMEOUT = 10.0
 HISTORY_LIMIT = 40
 NEEDS_REVIEW = "Needs agent review"
 DISCORD_LIMIT = 2000
-# Wait this long after a member's last message before drafting, so a burst of messages gives one draft.
-DEBOUNCE_SECONDS = float(os.environ.get("DISCORD_DRAFT_DEBOUNCE_SECONDS", "20"))
+CHAIN_LIMIT = 10  # earlier messages followed through Discord replies (spec 034)
 
 # discord_config fields BridgeBot reads (all optional; the agent is off unless enabled is true).
 ENABLED_FIELD = "draft_agent_enabled"                # bool
@@ -140,13 +138,6 @@ def greeting_reply(name: str) -> str:
     return f"Hi {name}! \N{WAVING HAND SIGN} How can I help?"
 
 
-def answer_after_skip(result: Dict[str, Any], config: Dict[str, Any]) -> bool:
-    """A held message the agent found nothing to draft for (a greeting, "are you there?"): let the bot
-    give its normal reply, so the member isn't left waiting. Not when staff already answered."""
-    return (hold_replies(config) and result.get("status") == "skipped"
-            and not (result.get("analysis") or {}).get("staff_answered"))
-
-
 def should_draft(message, config: Dict[str, Any], is_staff: bool) -> bool:
     """A non-staff, non-bot guild message in a watched channel (all channels when none are listed)."""
     if not available() or not config.get(ENABLED_FIELD):
@@ -185,6 +176,14 @@ async def build_payload(instance_id: str, trigger, staff_role_name: str = "", li
                         api_key: Optional[str] = None) -> Dict[str, Any]:
     """The trigger plus recent history from the same channel or thread."""
     history: List = [m async for m in trigger.channel.history(limit=limit, before=trigger)]
+    # The messages this one replies to, back through the chain, even when they're older than the
+    # history above: a follow-up to the bot's answer keeps its question and answer as context.
+    seen = {m.id for m in history}
+    for m in await reply_chain(trigger):
+        if m.id not in seen:
+            history.append(m)
+            seen.add(m.id)
+    history.sort(key=lambda m: m.created_at, reverse=True)
     staff = set(staff_ids) if staff_ids is not None else None
     messages = [message_payload(m, staff_role_name, staff) for m in reversed(history)]
     messages.append(message_payload(trigger, staff_role_name, staff))
@@ -196,6 +195,31 @@ async def build_payload(instance_id: str, trigger, staff_role_name: str = "", li
     if api_key:  # the workspace's Discord key (Discord Settings); else the agent uses its own
         payload["api_key"] = api_key
     return payload
+
+
+async def referenced_message(message):
+    """The message this one replies to (Discord's Reply), or None."""
+    ref = getattr(message, "reference", None)
+    if not ref or not getattr(ref, "message_id", None):
+        return None
+    resolved = getattr(ref, "resolved", None)
+    if resolved is not None and getattr(resolved, "id", None) == ref.message_id and hasattr(resolved, "author"):
+        return resolved
+    try:
+        return await message.channel.fetch_message(ref.message_id)
+    except Exception:
+        return None
+
+
+async def reply_chain(message, limit: int = CHAIN_LIMIT) -> List:
+    """The earlier messages a message replies to, nearest first, up to limit."""
+    out, current = [], message
+    for _ in range(limit):
+        current = await referenced_message(current)
+        if current is None:
+            break
+        out.append(current)
+    return out
 
 
 def discord_api_key(config: Optional[Dict[str, Any]]) -> str:
@@ -315,7 +339,15 @@ def format_review(view: Dict[str, Any], guild_id: Optional[str] = None) -> List[
 
 DRAFTS_COLLECTION = "discord_drafts"
 STATE_PENDING, STATE_POSTING, STATE_POSTED, STATE_DISMISSED = "pending", "posting", "posted", "dismissed"
-LIST_STATES = (STATE_PENDING, STATE_POSTED, STATE_DISMISSED)
+# Feed (spec 034): every member message is stored as New, with no agent run; "Answer this" drafts one.
+# Answered messages are Replied: posted from BridgeBot, answered with a staff Reply in Discord, or marked
+# "No reply needed". "pending" (an older automatic draft) counts as New.
+STATE_NEW, STATE_ANSWERED = "new", "answered"
+FEED_NEW = (STATE_NEW, STATE_PENDING, STATE_POSTING)
+FEED_REPLIED = (STATE_POSTED, STATE_ANSWERED, STATE_DISMISSED)
+OPEN_STATES = (STATE_NEW, STATE_PENDING)            # can be answered, posted or marked "No reply needed"
+LIST_STATES = ("new", "replied")
+NO_REPLY_NEEDED = "No reply needed"
 SUPERSEDED = "Replaced by a newer draft for the same conversation."
 _KB_EXCERPT = 600
 
@@ -354,12 +386,29 @@ def _result_fields(result: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+def reply_kind(doc: Dict[str, Any]) -> Optional[str]:
+    """How a Replied message was handled: posted | discord | no_reply | superseded."""
+    state = doc.get("state")
+    if state == STATE_POSTED:
+        return "posted"
+    if state == STATE_ANSWERED:
+        return "discord"
+    if state == STATE_DISMISSED:
+        return "superseded" if doc.get("dismiss_reason") == SUPERSEDED else "no_reply"
+    return None
+
+
 def list_view(doc: Dict[str, Any]) -> Dict[str, Any]:
     trig = doc.get("trigger") or {}
+    reply = doc.get("posted_text") or doc.get("answered_text") or ""
     return {"id": doc["_id"], "state": doc.get("state"), "agent_status": doc.get("agent_status"),
             "channel_name": doc.get("channel_name") or "", "author_name": trig.get("author_name") or "",
             "trigger_preview": (trig.get("content") or "")[:160], "created_at": doc.get("created_at"),
-            "staff_replied_at": doc.get("staff_replied_at"), "dismiss_reason": doc.get("dismiss_reason") or ""}
+            "staff_replied_at": doc.get("staff_replied_at"), "dismiss_reason": doc.get("dismiss_reason") or "",
+            "follow_up": bool(doc.get("follow_up")), "has_draft": bool(doc.get("agent_status")),
+            "reply_kind": reply_kind(doc), "reply_preview": reply[:160],
+            "replied_by": doc.get("posted_by") or doc.get("answered_by") or doc.get("dismissed_by"),
+            "replied_at": doc.get("posted_at") or doc.get("answered_at") or doc.get("dismissed_at")}
 
 
 def _role(entry: Dict[str, Any]) -> str:
@@ -380,11 +429,13 @@ async def newer_messages(channel, after_id: str, staff_role_name: str = "", limi
 
 
 def detail_view(doc: Dict[str, Any]) -> Dict[str, Any]:
-    return {**{k: v for k, v in doc.items() if k != "_id"}, "id": doc["_id"]}
+    return {**{k: v for k, v in doc.items() if k != "_id"}, "id": doc["_id"], "reply_kind": reply_kind(doc)}
 
 
 class DraftStore:
-    """Drafts awaiting staff review, one per trigger message, in BridgeBot's Mongo."""
+    """The Discord feed (spec 034): every member message in a watched channel, one document per message,
+    in BridgeBot's Mongo. A message is New until it's answered: a reply posted from BridgeBot, a staff
+    member's Reply in Discord, or "No reply needed". Drafts are made only when staff click Answer this."""
 
     def __init__(self, collection):
         self.c = collection
@@ -394,89 +445,101 @@ class DraftStore:
         if not self._indexed:
             await self.c.create_index([("instance_id", 1), ("state", 1), ("created_at", -1)])
             await self.c.create_index([("instance_id", 1), ("channel_id", 1), ("state", 1)])
+            await self.c.create_index([("instance_id", 1), ("posted_message_id", 1)])
             self._indexed = True
 
-    async def save(self, instance_id: str, result: Dict[str, Any], guild_id: Optional[str] = None,
-                   jump_url: str = "") -> Optional[Dict[str, Any]]:
-        """Store a draft or Needs agent review (skips aren't stored). Older pending drafts from the
-        same member in the same channel are dismissed as superseded."""
-        if result.get("status") not in ("draft", "needs_review"):
-            return None
+    async def ingest(self, instance_id: str, message, guild_id: Optional[str] = None, follow_up: bool = False,
+                     follow_up_of: Optional[str] = None) -> Optional[Dict[str, Any]]:
+        """Store a member message as New (no agent run). follow_up: it replies to the bot's answer."""
         await self._ensure_indexes()
-        fields = _result_fields(result)
-        channel = result.get("channel") or {}
-        trig_id = str(fields["trigger"]["id"])
-        key = draft_key(instance_id, trig_id)
+        channel = message.channel
+        key = draft_key(instance_id, str(message.id))
         now = _now()
-        await self.c.update_many(
-            {"instance_id": instance_id, "channel_id": channel.get("id"), "state": STATE_PENDING,
-             "trigger.author_id": fields["trigger"]["author_id"], "_id": {"$ne": key}},
-            {"$set": {"state": STATE_DISMISSED, "dismissed_by": "BridgeBot", "dismissed_at": now,
-                      "dismiss_reason": SUPERSEDED, "updated_at": now}})
-        doc = {**fields, "instance_id": instance_id, "guild_id": guild_id or channel.get("guild_id"),
-               "channel_id": channel.get("id"), "channel_name": channel.get("name") or "", "jump_url": jump_url,
-               "updated_at": now}
-        await self.c.update_one({"_id": key}, {"$set": doc, "$setOnInsert": {"state": STATE_PENDING, "created_at": now}},
-                                upsert=True)
+        ref = getattr(message, "reference", None)
+        doc = {
+            "instance_id": instance_id, "guild_id": guild_id, "channel_id": str(channel.id),
+            "channel_name": getattr(channel, "name", "") or "", "jump_url": getattr(message, "jump_url", "") or "",
+            "trigger": {"id": str(message.id), "author_id": str(message.author.id),
+                        "author_name": getattr(message.author, "display_name", None) or message.author.name,
+                        "content": message.content or "", "created_at": message.created_at.isoformat()},
+            "reference_id": str(ref.message_id) if ref and getattr(ref, "message_id", None) else None,
+            "follow_up": bool(follow_up), "follow_up_of": follow_up_of,
+            "state": STATE_NEW, "created_at": now, "updated_at": now,
+        }
+        await self.c.update_one({"_id": key}, {"$setOnInsert": doc}, upsert=True)
         return await self.c.find_one({"_id": key})
+
+    async def find_posted(self, instance_id: str, message_id: str) -> Optional[Dict[str, Any]]:
+        """The feed item whose reply BridgeBot posted as this Discord message."""
+        return await self.c.find_one({"instance_id": instance_id, "posted_message_id": str(message_id)})
 
     async def replace_result(self, instance_id: str, key: str, result: Dict[str, Any], retarget: bool = False,
                              jump_url: Optional[str] = None) -> Optional[Dict[str, Any]]:
-        """Regenerate: new agent output on a pending draft (a skip keeps the old draft, with the reason).
+        """Answer this / Regenerate: the agent's output on an open message. When the agent finds nothing
+        to draft, the analysis is kept with a note, and staff write the reply or choose No reply needed.
 
-        retarget: staff picked another message to answer, so the draft always moves to it, even when the
-        agent finds nothing to draft (then the reply is left for staff to write)."""
-        if retarget:
-            fields = _result_fields(result)
-            note = ""
-            if result.get("status") not in ("draft", "needs_review"):
-                reason = (result.get("draft") or {}).get("reason") or "Nothing useful to add."
-                note = f"The agent found nothing to draft for this message: {reason} Write a reply yourself, or dismiss."
-            extra = {"jump_url": jump_url} if jump_url is not None else {}
-            await self.c.update_one({"_id": key, "instance_id": instance_id, "state": STATE_PENDING},
-                                    {"$set": {**fields, **extra, "regenerate_note": note, "staff_replied_at": None,
-                                              "updated_at": _now()}})
-        elif result.get("status") not in ("draft", "needs_review"):
-            reason = (result.get("draft") or {}).get("reason") or "The agent found nothing to add."
-            await self.c.update_one({"_id": key, "instance_id": instance_id},
-                                    {"$set": {"regenerate_note": f"Regenerated: no draft needed. {reason}", "updated_at": _now()}})
-        else:
-            await self.c.update_one({"_id": key, "instance_id": instance_id, "state": STATE_PENDING},
-                                    {"$set": {**_result_fields(result), "regenerate_note": "", "updated_at": _now()}})
+        retarget: staff picked another message in the conversation to answer, so the item moves to it."""
+        fields = _result_fields(result)
+        if not retarget:
+            fields.pop("trigger", None)          # keep the ingested message as it was
+        note = ""
+        if result.get("status") not in ("draft", "needs_review"):
+            reason = (result.get("draft") or {}).get("reason") or "Nothing useful to add."
+            note = f"The agent found nothing to draft for this message: {reason} Write a reply yourself, or choose No reply needed."
+        extra = {"jump_url": jump_url} if jump_url is not None else {}
+        await self.c.update_one({"_id": key, "instance_id": instance_id, "state": {"$in": list(OPEN_STATES)}},
+                                {"$set": {**fields, **extra, "regenerate_note": note, "updated_at": _now()}})
         return await self.get(instance_id, key)
 
     async def has_pending(self, instance_id: str, channel_id: str, author_id: str) -> bool:
-        """Does this member have a question waiting for review in this channel?"""
+        """Does this member have a message waiting for an answer in this channel?"""
         return await self.c.count_documents({"instance_id": instance_id, "channel_id": str(channel_id),
                                              "trigger.author_id": str(author_id),
-                                             "state": {"$in": [STATE_PENDING, STATE_POSTING]}}, limit=1) > 0
+                                             "state": {"$in": list(FEED_NEW)}}, limit=1) > 0
 
     async def note_staff_reply(self, instance_id: str, channel_id: str) -> None:
-        """Staff spoke in the channel: flag its pending drafts (they may already be answered)."""
-        await self.c.update_many({"instance_id": instance_id, "channel_id": str(channel_id), "state": STATE_PENDING},
+        """Staff spoke in the channel: flag its New messages (they may already be answered)."""
+        await self.c.update_many({"instance_id": instance_id, "channel_id": str(channel_id), "state": {"$in": list(OPEN_STATES)}},
                                  {"$set": {"staff_replied_at": _now()}})
 
-    async def list(self, instance_id: str, state: str = STATE_PENDING, limit: int = 50) -> List[Dict[str, Any]]:
+    async def mark_answered(self, instance_id: str, key: str, staff_name: str, text: str,
+                            message_id: str) -> Optional[Dict[str, Any]]:
+        """A staff member used Discord's Reply on this member message: it's Replied."""
+        now = _now()
+        result = await self.c.update_one(
+            {"_id": key, "instance_id": instance_id, "state": {"$in": list(OPEN_STATES)}},
+            {"$set": {"state": STATE_ANSWERED, "answered_by": staff_name, "answered_at": now,
+                      "answered_text": (text or "")[:4000], "answered_message_id": str(message_id), "updated_at": now}})
+        return await self.get(instance_id, key) if result.modified_count else None
+
+    @staticmethod
+    def _states(feed: str) -> List[str]:
+        return list(FEED_REPLIED if feed == "replied" else FEED_NEW)
+
+    async def list(self, instance_id: str, feed: str = "new", limit: int = 100) -> List[Dict[str, Any]]:
         await self._ensure_indexes()
-        states = [STATE_PENDING, STATE_POSTING] if state == STATE_PENDING else [state]
-        cursor = self.c.find({"instance_id": instance_id, "state": {"$in": states}}).sort("created_at", -1).limit(limit)
+        order = "updated_at" if feed == "replied" else "created_at"
+        cursor = self.c.find({"instance_id": instance_id, "state": {"$in": self._states(feed)}}).sort(order, -1).limit(limit)
         return [list_view(d) async for d in cursor]
 
     async def counts(self, instance_id: str) -> Dict[str, int]:
-        return {s: await self.c.count_documents({"instance_id": instance_id, "state": s}) for s in LIST_STATES}
+        q = {"instance_id": instance_id}
+        return {"new": await self.c.count_documents({**q, "state": {"$in": list(FEED_NEW)}}),
+                "replied": await self.c.count_documents({**q, "state": {"$in": list(FEED_REPLIED)}}),
+                "follow_ups": await self.c.count_documents({**q, "state": {"$in": list(FEED_NEW)}, "follow_up": True})}
 
     async def get(self, instance_id: str, key: str) -> Optional[Dict[str, Any]]:
         return await self.c.find_one({"_id": key, "instance_id": instance_id})
 
     async def claim_for_post(self, instance_id: str, key: str, user: str) -> Optional[Dict[str, Any]]:
-        """pending → posting, atomically, so two reviewers can't post the same draft."""
+        """new → posting, atomically, so two reviewers can't post the same reply."""
         return await self.c.find_one_and_update(
-            {"_id": key, "instance_id": instance_id, "state": STATE_PENDING},
+            {"_id": key, "instance_id": instance_id, "state": {"$in": list(OPEN_STATES)}},
             {"$set": {"state": STATE_POSTING, "posting_by": user, "updated_at": _now()}})
 
     async def release(self, instance_id: str, key: str) -> None:
         await self.c.update_one({"_id": key, "instance_id": instance_id, "state": STATE_POSTING},
-                                {"$set": {"state": STATE_PENDING, "updated_at": _now()}})
+                                {"$set": {"state": STATE_NEW, "updated_at": _now()}})
 
     async def mark_posted(self, instance_id: str, key: str, user: str, text: str, message_id: str) -> Optional[Dict[str, Any]]:
         now = _now()
@@ -489,76 +552,15 @@ class DraftStore:
         return await self.get(instance_id, key)
 
     async def dismiss(self, instance_id: str, key: str, user: str, reason: str = "") -> Optional[Dict[str, Any]]:
+        """No reply needed: the message moves to Replied, with who chose it."""
         now = _now()
-        await self.c.update_one({"_id": key, "instance_id": instance_id, "state": STATE_PENDING},
+        await self.c.update_one({"_id": key, "instance_id": instance_id, "state": {"$in": list(OPEN_STATES)}},
                                 {"$set": {"state": STATE_DISMISSED, "dismissed_by": user, "dismissed_at": now,
-                                          "dismiss_reason": reason.strip()[:300], "updated_at": now}})
+                                          "dismiss_reason": reason.strip()[:300] or NO_REPLY_NEEDED, "updated_at": now}})
         return await self.get(instance_id, key)
 
     async def restore(self, instance_id: str, key: str) -> Optional[Dict[str, Any]]:
+        """Back to New, from No reply needed."""
         await self.c.update_one({"_id": key, "instance_id": instance_id, "state": STATE_DISMISSED},
-                                {"$set": {"state": STATE_PENDING, "dismiss_reason": "", "updated_at": _now()}})
+                                {"$set": {"state": STATE_NEW, "dismiss_reason": "", "updated_at": _now()}})
         return await self.get(instance_id, key)
-
-
-# ---------- background dispatch ----------
-
-class DraftDispatcher:
-    """Runs drafts in the background so BridgeBot's own reply path never waits on the agent.
-
-    Debounced per member and channel: each new message restarts the wait, so a burst of messages
-    gives one draft for the latest one. Tasks are kept referenced until they finish.
-    """
-
-    def __init__(self, debounce: float = DEBOUNCE_SECONDS):
-        self.debounce = debounce
-        self._tasks: Set[asyncio.Task] = set()
-        self._waiting: Dict[str, asyncio.Task] = {}
-
-    def submit(self, trigger, instance_id: str, config: Dict[str, Any],
-               on_result: Callable[[Dict[str, Any], Any], Awaitable[None]],
-               staff_ids: Optional[Iterable[str]] = None,
-               on_error: Optional[Callable[[str, Any], Awaitable[None]]] = None) -> asyncio.Task:
-        key = f"{instance_id}:{trigger.channel.id}:{trigger.author.id}"
-        earlier = self._waiting.get(key)
-        if earlier and not earlier.done():
-            earlier.cancel()  # still in its wait: the newer message replaces it
-        task = asyncio.create_task(self._run(key, trigger, instance_id, config, on_result, staff_ids, on_error))
-        self._waiting[key] = task
-        self._tasks.add(task)
-        task.add_done_callback(self._tasks.discard)
-        return task
-
-    async def _run(self, key, trigger, instance_id, config, on_result, staff_ids, on_error=None):
-        try:
-            await asyncio.sleep(self.debounce)
-        except asyncio.CancelledError:
-            return
-        if self._waiting.get(key) is asyncio.current_task():
-            del self._waiting[key]  # from here on a newer message starts its own run
-        try:
-            payload = await build_payload(instance_id, trigger, config.get("staff_role_name") or "",
-                                          staff_ids=staff_ids, model=config.get(MODEL_FIELD) or None,
-                                          api_key=discord_api_key(config) or None)
-            result = await draft(payload)
-            logger.info("[draft-agent] trigger=%s status=%s", trigger.id, result.get("status"))
-        except DraftAgentError as e:
-            logger.warning("[draft-agent] trigger=%s: %s", trigger.id, e)
-            await self._report(on_error, str(e), trigger)
-            return
-        except Exception as e:
-            logger.exception("[draft-agent] trigger=%s failed", trigger.id)
-            await self._report(on_error, f"{type(e).__name__}: {str(e)[:200]}", trigger)
-            return
-        try:
-            await on_result(result, trigger)
-        except Exception:
-            logger.exception("[draft-agent] trigger=%s: saving the draft failed", trigger.id)
-
-    @staticmethod
-    async def _report(on_error, message: str, trigger) -> None:
-        if on_error:
-            try:
-                await on_error(message, trigger)
-            except Exception:
-                logger.exception("[draft-agent] trigger=%s: recording the failure failed", trigger.id)

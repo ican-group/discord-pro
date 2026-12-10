@@ -621,10 +621,10 @@ export default function DiscordSettings() {
                   )}
                 </div>
                 <p style={{ fontFamily: fonts.body, fontSize: "12px", color: colors.text.secondary, margin: 0, lineHeight: "1.6" }}>
-                  For member questions in the monitored channels (every channel when none are selected), the Draft Agent
-                  prepares a reply checked against your knowledge base and live chain data. Drafts wait on the{" "}
-                  <a href="/admin/discord-drafts" style={{ color: colors.brand.light }}>Discord Drafts</a> page for staff to edit
-                  and post. Nothing from a draft is posted until staff post it.
+                  Every member message in the monitored channels (every channel when none are selected) appears on the{" "}
+                  <a href="/admin/discord-drafts" style={{ color: colors.brand.light }}>Discord Drafts</a> page as New. Staff
+                  choose Answer this to have the Draft Agent prepare a reply checked against your knowledge base and live chain
+                  data, then edit and post it. Nothing is drafted or posted until staff choose to.
                 </p>
                 {draftAgentEnabled && (
                   <label style={{ display: "flex", alignItems: "flex-start", gap: "8px", marginTop: "12px", cursor: "pointer" }}>
@@ -637,8 +637,8 @@ export default function DiscordSettings() {
                     />
                     <span style={{ fontFamily: fonts.body, fontSize: "12px", color: colors.text.secondary, lineHeight: "1.6" }}>
                       <strong style={{ color: colors.text.primary }}>Hold bot replies for review.</strong> The bot doesn’t answer
-                      messages it sends for drafting, so members only get a reply once staff post it. DMs and channels not
-                      watched for drafts keep the bot’s normal replies. When off, the bot replies as usual and the draft waits as well.
+                      member messages in the monitored channels, so members only get a reply once staff post one. DMs and other
+                      channels keep the bot’s normal replies. When off, the bot replies as usual and the message is in the feed as well.
                     </span>
                   </label>
                 )}
