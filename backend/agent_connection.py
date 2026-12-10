@@ -124,15 +124,18 @@ async def health(base: Optional[str] = None) -> Dict[str, Any]:
     return out
 
 
-async def chat(message: str, session: str, base: Optional[str] = None, timeout: float = CHAT_TIMEOUT) -> Dict[str, Any]:
+async def chat(message: str, session: str, base: Optional[str] = None, timeout: float = CHAT_TIMEOUT,
+               api_key: Optional[str] = None) -> Dict[str, Any]:
     """POST /api/chat. Returns the agent's JSON plus ``ok``, ``http_status``, ``duration_ms`` and
-    ``error`` (a short reason when not ok)."""
+    ``error`` (a short reason when not ok). ``api_key``: the workspace's API Integrations key (spec
+    033), used by the agent for this request only; without it the agent uses its own."""
     base = base or agent_url()
     t0 = time.monotonic()
     out: Dict[str, Any] = {"ok": False, "http_status": None, "error": "", "reply": "", "tool_calls": [], "raw_json": None}
     try:
         async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as client:
-            r = await client.post(f"{base}/api/chat", json={"message": message, "session_id": session}, headers=_headers())
+            body = {"message": message, "session_id": session, **({"api_key": api_key} if api_key else {})}
+            r = await client.post(f"{base}/api/chat", json=body, headers=_headers())
         out["http_status"] = r.status_code
         if r.status_code != 200:
             detail = ""
@@ -144,7 +147,8 @@ async def chat(message: str, session: str, base: Optional[str] = None, timeout: 
         else:
             data = r.json()
             out.update(reply=data.get("reply") or "", tool_calls=data.get("tool_calls") or [],
-                       raw_json=data.get("raw_json"), tokens_used=data.get("tokens_used") or {}, ok=True)
+                       raw_json=data.get("raw_json"), tokens_used=data.get("tokens_used") or {},
+                       model=data.get("model"), key_source=data.get("key_source"), ok=True)
             if (out["reply"] or "").startswith("LLM error:"):     # the agent reports its own model failures this way
                 out["ok"], out["error"] = False, "the agent's model call failed"
     except httpx.TimeoutException:

@@ -39,13 +39,23 @@ TASK_LABELS = {
     "zendesk_draft": "Zendesk suggested reply",
     "ticket_agent": "ZD agent ticket analysis",
     "discord_draft": "Discord Drafts agent draft",
+    "gridscan_lookup": "GridScan agent lookup",
 }
+GRIDSCAN_TASKS = ("gridscan_lookup",)
+# API Integrations' own key (bot config): sent to the GridScan Agent with each lookup (spec 033).
+GRIDSCAN_KEY_FIELD = "gridscan_api_key"
+GRIDSCAN_LABEL_FIELD = "gridscan_api_key_label"
 DISCORD_TASKS = ("discord_reply", "discord_draft")
+ZENDESK_TASKS = ("zendesk_spam_check", "zendesk_summary", "zendesk_draft", "ticket_agent")
+# Zendesk Settings' own key (bot config): used for all Zendesk work, the ZD agent included.
+ZENDESK_KEY_FIELD = "zendesk_api_key"
+ZENDESK_LABEL_FIELD = "zendesk_api_key_label"
 # Discord Settings' own key: used for Discord replies and sent to the Discord Drafts agent.
 DISCORD_KEY_FIELD = "discord_api_key"
 DISCORD_LABEL_FIELD = "discord_api_key_label"
 SOURCE_LABELS = {"server": "Server key", "workspace": "Workspace key", "discord": "Discord key",
-                 "agent_own": "Drafts agent's own key"}
+                 "zendesk": "Zendesk key", "gridscan": "API Integrations key",
+                 "agent_own": "Drafts agent's own key", "gridscan_own": "GridScan agent's own key"}
 # Rows logged before tasks were recorded: work it out from the platform and session id.
 _PLATFORM_TASKS = {"discord": "discord_reply", "web": "web_chat", "api": "api_chat"}
 _SESSION_TASKS = (("ticket-agent-", "ticket_agent"), ("zendesk-spam-", "zendesk_spam_check"),
@@ -73,8 +83,8 @@ def last4(api_key: Optional[str]) -> Optional[str]:
 def key_fields(instance_api_key: Optional[str], source: Optional[str] = None) -> Dict[str, Optional[str]]:
     """The llm_usage fields for the key a call used: the given key (as source, default "workspace")
     when set, else the server key. source "agent_own": the Drafts agent's own key, unknown here."""
-    if source == "agent_own":
-        return {"key_source": "agent_own", "key_id": None, "key_last4": None}
+    if source in ("agent_own", "gridscan_own"):
+        return {"key_source": source, "key_id": None, "key_last4": None}
     source = (source or "workspace") if instance_api_key else "server"
     key = instance_api_key or server_api_key()
     return {"key_source": source, "key_id": key_id(key), "key_last4": last4(key)}
@@ -82,6 +92,41 @@ def key_fields(instance_api_key: Optional[str], source: Optional[str] = None) ->
 
 def discord_key(discord_config: Optional[Dict[str, Any]]) -> str:
     return ((discord_config or {}).get(DISCORD_KEY_FIELD) or "").strip()
+
+
+def gridscan_key(bot_config: Optional[Dict[str, Any]]) -> str:
+    return ((bot_config or {}).get(GRIDSCAN_KEY_FIELD) or "").strip()
+
+
+def gridscan_key_in_use(bot_config: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """The key GridScan Agent lookups use: the API Integrations key, else the agent's own."""
+    k = gridscan_key(bot_config)
+    if k:
+        return {"gridscan_key_set": True, "key": key_summary(
+            "gridscan", k, (bot_config or {}).get(GRIDSCAN_LABEL_FIELD) or SOURCE_LABELS["gridscan"])}
+    return {"gridscan_key_set": False, "key": {"source": "gridscan_own", "key_id": None, "last4": None,
+                                               "label": SOURCE_LABELS["gridscan_own"], "set": True}}
+
+
+def zendesk_key(bot_config: Optional[Dict[str, Any]]) -> str:
+    return ((bot_config or {}).get(ZENDESK_KEY_FIELD) or "").strip()
+
+
+def zendesk_api_key(bot_config: Optional[Dict[str, Any]]) -> tuple:
+    """(key, source) for a Zendesk call: the Zendesk key, else the workspace key (source "workspace"),
+    else None and the server key applies (key_fields falls back to it)."""
+    k = zendesk_key(bot_config)
+    if k:
+        return k, "zendesk"
+    return ((bot_config or {}).get("api_key") or None), None
+
+
+def zendesk_key_in_use(bot_config: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    k = zendesk_key(bot_config)
+    if k:
+        return {"zendesk_key_set": True,
+                "key": key_summary("zendesk", k, (bot_config or {}).get(ZENDESK_LABEL_FIELD) or "Zendesk key")}
+    return {"zendesk_key_set": False, "key": workspace_key(bot_config)}
 
 
 def discord_keys_in_use(discord_config: Optional[Dict[str, Any]], bot_config: Optional[Dict[str, Any]]) -> Dict[str, Any]:
@@ -122,7 +167,7 @@ def work_label(row: Dict[str, Any]) -> str:
         return f"{label}, ticket #{ref}"
     if ref and task == "zendesk_spam_check":
         return f"{label} ({ref} tickets)"
-    if ref and task in ("discord_reply", "discord_draft"):
+    if ref and task in ("discord_reply", "discord_draft", "gridscan_lookup"):
         return f"{label} ({ref})"
     return label
 
@@ -204,6 +249,13 @@ def labels_for(configs: Iterable[Dict[str, Any]],
         k = discord_key(d)
         if k:
             out.setdefault(key_id(k), d.get(DISCORD_LABEL_FIELD) or f"Discord key …{last4(k)}")
+    for c in configs:
+        k = zendesk_key(c)
+        if k:
+            out.setdefault(key_id(k), c.get(ZENDESK_LABEL_FIELD) or f"Zendesk key …{last4(k)}")
+        k = gridscan_key(c)
+        if k:
+            out.setdefault(key_id(k), c.get(GRIDSCAN_LABEL_FIELD) or f"API Integrations key …{last4(k)}")
     return out
 
 
@@ -236,9 +288,25 @@ def keys_overview(configs: List[Dict[str, Any]], names: Dict[str, str],
                                             "workspaces": []})
         entry["workspaces"].append({"id": d.get("instance_id"), "name": names.get(d.get("instance_id"), d.get("instance_id")),
                                     "own_key": True, "discord": True})
+    for c in configs:
+        k = zendesk_key(c)
+        if not k:
+            continue
+        entry = keys.setdefault(key_id(k), {**key_summary("zendesk", k, c.get(ZENDESK_LABEL_FIELD) or "Zendesk key"),
+                                            "workspaces": []})
+        entry["workspaces"].append({"id": c.get("instance_id"), "name": names.get(c.get("instance_id"), c.get("instance_id")),
+                                    "own_key": True, "zendesk": True})
+    for c in configs:
+        k = gridscan_key(c)
+        if not k:
+            continue
+        entry = keys.setdefault(key_id(k), {**key_summary("gridscan", k, c.get(GRIDSCAN_LABEL_FIELD) or SOURCE_LABELS["gridscan"]),
+                                            "workspaces": []})
+        entry["workspaces"].append({"id": c.get("instance_id"), "name": names.get(c.get("instance_id"), c.get("instance_id")),
+                                    "own_key": True, "gridscan": True})
     for kid, entry in keys.items():
         mine = [r for r in rows if r.get("key_id") == kid]
         entry["usage"] = totals(mine)["days_30"]
         entry["last_used"] = max((r["timestamp"] for r in mine), default=None)
-    order = {"server": 0, "workspace": 1, "discord": 2}
+    order = {"server": 0, "workspace": 1, "discord": 2, "zendesk": 3, "gridscan": 4}
     return sorted(keys.values(), key=lambda e: (order.get(e["source"], 3), (e["label"] or "").lower()))
