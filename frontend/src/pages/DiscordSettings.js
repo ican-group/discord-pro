@@ -8,9 +8,9 @@ import { colors, fonts, T, onFocus, onBlur } from "../theme";
 import ChatPersonaSettings from "../components/ChatPersonaSettings";
 import IntegrationKeySettings from "../components/IntegrationKeySettings";
 import DraftAgentStatus from "../components/DraftAgentStatus";
+import { ACCENT, TAB_SCALE, PAGE_COLUMN, S, Toggle, RadioCard, Row, Pill, Expandable, PageHeader, TabBar } from "../components/SettingsUI";
 import KeyActivity from "../components/KeyActivity";
 
-const ACCENT = "#0A6CF5";   // selected options, toggles, Save and the active tab (Discord Settings design)
 
 const LISTEN_MODES = [
   { key: "mention_only", label: "Mention only", desc: "Responds when @tagged or in DMs" },
@@ -39,104 +39,12 @@ const channelChip = (selected) => ({
   color: selected ? colors.text.primary : colors.text.secondary,
 });
 
-// Persona & tone, Connection & setup and Usage & activity use shared components sized for smaller
-// pages: scaled up here so their text matches the Bot behavior tab.
-const TAB_SCALE = { zoom: 1.2 };
-
-const S = {
-  card: { backgroundColor: colors.bg.surface, border: `1px solid ${colors.border.default}`, borderRadius: "14px" },
-  rowTitle: { fontFamily: fonts.heading, fontSize: "20px", fontWeight: 600, color: colors.text.primary, margin: 0 },
-  rowDesc: { fontFamily: fonts.body, fontSize: "15px", color: colors.text.secondary, margin: "4px 0 0", lineHeight: 1.55 },
-  tile: { width: "48px", height: "48px", borderRadius: "12px", backgroundColor: colors.bg.panel, border: `1px solid ${colors.border.subtle}`,
-    display: "flex", alignItems: "center", justifyContent: "center", flexShrink: 0 },
-};
-
 // Discord's mark, for the header and the connected server.
 function DiscordMark({ size = 26, color = "#7289DA" }) {
   return (
     <svg width={size} height={size * 0.77} viewBox="0 0 127.14 96.36" aria-hidden="true">
       <path fill={color} d="M107.7 8.07A105.15 105.15 0 0 0 81.47 0a72.06 72.06 0 0 0-3.36 6.83 97.68 97.68 0 0 0-29.11 0A72.37 72.37 0 0 0 45.64 0a105.89 105.89 0 0 0-26.25 8.09C2.79 32.65-1.71 56.6.54 80.21a105.73 105.73 0 0 0 32.17 16.15 77.7 77.7 0 0 0 6.89-11.11 68.42 68.42 0 0 1-10.85-5.18c.91-.66 1.8-1.34 2.66-2a75.57 75.57 0 0 0 64.32 0c.87.71 1.76 1.39 2.66 2a68.68 68.68 0 0 1-10.87 5.19 77 77 0 0 0 6.89 11.1 105.25 105.25 0 0 0 32.19-16.14c2.64-27.38-4.51-51.11-18.9-72.15ZM42.45 65.69C36.18 65.69 31 60 31 53s5-12.74 11.43-12.74S54 46 53.89 53s-5.05 12.69-11.44 12.69Zm42.24 0C78.41 65.69 73.25 60 73.25 53s5-12.74 11.44-12.74S96.23 46 96.12 53s-5.04 12.69-11.43 12.69Z" />
     </svg>
-  );
-}
-
-function Toggle({ on, onChange, label, testId }) {
-  return (
-    <button type="button" role="switch" aria-checked={on} aria-label={label} data-testid={testId} onClick={() => onChange(!on)}
-      style={{ flexShrink: 0, width: "68px", height: "36px", padding: 0, borderRadius: "18px", cursor: "pointer", position: "relative",
-        backgroundColor: on ? ACCENT : colors.bg.panel, border: `1px solid ${on ? ACCENT : colors.border.default}`, transition: "all 0.2s" }}>
-      <span style={{ position: "absolute", top: "4px", left: on ? "36px" : "4px", width: "26px", height: "26px", borderRadius: "50%",
-        backgroundColor: "#FFFFFF", boxShadow: "0 1px 3px rgba(0,0,0,0.3)", transition: "left 0.2s" }} />
-    </button>
-  );
-}
-
-// A selectable card with a radio dot, a title and one line under it.
-function RadioCard({ active, label, desc, onClick, testId }) {
-  return (
-    <button type="button" role="radio" aria-checked={active} onClick={onClick} data-testid={testId}
-      style={{ display: "flex", alignItems: "flex-start", gap: "12px", padding: "14px 16px", textAlign: "left", cursor: "pointer", minWidth: 0,
-        borderRadius: "10px", border: `1.5px solid ${active ? ACCENT : colors.border.default}`,
-        backgroundColor: active ? "rgba(10,108,245,0.14)" : "transparent", transition: "all 0.2s" }}>
-      <span style={{ width: "22px", height: "22px", borderRadius: "50%", flexShrink: 0, marginTop: "1px", boxSizing: "border-box",
-        border: `2px solid ${active ? ACCENT : colors.text.muted}`, backgroundColor: active ? ACCENT : "transparent",
-        display: "flex", alignItems: "center", justifyContent: "center" }}>
-        {active && <span style={{ width: "8px", height: "8px", borderRadius: "50%", backgroundColor: "#FFFFFF" }} />}
-      </span>
-      <span style={{ minWidth: 0 }}>
-        <span style={{ display: "block", fontFamily: fonts.heading, fontSize: "16px", fontWeight: 600, color: colors.text.primary }}>{label}</span>
-        <span style={{ display: "block", fontFamily: fonts.body, fontSize: "13px", color: colors.text.secondary, marginTop: "4px" }}>{desc}</span>
-      </span>
-    </button>
-  );
-}
-
-// One row of the Bot behavior card: icon, title and description, and its control.
-function Row({ icon: Icon, title, desc, children, aside, first = false, testId }) {
-  return (
-    <div data-testid={testId} style={{ padding: "22px 0", borderTop: first ? "none" : `1px solid ${colors.border.subtle}` }}>
-      <div className="grid items-start gap-4 min-[1000px]:grid-cols-[minmax(0,3fr)_minmax(0,8fr)]">
-        <div style={{ display: "flex", gap: "16px", alignItems: "flex-start" }}>
-          <Icon size={26} color={colors.text.primary} style={{ flexShrink: 0, marginTop: "2px" }} />
-          <div>
-            <p style={S.rowTitle}>{title}</p>
-            {desc && <p style={S.rowDesc}>{desc}</p>}
-          </div>
-        </div>
-        <div style={{ minWidth: 0 }}>{children}</div>
-      </div>
-      {aside}
-    </div>
-  );
-}
-
-function Pill({ tone, children, testId }) {
-  const c = { ok: colors.brand.success, warn: colors.brand.warning, bad: colors.brand.error, off: colors.text.muted }[tone] || colors.text.muted;
-  return (
-    <span data-testid={testId} style={{ display: "inline-flex", alignItems: "center", gap: "8px", padding: "5px 14px", borderRadius: "999px",
-      fontFamily: fonts.body, fontSize: "14px", fontWeight: 600, color: c, backgroundColor: `${c}1f`, border: `1px solid ${c}55`, whiteSpace: "nowrap" }}>
-      <span style={{ width: "10px", height: "10px", borderRadius: "50%", backgroundColor: c }} />{children}
-    </span>
-  );
-}
-
-// A card that opens to show more: icon, title, one line, a status pill and a chevron.
-function Expandable({ icon: Icon, title, desc, pill, open, onToggle, children, testId }) {
-  return (
-    <div style={{ ...S.card, marginTop: "20px" }} data-testid={testId}>
-      <button type="button" onClick={onToggle} aria-expanded={open}
-        style={{ width: "100%", display: "flex", alignItems: "center", gap: "18px", padding: "20px 28px", background: "none", border: "none",
-          cursor: "pointer", textAlign: "left" }}>
-        <Icon size={26} color={colors.text.primary} style={{ flexShrink: 0 }} />
-        <span style={{ flex: 1, minWidth: 0 }}>
-          <span style={{ ...S.rowTitle, display: "block" }}>{title}</span>
-          <span style={{ ...S.rowDesc, display: "block" }}>{desc}</span>
-        </span>
-        {pill}
-        <ChevronDown size={20} color={colors.text.secondary} style={{ transform: open ? "rotate(180deg)" : "none", transition: "transform 0.2s", flexShrink: 0 }} />
-      </button>
-      {open && <div style={{ padding: "0 28px 24px", borderTop: `1px solid ${colors.border.subtle}` }}>{children}</div>}
-    </div>
   );
 }
 
@@ -436,20 +344,10 @@ export default function DiscordSettings() {
 
   return (
     <div style={{ ...T.page, padding: "32px 40px" }}>
-     <div style={{ maxWidth: "1280px", margin: "0 auto" }}>
+     <div style={PAGE_COLUMN}>
       {/* Header */}
-      <div style={{ display: "flex", alignItems: "center", gap: "24px" }}>
-        <div style={{ ...S.tile, width: "72px", height: "72px", borderRadius: "14px" }}><DiscordMark size={44} /></div>
-        <div style={{ flex: 1, minWidth: 0 }}>
-          <h1 style={{ ...T.h1, fontSize: "40px", margin: 0, lineHeight: 1.1 }}>Discord Settings</h1>
-          <p style={{ fontFamily: fonts.body, fontSize: "18px", color: colors.text.secondary, margin: "6px 0 0" }}>Manage where your bot listens and how it replies.</p>
-        </div>
-        <button type="button" onClick={save} disabled={saving} data-testid="save-discord-btn"
-          style={{ ...T.btnPrimary, background: ACCENT, boxShadow: "none", padding: "14px 24px", fontSize: "17px", fontWeight: 600,
-            borderRadius: "10px", opacity: saving ? 0.6 : 1, flexShrink: 0 }}>
-          <Save size={20} /> {saving ? "Saving…" : "Save changes"}
-        </button>
-      </div>
+      <PageHeader icon={<DiscordMark size={44} />} title="Discord Settings" subtitle="Manage where your bot listens and how it replies."
+        onSave={save} saving={saving} saveTestId="save-discord-btn" />
 
       {/* Bot and server */}
       <div style={{ ...S.card, marginTop: "28px", padding: "18px 26px", display: "flex", alignItems: "center", gap: "20px", flexWrap: "wrap" }} data-testid="discord-summary">
@@ -476,19 +374,7 @@ export default function DiscordSettings() {
       </div>
 
       {/* Tabs */}
-      <div role="tablist" aria-label="Discord Settings" style={{ display: "flex", gap: "8px", marginTop: "30px", borderBottom: `2px solid ${ACCENT}` }}>
-        {TABS.map(({ id, label, icon: Icon }) => {
-          const active = tab === id;
-          return (
-            <button key={id} type="button" role="tab" aria-selected={active} onClick={() => setTab(id)} data-testid={`discord-tab-${id}`}
-              style={{ display: "flex", alignItems: "center", gap: "14px", padding: "16px 40px", cursor: "pointer",
-                border: "none", borderRadius: "10px 10px 0 0", backgroundColor: active ? ACCENT : "transparent",
-                color: active ? colors.text.white : colors.text.primary, fontFamily: fonts.body, fontSize: "18px", fontWeight: active ? 600 : 500 }}>
-              <Icon size={22} /> {label}
-            </button>
-          );
-        })}
-      </div>
+      <TabBar label="Discord Settings" tabs={TABS} value={tab} onChange={setTab} testPrefix="discord-tab" />
 
       {tab === "behavior" && (
         <div style={{ marginTop: "30px" }}>
