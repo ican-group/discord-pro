@@ -26,7 +26,8 @@ const INTEGRATIONS = {
   },
 };
 
-export default function IntegrationKeySettings({ instanceId, integration = "discord" }) {
+// showActivity=false: the page shows the activity elsewhere (Discord Settings has its own Usage & activity tab).
+export default function IntegrationKeySettings({ instanceId, integration = "discord", showActivity = true }) {
   const cfg = INTEGRATIONS[integration];
   const [status, setStatus] = useState(null);
   const [label, setLabel] = useState("");
@@ -104,7 +105,7 @@ export default function IntegrationKeySettings({ instanceId, integration = "disc
           )}
         </div>
       </div>
-      <KeyActivity key={`${instanceId}-${version}`} instanceId={instanceId} scope={integration} style={{ marginBottom: "20px" }} />
+      {showActivity && <KeyActivity key={`${instanceId}-${version}`} instanceId={instanceId} scope={integration} style={{ marginBottom: "20px" }} />}
     </>
   );
 }
