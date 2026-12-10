@@ -1,8 +1,10 @@
 import { useEffect, useRef, useState } from "react";
-import { Link } from "react-router-dom";
+import { Link, useNavigate } from "react-router-dom";
 import { useAuth } from "@/context/AuthContext";
 import api from "@/utils/api";
-import { T } from "@/theme";
+import { Bot, CheckCircle2, Clock, Headphones, Inbox, MailOpen, RefreshCw, Settings, ShieldAlert } from "lucide-react";
+import { colors, fonts, T } from "@/theme";
+import { ACCENT, TAB_SCALE, PAGE_COLUMN, S, Pill, PageHeader, TabBar, SummaryItem, SummaryDivider, SummaryBar, OutlineButton } from "@/components/SettingsUI";
 
 const reviewStyles = {
   needs_summary: { color: "#fecaca", borderColor: "#ef4444", label: "Needs summary" },
@@ -10,6 +12,27 @@ const reviewStyles = {
   note_posted: { color: "#fed7aa", borderColor: "#f97316", label: "Note posted" },
   solved: { color: "#bbf7d0", borderColor: "#22c55e", label: "Solved" },
   unavailable: { color: "#cbd5e1", borderColor: "#64748b", label: "Status unavailable" },
+};
+
+// The ticket conversation as a chat (spec: Zendesk Drafts look): the customer on the left, agents'
+// public replies and internal notes on the right, each in its own colour, on a darker panel.
+const CHAT_KINDS = {
+  customer: { label: "Customer", initial: "C", bg: "#1f2937", border: "rgba(148,163,184,0.25)", text: "#e2e8f0", avatar: "#475569" },
+  agent: { label: "Agent reply", initial: "A", bg: "rgba(10,108,245,0.22)", border: "rgba(96,165,250,0.45)", text: "#93c5fd", avatar: "#0A6CF5" },
+  note: { label: "Internal note", initial: "N", bg: "rgba(245,158,11,0.14)", border: "rgba(245,158,11,0.45)", text: "#fcd34d", avatar: "#b45309" },
+};
+function chatKind(comment) {
+  if (!comment.public) return "note";
+  return comment.role === "end-user" || !comment.role ? "customer" : "agent";
+}
+const CHAT = {
+  panel: { marginTop: 16, marginBottom: 4, backgroundColor: "#070c18", border: `1px solid ${colors.border.default}`, borderRadius: "14px",
+    boxShadow: "inset 0 1px 0 rgba(255,255,255,0.03)", overflow: "hidden" },
+  header: { display: "flex", alignItems: "center", gap: "10px", flexWrap: "wrap", padding: "12px 18px",
+    backgroundColor: colors.bg.surface, borderBottom: `1px solid ${colors.border.default}` },
+  avatar: { width: "30px", height: "30px", borderRadius: "50%", flexShrink: 0, display: "flex", alignItems: "center", justifyContent: "center",
+    fontFamily: fonts.body, fontSize: "12px", fontWeight: 700, color: "#fff" },
+  bubble: { padding: "10px 14px", borderRadius: "14px", fontFamily: fonts.body, fontSize: "14px", lineHeight: 1.55, color: colors.text.primary },
 };
 
 function ZendeskTicketHistory({ instanceId, ticket, canPostNotes, onSummaryPosted, onSavedToKb }) {
@@ -105,26 +128,56 @@ function ZendeskTicketHistory({ instanceId, ticket, canPostNotes, onSummaryPoste
 
   return (
     <>
-      <h4 style={T.sectionTitle}>Ticket history</h4>
-      {historyError && <p role="alert">{historyError}</p>}
-      {history === null && !historyError && <p role="status">Loading ticket history…</p>}
-      {history?.length === 0 && <p style={T.sectionSub}>No comments on this ticket.</p>}
-      {history?.length > 0 && (
-        <ol style={{ display: "grid", gap: 12, padding: 0, listStyle: "none", maxHeight: "60vh", overflowY: "auto" }}>
-          {history.map((comment) => (
-            <li key={comment.id} style={{ ...T.card, padding: 12 }}>
-              <p style={T.sectionSub}>
-                {comment.public ? "Public comment" : "Internal note"}
-                {comment.author_id && ` · Author #${comment.author_id}`}
-                {comment.created_at && ` · ${new Date(comment.created_at).toLocaleString()}`}
-              </p>
-              <p style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{comment.body}</p>
-              {comment.attachments.length > 0 &&
-                <p style={{ ...T.sectionSub, overflowWrap: "anywhere" }}>Attachments: {comment.attachments.join(", ")}</p>}
-            </li>
-          ))}
-        </ol>
-      )}
+      <section aria-label="Ticket conversation" data-testid="ticket-conversation" style={CHAT.panel}>
+        <div style={CHAT.header}>
+          <span style={{ fontFamily: fonts.heading, fontSize: "16px", fontWeight: 600, color: colors.text.primary }}>Conversation</span>
+          <span style={{ fontFamily: fonts.body, fontSize: "13px", color: colors.text.secondary }}>
+            {history?.length ? `${history.length} message${history.length === 1 ? "" : "s"}` : ""}
+          </span>
+          <span style={{ marginLeft: "auto", display: "flex", gap: "12px", fontFamily: fonts.body, fontSize: "12px", color: colors.text.secondary }}>
+            {Object.values(CHAT_KINDS).map((k) => (
+              <span key={k.label} style={{ display: "inline-flex", alignItems: "center", gap: "6px" }}>
+                <span style={{ width: "10px", height: "10px", borderRadius: "3px", backgroundColor: k.bg, border: `1px solid ${k.border}` }} />{k.label}
+              </span>
+            ))}
+          </span>
+        </div>
+        {historyError && <p role="alert" style={{ padding: "0 18px" }}>{historyError}</p>}
+        {history === null && !historyError && <p role="status" style={{ padding: "0 18px", color: colors.text.secondary }}>Loading ticket history…</p>}
+        {history?.length === 0 && <p style={{ ...T.sectionSub, padding: "0 18px" }}>No comments on this ticket.</p>}
+        {history?.length > 0 && (
+          <ol style={{ display: "grid", gap: 14, padding: "16px 18px 20px", margin: 0, listStyle: "none", maxHeight: "60vh", overflowY: "auto" }}>
+            {history.map((comment) => {
+              const kind = chatKind(comment);
+              const k = CHAT_KINDS[kind];
+              const mine = kind !== "customer";
+              return (
+                <li key={comment.id} data-testid={`chat-${kind}`}
+                  style={{ display: "flex", gap: "10px", alignItems: "flex-end", flexDirection: mine ? "row-reverse" : "row" }}>
+                  <span aria-hidden="true" style={{ ...CHAT.avatar, backgroundColor: k.avatar }}>{k.initial}</span>
+                  <div style={{ maxWidth: "82%", minWidth: 0 }}>
+                    <p style={{ fontFamily: fonts.body, fontSize: "12px", color: colors.text.secondary, margin: "0 4px 4px",
+                      textAlign: mine ? "right" : "left" }}>
+                      <strong style={{ color: k.text }}>{k.label}</strong>
+                      {comment.author_id && ` · #${comment.author_id}`}
+                      {comment.created_at && ` · ${new Date(comment.created_at).toLocaleString()}`}
+                    </p>
+                    <div style={{ ...CHAT.bubble, backgroundColor: k.bg, border: `1px solid ${k.border}`,
+                      borderBottomRightRadius: mine ? "4px" : "14px", borderBottomLeftRadius: mine ? "14px" : "4px" }}>
+                      <p style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere", margin: 0 }}>{comment.body}</p>
+                      {comment.attachments.length > 0 && (
+                        <p style={{ fontSize: "12px", color: colors.text.secondary, margin: "8px 0 0", overflowWrap: "anywhere" }}>
+                          📎 {comment.attachments.join(", ")}
+                        </p>
+                      )}
+                    </div>
+                  </div>
+                </li>
+              );
+            })}
+          </ol>
+        )}
+      </section>
       {history !== null && (
         <section aria-label="AI ticket summary" style={{
           ...T.card, marginTop: 20, marginBottom: 20, background: "#14263d",
@@ -190,12 +243,22 @@ const SOLUTION_STATUSES = ["new", "open", "pending", ...SOLVED_STATUSES];
 
 // Ticket list tabs. New, Open and Pending each search one Zendesk status.
 const LIST_MODES = [
-  { mode: "new", label: "New", noun: "new" },
-  { mode: "open", label: "Open", noun: "open" },
-  { mode: "pending", label: "Pending", noun: "pending" },
-  { mode: "solved", label: "Recently solved", noun: "solved" },
-  { mode: "spam", label: "Spam", noun: "spam" },
+  { mode: "new", label: "New", noun: "new", icon: Inbox },
+  { mode: "open", label: "Open", noun: "open", icon: MailOpen },
+  { mode: "pending", label: "Pending", noun: "pending", icon: Clock },
+  { mode: "solved", label: "Recently solved", noun: "solved", icon: CheckCircle2 },
+  { mode: "spam", label: "Spam", noun: "spam", icon: ShieldAlert },
 ];
+const LIST_TABS = LIST_MODES.map(({ mode, label, icon }) => ({ id: mode, label, icon }));
+
+// One ticket in the list: a full-width row, highlighted when it's the open ticket.
+const ticketRow = (selected, appearance) => ({
+  display: "block", width: "100%", textAlign: "left", padding: "12px 14px", cursor: "pointer", borderRadius: "10px",
+  fontFamily: fonts.body, fontSize: "14px", fontWeight: 500, lineHeight: 1.45,
+  color: appearance?.color || colors.text.primary,
+  backgroundColor: selected ? "rgba(10,108,245,0.14)" : colors.bg.base,
+  border: `1.5px solid ${selected ? ACCENT : appearance?.borderColor || colors.border.default}`,
+});
 // Tabs whose tickets get a spam check (spec 010). Solved tickets aren't checked.
 const SPAM_CHECK_MODES = ["new", "open", "pending"];
 // Whether a foldable card is unfolded, remembered per browser. Storage can be unavailable.
@@ -626,23 +689,18 @@ function ZendeskTickets({ instanceId, canPostNotes }) {
   }
 
   return (
-    <div className="grid items-start gap-5 min-[950px]:grid-cols-[minmax(0,5fr)_minmax(0,7fr)]" style={{ marginTop: 20 }}>
-      <section style={{ ...T.card, minWidth: 0 }}>
+    <>
+    <TabBar label="Ticket list" tabs={LIST_TABS} value={listMode} onChange={changeListMode} testPrefix="zendesk-list" />
+    <div className="grid items-start gap-5 min-[950px]:grid-cols-[minmax(0,5fr)_minmax(0,7fr)]" style={{ marginTop: 30, ...TAB_SCALE }}>
+      <section style={{ ...S.card, padding: "22px", minWidth: 0 }}>
       <FoldHeader title="Zendesk tickets" open={listOpen} controls="zendesk-ticket-list"
         onToggle={() => setListOpen((open) => { writeOpen(LIST_OPEN_KEY, !open); return !open; })}
         summary={LIST_MODES.find(({ mode }) => mode === listMode).label
           + (queue ? ` · ${queue.tickets.length} ticket${queue.tickets.length === 1 ? "" : "s"}` : "")} closedGap={16} />
       <div id="zendesk-ticket-list" hidden={!listOpen}>
-      <div role="group" aria-label="Ticket list" style={{ display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 12 }}>
-        {LIST_MODES.map(({ mode, label }) => (
-          <button key={mode} type="button" aria-pressed={listMode === mode}
-            style={listMode === mode ? T.btnPrimary : T.btnSecondary}
-            onClick={() => changeListMode(mode)}>
-            {label}
-          </button>
-        ))}
-        <button type="button" style={T.btnSecondary} onClick={() => changeQueuePage(queuePage)}>
-          Refresh
+      <div style={{ display: "flex", justifyContent: "flex-end", marginBottom: 12 }}>
+        <button type="button" style={T.btnGhost} onClick={() => changeQueuePage(queuePage)} data-testid="zendesk-list-refresh">
+          <RefreshCw size={11} /> Refresh
         </button>
       </div>
       {listMode === "spam" && queue && (
@@ -667,12 +725,12 @@ function ZendeskTickets({ instanceId, canPostNotes }) {
             const appearance = reviewStyles[state];
             return (
               <li key={id}>
-                <button type="button" style={{ ...T.btnSecondary, color: appearance?.color,
-                  borderColor: appearance?.borderColor }} disabled={busy} onClick={() => loadTicket(id)}>
+                <button type="button" style={ticketRow(ticket?.id === id, appearance)} disabled={busy} onClick={() => loadTicket(id)}
+                  aria-current={ticket?.id === id ? "true" : undefined}>
                   #{id} {subject || "Untitled ticket"}
                   {appearance && <span style={{ display: "block", fontSize: 11 }}>{appearance.label}</span>}
                   {(inKb || savedToKb[id]) && (
-                    <span style={{ ...tagStyle, color: "#00F5FF", border: "1px solid #00F5FF" }}>Added to KB</span>
+                    <span style={{ ...tagStyle, marginLeft: 8, color: "#00F5FF", border: "1px solid #00F5FF" }}>Added to KB</span>
                   )}
                   {spam?.state === "suspected" && (
                     <span style={{ display: "block", fontSize: 11 }}>
@@ -699,7 +757,8 @@ function ZendeskTickets({ instanceId, canPostNotes }) {
         </div>
       )}
       </div>
-      <form onSubmit={(event) => { event.preventDefault(); loadTicket(ticketId.trim()); }} style={{ display: "grid", gap: 12 }}>
+      <form onSubmit={(event) => { event.preventDefault(); loadTicket(ticketId.trim()); }}
+        style={{ display: "grid", gap: 12, marginTop: 18, paddingTop: 18, borderTop: `1px solid ${colors.border.subtle}` }}>
         <label style={T.label}>Ticket ID
           <input style={T.input} value={ticketId} onChange={(e) => setTicketId(e.target.value)}
             inputMode="numeric" pattern="[1-9][0-9]*" required disabled={busy} />
@@ -707,22 +766,28 @@ function ZendeskTickets({ instanceId, canPostNotes }) {
         <button type="submit" style={T.btnPrimary} disabled={busy}>Read ticket</button>
       </form>
       </section>
-      <section aria-label="Selected Zendesk ticket" style={{ ...T.card, minWidth: 0 }}>
+      <section aria-label="Selected Zendesk ticket" style={{ ...S.card, padding: "22px", minWidth: 0 }}>
         {!ticket && !busy && !error && <p style={T.sectionSub}>Select a ticket to view its conversation.</p>}
       {error && <p role="alert">{error}</p>}
       {notice && <p role="status">{notice}</p>}
       {ticket && (
         <div style={{ marginTop: 20 }}>
-          <h3 style={T.sectionTitle}>#{ticket.id} {ticket.subject}</h3>
-          <p style={T.sectionSub}>{ticket.status}</p>
-          <p style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{ticket.description}</p>
-          <SpamReview key={`spam-${ticket.id}`} instanceId={instanceId} ticketId={ticket.id}
-            spam={spamStates[ticket.id]} onChange={updateSpam} />
-          <LinkedKbEntries key={`links-${ticket.id}`} instanceId={instanceId} ticketId={ticket.id} />
+          <div style={{ display: "flex", alignItems: "flex-start", gap: "12px", flexWrap: "wrap" }}>
+            <h3 style={{ fontFamily: fonts.heading, fontSize: "19px", fontWeight: 600, color: colors.text.primary, margin: 0, flex: 1, minWidth: 0 }}>
+              #{ticket.id} {ticket.subject}
+            </h3>
+            <Pill tone={SOLVED_STATUSES.includes(ticket.status) ? "ok" : ticket.status === "pending" ? "warn" : "off"} testId="ticket-status-pill">
+              {ticket.status ? ticket.status.charAt(0).toUpperCase() + ticket.status.slice(1) : "Unknown"}
+            </Pill>
+          </div>
+          {/* The conversation first, then the AI summary and solution, then spam review and linked entries. */}
           <ZendeskTicketHistory key={ticket.id} instanceId={instanceId} ticket={ticket}
             canPostNotes={canPostNotes}
             onSummaryPosted={(id, state) => setReviewStates((current) => ({ ...current, [id]: state }))}
             onSavedToKb={markSavedToKb} />
+          <SpamReview key={`spam-${ticket.id}`} instanceId={instanceId} ticketId={ticket.id}
+            spam={spamStates[ticket.id]} onChange={updateSpam} />
+          <LinkedKbEntries key={`links-${ticket.id}`} instanceId={instanceId} ticketId={ticket.id} />
           {SOLVED_STATUSES.includes(ticket.status) && (
             <SaveToKnowledgeBase key={ticket.id} instanceId={instanceId} ticketId={ticket.id}
               onSaved={markSavedToKb} />
@@ -762,11 +827,14 @@ function ZendeskTickets({ instanceId, canPostNotes }) {
       )}
       </section>
     </div>
+    </>
   );
 }
 
 function ZendeskDraftsPage({ instanceId }) {
+  const navigate = useNavigate();
   const [status, setStatus] = useState(null);
+  const [agent, setAgent] = useState(null);
   const [error, setError] = useState("");
 
   useEffect(() => {
@@ -776,30 +844,55 @@ function ZendeskDraftsPage({ instanceId }) {
     }).then(({ data }) => setStatus(data)).catch(() => {
       if (!controller.signal.aborted) setError("Couldn’t load the Zendesk connection.");
     });
+    api.get("/zendesk/agent/status").then(({ data }) => setAgent(data)).catch(() => setAgent(null));
     return () => controller.abort();
   }, [instanceId]);
 
-  if (error) return <p role="alert">{error}</p>;
-  if (!status) return <p style={T.sectionSub}>Loading…</p>;
-  if (!status.connected || status.expired) {
-    return (
-      <div style={{ ...T.card, maxWidth: 640 }}>
-        <p style={{ ...T.sectionSub, margin: 0 }}>
-          {status.expired ? "The Zendesk access token expired." : "Zendesk isn’t connected for this workspace."}{" "}
-          {status.expired ? "Reconnect" : "Connect"} it in <Link to="/admin/zendesk-settings">Zendesk Settings</Link>.
-        </p>
-      </div>
-    );
-  }
-  return <ZendeskTickets instanceId={instanceId} canPostNotes={status.can_post_notes} />;
+  const h = agent?.health || {};
+  const agentFailedLast = agent?.last_failure && (!agent.last_success || agent.last_failure.timestamp > agent.last_success.timestamp);
+  const agentPill = !agent ? <Pill tone="off" testId="zd-agent-pill">Checking…</Pill>
+    : !agent.configured ? <Pill tone="bad" testId="zd-agent-pill">Not set up</Pill>
+    : !h.ok ? <Pill tone="bad" testId="zd-agent-pill">Not healthy</Pill>
+    : agentFailedLast ? <Pill tone="warn" testId="zd-agent-pill">Recent failure</Pill>
+    : <Pill tone="ok" testId="zd-agent-pill">Healthy</Pill>;
+  const connectionPill = !status ? null : status.connected && !status.expired ? <Pill tone="ok" testId="zendesk-connection-pill">Connected</Pill>
+    : status.expired ? <Pill tone="warn" testId="zendesk-connection-pill">Token expired</Pill>
+    : <Pill tone="off" testId="zendesk-connection-pill">Not connected</Pill>;
+
+  return (
+    <>
+      <PageHeader icon={<Inbox size={40} color={colors.brand.lighter} />} title="Zendesk Drafts"
+        subtitle="Review tickets, AI summaries and suggested replies, then post internal notes to Zendesk." />
+      <SummaryBar testId="zendesk-drafts-summary">
+        <SummaryItem icon={<Headphones size={24} color={colors.brand.lighter} />} label="Zendesk account"
+          value={status?.subdomain ? `${status.subdomain}.zendesk.com` : "Not connected"} extra={connectionPill} />
+        <SummaryDivider />
+        <div style={{ flex: 1, minWidth: 0 }}>
+          <SummaryItem icon={<Bot size={24} color={colors.text.primary} />} label="ZD agent" value={agentPill} />
+        </div>
+        <OutlineButton icon={Settings} onClick={() => navigate("/admin/zendesk-settings")} testId="open-zendesk-settings-btn">Zendesk settings</OutlineButton>
+      </SummaryBar>
+      {error ? <p role="alert" style={{ marginTop: 30 }}>{error}</p>
+        : !status ? <p style={{ ...T.sectionSub, marginTop: 30 }}>Loading…</p>
+        : (!status.connected || status.expired) ? (
+          <div style={{ ...S.card, padding: "22px 26px", marginTop: 30 }}>
+            <p style={{ fontFamily: fonts.body, fontSize: "15px", color: colors.text.secondary, margin: 0 }}>
+              {status.expired ? "The Zendesk access token expired." : "Zendesk isn’t connected for this workspace."}{" "}
+              {status.expired ? "Reconnect" : "Connect"} it in <Link to="/admin/zendesk-settings?tab=connection">Zendesk Settings</Link>.
+            </p>
+          </div>
+        ) : <ZendeskTickets instanceId={instanceId} canPostNotes={status.can_post_notes} />}
+    </>
+  );
 }
 
 export default function Zendesk() {
   const { selectedInstance } = useAuth();
   return (
-    <div>
-      <h1 style={T.h1}>Zendesk Drafts</h1>
-      {selectedInstance && <ZendeskDraftsPage key={selectedInstance.id} instanceId={selectedInstance.id} />}
+    <div style={{ ...T.page, padding: "32px 40px" }}>
+      <div style={PAGE_COLUMN}>
+        {selectedInstance && <ZendeskDraftsPage key={selectedInstance.id} instanceId={selectedInstance.id} />}
+      </div>
     </div>
   );
 }
