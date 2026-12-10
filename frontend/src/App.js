@@ -8,7 +8,6 @@ import KnowledgeBase from "@/pages/KnowledgeBase";
 import ApiIntegrations from "@/pages/ApiIntegrations";
 import Conversations from "@/pages/Conversations";
 import BotSettings from "@/pages/BotSettings";
-import Analytics from "@/pages/Analytics";
 import DiscordSettings from "@/pages/DiscordSettings";
 import Zendesk from "@/pages/Zendesk";
 import ZendeskSettings from "@/pages/ZendeskSettings";
@@ -66,10 +65,10 @@ function AppRoutes() {
       {/* Admin area */}
       <Route path="/admin" element={<ProtectedRoute><AdminLayout /></ProtectedRoute>}>
         <Route index element={<Dashboard />} />
+        <Route path="analytics" element={<Navigate to="/admin" replace />} />
         <Route path="knowledge" element={<KnowledgeBase />} />
         <Route path="conversations" element={<Conversations />} />
         <Route path="settings" element={<BotSettings />} />
-        <Route path="analytics" element={<Analytics />} />
         <Route path="discord" element={<DiscordSettings />} />
         <Route path="zendesk" element={<Zendesk />} />
         <Route path="zendesk-settings" element={<ZendeskSettings />} />

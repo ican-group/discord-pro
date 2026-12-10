@@ -2,7 +2,7 @@ import { Outlet, NavLink, useNavigate } from "react-router-dom";
 import { useAuth } from "@/context/AuthContext";
 import {
   LayoutDashboard, BookOpen, MessageSquare, Settings,
-  BarChart2, Zap, Code2, ExternalLink, Bot, LogOut, ChevronDown, Shield, Users, HelpCircle, SlidersHorizontal, Headphones, Plug, Inbox, Wrench, KeyRound,
+  Zap, Code2, Bot, LogOut, ChevronDown, Shield, Users, SlidersHorizontal, Headphones, Plug, Inbox, Wrench, KeyRound,
 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
@@ -23,7 +23,6 @@ const ALL_NAV_ITEMS = [
   { path: "/admin/knowledge", label: "Knowledge Base", icon: BookOpen },
   { path: "/admin/conversations", label: "Conversations", icon: MessageSquare },
   { path: "/admin", label: "Dashboard", icon: LayoutDashboard, exact: true },
-  { path: "/admin/analytics", label: "Analytics", icon: BarChart2 },
   { path: "/admin/embed", label: "Embed Code", icon: Code2 },
 ];
 
@@ -285,33 +284,6 @@ export default function AdminLayout() {
 
         {/* Bottom */}
         <div style={{ padding: "12px 16px", borderTop: `1px solid ${colors.border.default}` }}>
-          <a
-            href={`/chat${selectedInstance ? `?instance=${selectedInstance.id}` : ""}`}
-            target="_blank" rel="noopener noreferrer"
-            data-testid="nav-open-chat"
-            style={{
-              display: "flex", alignItems: "center", gap: "8px",
-              color: colors.brand.light, fontSize: "12px",
-              fontFamily: fonts.body, fontWeight: "500",
-              textDecoration: "none", marginBottom: "14px",
-              transition: "color 0.2s",
-            }}
-          >
-            <ExternalLink size={12} /> Open Chat Demo
-          </a>
-          <a
-            href="/docs" target="_blank" rel="noopener noreferrer"
-            data-testid="docs-link"
-            style={{
-              display: "flex", alignItems: "center", gap: "7px",
-              color: colors.text.secondary, fontSize: "12px",
-              fontFamily: fonts.body, fontWeight: "500",
-              textDecoration: "none", marginBottom: "14px",
-              transition: "color 0.2s",
-            }}
-          >
-            <HelpCircle size={12} /> Documentation
-          </a>
           <div style={{
             display: "flex", alignItems: "center", justifyContent: "space-between",
             padding: "10px 0",
