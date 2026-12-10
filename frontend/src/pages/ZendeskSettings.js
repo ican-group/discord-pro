@@ -3,10 +3,13 @@ import { useSearchParams } from "react-router-dom";
 import { useAuth } from "@/context/AuthContext";
 import api from "@/utils/api";
 import { toast } from "sonner";
-import { Save } from "lucide-react";
-import { T, onFocus, onBlur } from "@/theme";
+import { Activity, Bot, FileText, Headphones, ListChecks, Plug, PenLine, UserRound } from "lucide-react";
+import { colors, fonts, T, onFocus, onBlur } from "@/theme";
 import ZdAgentStatus from "@/components/ZdAgentStatus";
 import IntegrationKeySettings from "@/components/IntegrationKeySettings";
+import KeyActivity from "@/components/KeyActivity";
+import { TAB_SCALE, PAGE_COLUMN, S, Row, Pill, PageHeader, TabBar, SummaryItem, SummaryDivider, SummaryBar, OutlineButton,
+  textareaStyle, noteStyle } from "@/components/SettingsUI";
 
 const outcomes = {
   connected: "Zendesk authorized successfully.",
@@ -15,27 +18,20 @@ const outcomes = {
   failed: "Zendesk couldn’t complete the connection. Check the OAuth client settings and try again.",
 };
 
-function ZendeskConnection({ instanceId }) {
+const TABS = [
+  { id: "writing", label: "Ticket writing", icon: PenLine },
+  { id: "agent", label: "ZD agent", icon: Bot },
+  { id: "connection", label: "Connection & setup", icon: Plug },
+  { id: "usage", label: "Usage & activity", icon: Activity },
+];
+
+function ZendeskConnection({ status, instanceId }) {
   const [params] = useSearchParams();
-  const [status, setStatus] = useState(null);
   const [error, setError] = useState("");
-  const [subdomain, setSubdomain] = useState("");
+  const [subdomain, setSubdomain] = useState(status?.subdomain || "");
   const [clientId, setClientId] = useState("");
   const [clientSecret, setClientSecret] = useState("");
   const [busy, setBusy] = useState(false);
-
-  useEffect(() => {
-    const controller = new AbortController();
-    api.get("/zendesk", {
-      headers: { "X-Instance-ID": instanceId }, signal: controller.signal,
-    }).then(({ data }) => {
-      setStatus(data);
-      setSubdomain(data.subdomain || "");
-    }).catch(() => {
-      if (!controller.signal.aborted) setError("Couldn’t load the Zendesk connection.");
-    });
-    return () => controller.abort();
-  }, [instanceId]);
 
   async function connect(event) {
     event.preventDefault();
@@ -54,7 +50,7 @@ function ZendeskConnection({ instanceId }) {
   }
 
   return (
-    <div style={T.card}>
+    <div style={{ ...T.card, marginBottom: "20px" }} data-testid="zendesk-connection">
       <h2 style={{ ...T.sectionTitle, margin: 0 }}>Zendesk connection</h2>
       <p style={T.sectionSub}>{!status ? "Loading…" : status.expired ? "Token expired"
         : status.connected ? `Connected to ${status.subdomain}.zendesk.com` : "Not connected"}</p>
@@ -86,10 +82,18 @@ function ZendeskConnection({ instanceId }) {
   );
 }
 
-// Zendesk persona, instructions and Summary Instructions: bot settings used only for Zendesk tickets.
-// Zendesk always uses the ZD agent (spec 032), so there's no Built-in / External choice any more.
-// Saved on their own, so Bot Settings and this page don't overwrite each other.
-function ZendeskAnalysisSettings({ instanceId }) {
+// Zendesk Settings: the ZD agent writes every ticket summary and suggested reply (spec 032). The persona,
+// instructions and Summary Instructions here are used only for Zendesk, and saved on their own so Bot
+// Settings and this page don't overwrite each other.
+export default function ZendeskSettings() {
+  const { selectedInstance } = useAuth();
+  const id = selectedInstance?.id;
+  const [searchParams, setSearchParams] = useSearchParams();
+  const [tab, setTabState] = useState(() => (TABS.some(t => t.id === searchParams.get("tab")) ? searchParams.get("tab")
+    : searchParams.get("oauth") ? "connection" : "writing"));
+  const setTab = (t) => { setTabState(t); setSearchParams(t === "writing" ? {} : { tab: t }, { replace: true }); };
+  const [connection, setConnection] = useState(null);
+  const [agent, setAgent] = useState(null);
   const [summaryInstructions, setSummaryInstructions] = useState("");
   const [persona, setPersona] = useState("");
   const [customInstructions, setCustomInstructions] = useState("");
@@ -97,24 +101,28 @@ function ZendeskAnalysisSettings({ instanceId }) {
   const [saving, setSaving] = useState(false);
 
   useEffect(() => {
+    if (!id) return undefined;
+    const controller = new AbortController();
+    api.get("/zendesk", { headers: { "X-Instance-ID": id }, signal: controller.signal })
+      .then(({ data }) => setConnection(data))
+      .catch(() => { if (!controller.signal.aborted) setConnection({ error: true }); });
+    api.get("/zendesk/agent/status").then(({ data }) => setAgent(data)).catch(() => setAgent(null));
     setLoaded(false);
     api.get("/admin/bot-config").then(({ data }) => {
       setSummaryInstructions(data?.zendesk_summary_instructions || "");
       // Until saved here, Zendesk uses the chat bot's persona and instructions (Discord Settings).
       setPersona(data?.zendesk_persona ?? data?.persona ?? "");
       setCustomInstructions(data?.zendesk_custom_instructions ?? data?.custom_instructions ?? "");
-      setAgentAvailable(Boolean(data?.ticket_agent_available));
       setLoaded(true);
     }).catch(() => toast.error("Couldn’t load the Zendesk ticket settings"));
-  }, [instanceId]);
+    return () => controller.abort();
+  }, [id]);
 
   async function save() {
     setSaving(true);
     try {
-      const payload = { zendesk_summary_instructions: summaryInstructions, zendesk_persona: persona,
-        zendesk_custom_instructions: customInstructions };
-      // Spec 027: only send the choice when this server offers the agent.
-      await api.put("/admin/bot-config", payload);
+      await api.put("/admin/bot-config", { zendesk_summary_instructions: summaryInstructions, zendesk_persona: persona,
+        zendesk_custom_instructions: customInstructions });
       toast.success("Zendesk settings saved");
     } catch (requestError) {
       const detail = requestError.response?.data?.detail;
@@ -122,65 +130,85 @@ function ZendeskAnalysisSettings({ instanceId }) {
     } finally { setSaving(false); }
   }
 
-  if (!loaded) return null;
+  const h = agent?.health || {};
+  const agentFailedLast = agent?.last_failure && (!agent.last_success || agent.last_failure.timestamp > agent.last_success.timestamp);
+  const agentPill = !agent ? <Pill tone="off" testId="zd-agent-pill">Checking…</Pill>
+    : !agent.configured ? <Pill tone="bad" testId="zd-agent-pill">Not set up</Pill>
+    : !h.ok ? <Pill tone="bad" testId="zd-agent-pill">Not healthy</Pill>
+    : agentFailedLast ? <Pill tone="warn" testId="zd-agent-pill">Recent failure</Pill>
+    : <Pill tone="ok" testId="zd-agent-pill">Healthy</Pill>;
+  const connectionPill = !connection ? null : connection.connected && !connection.expired ? <Pill tone="ok" testId="zendesk-connection-pill">Connected</Pill>
+    : connection.expired ? <Pill tone="warn" testId="zendesk-connection-pill">Token expired</Pill>
+    : <Pill tone="off" testId="zendesk-connection-pill">Not connected</Pill>;
+
+  if (!id) return <div style={T.page}><p style={T.sectionSub}>Select a workspace first.</p></div>;
+
   return (
-    <>
-      <div style={{ ...T.card, marginTop: 20 }}>
-        <p style={T.sectionTitle}>Zendesk Persona</p>
-        <p style={T.sectionSub}>Who the bot is when it writes Zendesk summaries and suggested replies.</p>
-        <textarea style={{ ...T.textarea, minHeight: "110px" }} value={persona}
-          onChange={(e) => setPersona(e.target.value)}
-          placeholder="You are a support specialist for [Company] who writes internal notes for support agents..."
-          data-testid="zendesk-persona-input" onFocus={onFocus} onBlur={onBlur} />
-        <p style={T.hint}>Domain knowledge, terminology and the voice of anything written for the customer. Starts as the Discord persona until you save it here.</p>
-      </div>
+    <div style={{ ...T.page, padding: "32px 40px" }}>
+     <div style={PAGE_COLUMN}>
+      <PageHeader icon={<Headphones size={40} color={colors.brand.lighter} />} title="Zendesk Settings"
+        subtitle="Connect Zendesk and set how the ZD agent writes ticket summaries and replies."
+        onSave={save} saving={saving} saveTestId="save-zendesk-settings-btn" />
 
-      <div style={{ ...T.card, marginTop: 20 }}>
-        <p style={T.sectionTitle}>Zendesk Custom Instructions</p>
-        <p style={T.sectionSub}>Guardrails and rules for Zendesk suggested replies.</p>
-        <textarea style={{ ...T.textarea, minHeight: "100px" }} value={customInstructions}
-          onChange={(e) => setCustomInstructions(e.target.value)}
-          placeholder="Never promise a date for redemption fixes. Always ask for the full destination address..."
-          data-testid="zendesk-custom-instructions-input" onFocus={onFocus} onBlur={onBlur} />
-        <p style={T.hint}>Apply to suggested replies and solutions, not to ticket summaries (those follow the Summary Instructions below). Starts as the Discord custom instructions until you save them here.</p>
-      </div>
+      <SummaryBar testId="zendesk-summary">
+        <SummaryItem icon={<Headphones size={24} color={colors.brand.lighter} />} label="Zendesk account"
+          value={connection?.subdomain ? `${connection.subdomain}.zendesk.com` : "Not connected"} extra={connectionPill} />
+        <SummaryDivider />
+        <div style={{ flex: 1, minWidth: 0 }}>
+          <SummaryItem icon={<Bot size={24} color={colors.text.primary} />} label="ZD agent" value={agentPill} />
+        </div>
+        <OutlineButton icon={Plug} onClick={() => setTab("connection")} testId="manage-zendesk-connection-btn">Manage connection</OutlineButton>
+      </SummaryBar>
 
-      <div style={{ ...T.card, marginTop: 20 }}>
-        <p style={T.sectionTitle}>Zendesk Summary Instructions</p>
-        <p style={T.sectionSub}>Format and rules for AI ticket summaries on the Zendesk Drafts page.</p>
-        <textarea style={{ ...T.textarea, minHeight: "100px" }} value={summaryInstructions}
-          onChange={(e) => setSummaryInstructions(e.target.value)}
-          placeholder="Use the sections Overview, Action Taken and Last Update from Customer. Aim for one to three sentences per section..."
-          data-testid="bot-zendesk-summary-instructions-input" onFocus={onFocus} onBlur={onBlur} />
-        <p style={T.hint}>Used only for Zendesk ticket summaries, and never sent to chat replies. Takes precedence over the built-in summary brief on length, structure and content. Leave blank to use the built-in brief.</p>
-      </div>
+      <TabBar label="Zendesk Settings" tabs={TABS} value={tab} onChange={setTab} testPrefix="zendesk-tab" />
 
-      <button onClick={save} disabled={saving} data-testid="save-zendesk-settings-btn"
-        style={{ ...T.btnPrimary, opacity: saving ? 0.6 : 1, marginTop: 20 }}>
-        <Save size={13} /> {saving ? "Saving..." : "Save Zendesk Settings"}
-      </button>
-    </>
-  );
-}
-
-export default function ZendeskSettings() {
-  const { selectedInstance } = useAuth();
-  const id = selectedInstance?.id;
-  return (
-    <div>
-      <h1 style={T.h1}>Zendesk Settings</h1>
-      {id && (
-        <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr) minmax(0, 1fr)", gap: "24px", alignItems: "start" }}>
-          <div>
-            <ZendeskConnection key={id} instanceId={id} />
-            <ZendeskAnalysisSettings key={`analysis-${id}`} instanceId={id} />
-          </div>
-          <div>
-            <ZdAgentStatus key={`agent-${id}`} instanceId={id} />
-            <IntegrationKeySettings key={`key-${id}`} instanceId={id} integration="zendesk" />
-          </div>
+      {tab === "writing" && (
+        <div style={{ marginTop: "30px" }}>
+          {!loaded ? <p style={T.sectionSub}>Loading…</p> : (
+            <div style={{ ...S.card, padding: "6px 28px" }}>
+              <Row first icon={UserRound} title="Zendesk persona" desc="Who the bot is when it writes Zendesk summaries and suggested replies." testId="zendesk-persona">
+                <textarea style={textareaStyle} value={persona} onChange={(e) => setPersona(e.target.value)}
+                  placeholder="You are a support specialist for [Company] who writes internal notes for support agents..."
+                  data-testid="zendesk-persona-input" onFocus={onFocus} onBlur={onBlur} />
+                <p style={noteStyle}>Domain knowledge, terminology and the voice of anything written for the customer. Starts as the Discord persona until you save it here.</p>
+              </Row>
+              <Row icon={ListChecks} title="Custom instructions" desc="Guardrails and rules for Zendesk suggested replies." testId="zendesk-instructions">
+                <textarea style={textareaStyle} value={customInstructions} onChange={(e) => setCustomInstructions(e.target.value)}
+                  placeholder="Never promise a date for redemption fixes. Always ask for the full destination address..."
+                  data-testid="zendesk-custom-instructions-input" onFocus={onFocus} onBlur={onBlur} />
+                <p style={noteStyle}>Apply to suggested replies and solutions, not to ticket summaries (those follow the Summary Instructions). Starts as the Discord custom instructions until you save them here.</p>
+              </Row>
+              <Row icon={FileText} title="Summary instructions" desc="Format and rules for AI ticket summaries on the Zendesk Drafts page." testId="zendesk-summary-instructions">
+                <textarea style={textareaStyle} value={summaryInstructions} onChange={(e) => setSummaryInstructions(e.target.value)}
+                  placeholder="Use the sections Overview, Action Taken and Last Update from Customer. Aim for one to three sentences per section..."
+                  data-testid="bot-zendesk-summary-instructions-input" onFocus={onFocus} onBlur={onBlur} />
+                <p style={noteStyle}>Used only for Zendesk ticket summaries, and never sent to chat replies. Takes precedence over the built-in summary brief on length, structure and content. Leave blank to use the built-in brief.</p>
+              </Row>
+            </div>
+          )}
         </div>
       )}
+
+      {tab === "agent" && (
+        <div style={{ marginTop: "30px", ...TAB_SCALE }} data-testid="zendesk-agent-tab">
+          <ZdAgentStatus key={`agent-${id}`} instanceId={id} />
+        </div>
+      )}
+
+      {tab === "connection" && (
+        <div style={{ marginTop: "30px", ...TAB_SCALE }} data-testid="zendesk-connection-tab">
+          {connection && !connection.error ? <ZendeskConnection key={id} status={connection} instanceId={id} />
+            : <p role="alert" style={{ fontFamily: fonts.body, color: colors.text.secondary }}>{connection?.error ? "Couldn’t load the Zendesk connection." : "Loading…"}</p>}
+          <IntegrationKeySettings key={`key-${id}`} instanceId={id} integration="zendesk" showActivity={false} />
+        </div>
+      )}
+
+      {tab === "usage" && (
+        <div style={{ marginTop: "30px", ...TAB_SCALE }} data-testid="zendesk-usage-tab">
+          <KeyActivity key={`activity-${id}`} instanceId={id} scope="zendesk" />
+        </div>
+      )}
+     </div>
     </div>
   );
 }

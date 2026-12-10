@@ -68,9 +68,9 @@ export default function ZdAgentStatus({ instanceId }) {
           detail={gs.configured ? `${gs.url || ""}${gs.error ? ` · ${gs.error}` : ""} · on-chain checks of customers' Cardano addresses` : "Set GRIDSCAN_AGENT_URL in the ZD agent's .env for on-chain checks."} />}
         <Line state={s.zendesk_subdomain ? "ok" : "bad"}
           label={s.zendesk_subdomain ? `Zendesk: ${s.zendesk_subdomain}.zendesk.com` : "Zendesk not connected"}
-          detail={s.zendesk_subdomain ? "BridgeBot reads the ticket thread and sends it to the agent." : "Connect Zendesk above."} />
+          detail={s.zendesk_subdomain ? "BridgeBot reads the ticket thread and sends it to the agent." : "Connect Zendesk on Connection & setup."} />
         <Line state="ok" label={`Key: ${keyText(s.key)}`}
-          detail={`Model: ${MODEL_NAMES[s.model] || s.model} (Bot Settings). BridgeBot sends the key and model with every ticket${s.key?.source === "zendesk" ? "" : "; set a Zendesk key below to bill Zendesk separately"}.`} />
+          detail={`Model: ${MODEL_NAMES[s.model] || s.model} (Bot Settings). BridgeBot sends the key and model with every ticket${s.key?.source === "zendesk" ? "" : "; set a Zendesk key on Connection & setup to bill Zendesk separately"}.`} />
         <Line state={s.last_success ? "ok" : "off"} label={s.last_success ? `Last analysis ${when(s.last_success.timestamp)}${s.last_success.ref ? `, ticket #${s.last_success.ref}` : ""}` : "No analyses recorded yet"}
           detail={`${s.runs_24h} runs in the last 24 hours${s.failures_24h ? `, ${s.failures_24h} failed` : ""}`} />
         {s.last_failure?.timestamp && <Line state={failedLast ? "bad" : "off"}
