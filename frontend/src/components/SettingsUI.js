@@ -101,7 +101,7 @@ export function Expandable({ icon: Icon, title, desc, pill, open, onToggle, chil
 }
 
 
-// The page header: an icon tile, the title and one line, and Save on the right.
+// The page header: an icon tile, the title and one line, and Save on the right (none without onSave).
 export function PageHeader({ icon, title, subtitle, onSave, saving, saveTestId }) {
   return (
     <div style={{ display: "flex", alignItems: "center", gap: "24px" }}>
@@ -110,11 +110,11 @@ export function PageHeader({ icon, title, subtitle, onSave, saving, saveTestId }
         <h1 style={{ ...T.h1, fontSize: "40px", margin: 0, lineHeight: 1.1 }}>{title}</h1>
         <p style={{ fontFamily: fonts.body, fontSize: "18px", color: colors.text.secondary, margin: "6px 0 0" }}>{subtitle}</p>
       </div>
-      <button type="button" onClick={onSave} disabled={saving} data-testid={saveTestId}
+      {onSave && <button type="button" onClick={onSave} disabled={saving} data-testid={saveTestId}
         style={{ ...T.btnPrimary, background: ACCENT, boxShadow: "none", padding: "14px 24px", fontSize: "17px", fontWeight: 600,
           borderRadius: "10px", opacity: saving ? 0.6 : 1, flexShrink: 0 }}>
         <Save size={20} /> {saving ? "Saving…" : "Save changes"}
-      </button>
+      </button>}
     </div>
   );
 }
@@ -155,3 +155,26 @@ export function SummaryItem({ icon, label, value, extra }) {
 export function SummaryDivider() {
   return <div style={{ width: "1px", alignSelf: "stretch", backgroundColor: colors.border.default, margin: "0 12px" }} />;
 }
+
+// The outlined button at the end of a summary bar (Manage connection, View usage...).
+export function OutlineButton({ icon: Icon, children, onClick, testId }) {
+  return (
+    <button type="button" onClick={onClick} data-testid={testId}
+      style={{ display: "flex", alignItems: "center", gap: "10px", padding: "12px 22px", background: "none", cursor: "pointer",
+        border: `1.5px solid ${ACCENT}`, borderRadius: "10px", color: colors.brand.light, fontFamily: fonts.body, fontSize: "17px", fontWeight: 600 }}>
+      {Icon && <Icon size={20} />} {children}
+    </button>
+  );
+}
+
+// The summary bar under the header: items separated by dividers, with a button at the end.
+export function SummaryBar({ children, testId }) {
+  return (
+    <div style={{ ...S.card, marginTop: "28px", padding: "18px 26px", display: "flex", alignItems: "center", gap: "20px", flexWrap: "wrap" }} data-testid={testId}>
+      {children}
+    </div>
+  );
+}
+
+export const textareaStyle = { ...T.textarea, fontSize: "15px", padding: "12px 16px", minHeight: "120px" };
+export const noteStyle = { fontFamily: fonts.body, fontSize: "14px", color: colors.text.secondary, margin: "10px 0 0", lineHeight: 1.55 };

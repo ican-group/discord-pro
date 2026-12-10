@@ -78,7 +78,7 @@ export default function GridScanAgentStatus({ instanceId, agentId, reloadKey = 0
           detail={s.last_failure.error || "The agent returned an error. Check its logs for details."} />}
         {agentId && (
           <div style={{ marginTop: "12px" }}>
-            <button type="button" onClick={fullCheck} disabled={probing} style={T.btnSecondary} data-testid="gridscan-agent-full-check">
+            <button type="button" onClick={fullCheck} disabled={probing} style={{ ...T.btnSecondary, display: "inline-flex", alignItems: "center", gap: "6px" }} data-testid="gridscan-agent-full-check">
               <Activity size={13} /> {probing ? "Checking…" : "Test the connection"}
             </button>
             {probe && (
