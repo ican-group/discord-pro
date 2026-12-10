@@ -130,15 +130,14 @@ def zendesk_key_in_use(bot_config: Optional[Dict[str, Any]]) -> Dict[str, Any]:
 
 
 def discord_keys_in_use(discord_config: Optional[Dict[str, Any]], bot_config: Optional[Dict[str, Any]]) -> Dict[str, Any]:
-    """What pays for Discord work: replies and drafts use the Discord key when set; otherwise replies
-    use the workspace or server key and drafts the Drafts agent's own key."""
+    """What pays for Discord work: replies and drafts (Answer this, written by the same pipeline since
+    spec 035) use the Discord key when set, otherwise the workspace or server key."""
     k = discord_key(discord_config)
     if k:
         own = key_summary("discord", k, (discord_config or {}).get(DISCORD_LABEL_FIELD) or "Discord key")
         return {"discord_key_set": True, "replies": own, "drafts": own}
-    return {"discord_key_set": False, "replies": workspace_key(bot_config),
-            "drafts": {"source": "agent_own", "key_id": None, "last4": None,
-                       "label": SOURCE_LABELS["agent_own"], "set": True}}
+    used = workspace_key(bot_config)
+    return {"discord_key_set": False, "replies": used, "drafts": used}
 
 
 def estimate_cost(model: Optional[str], input_tokens: int, output_tokens: int) -> Optional[float]:

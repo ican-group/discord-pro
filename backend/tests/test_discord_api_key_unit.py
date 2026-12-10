@@ -1,33 +1,10 @@
-"""Discord's own Anthropic key (spec 031): used for Discord replies and sent to the Drafts agent,
-logged in API key activity, and never returned or stored in clear."""
-import asyncio
-from datetime import datetime, timezone
-from types import SimpleNamespace
-
-import discord_draft_agent_connection as da
+"""Discord's own Anthropic key (spec 031): used for Discord replies and drafts, logged in API key
+activity, and never returned or stored in clear."""
 import key_usage as ku
 
 DISCORD_KEY = "sk-ant-discord-key-0000000000DSC1"
 WORKSPACE_KEY = "sk-ant-workspace-key-000000000WSP2"
 SERVER_KEY = "sk-ant-server-key-00000000000SRV3"
-
-
-class FakeChannel:
-    def __init__(self):
-        self.id, self.name = 55, "support"
-
-    def history(self, limit, before):
-        async def gen():
-            if False:
-                yield None
-        return gen()
-
-
-def trigger():
-    author = SimpleNamespace(id=7, display_name="Member", name="member", bot=False, roles=[])
-    return SimpleNamespace(id=99, channel=FakeChannel(), guild=SimpleNamespace(id=1), author=author,
-                           content="Where are my tokens?", created_at=datetime(2026, 12, 9, tzinfo=timezone.utc),
-                           reference=None)
 
 
 def test_key_fields_and_discord_keys_in_use(monkeypatch):
@@ -40,7 +17,7 @@ def test_key_fields_and_discord_keys_in_use(monkeypatch):
                                  {"api_key": WORKSPACE_KEY})
     assert own["discord_key_set"] and own["replies"]["label"] == own["drafts"]["label"] == "Discord acct"
     none = ku.discord_keys_in_use({}, {"api_key": WORKSPACE_KEY})
-    assert none["replies"]["source"] == "workspace" and none["drafts"]["source"] == "agent_own"
+    assert none["replies"]["source"] == "workspace" and none["drafts"]["source"] == "workspace"
     assert DISCORD_KEY not in str(own) and WORKSPACE_KEY not in str(none)
 
 
@@ -52,31 +29,3 @@ def test_labels_and_overview_include_discord_keys(monkeypatch):
     assert [k["source"] for k in keys] == ["server", "discord"]
     assert keys[1]["workspaces"] == [{"id": "a", "name": "Midnight", "own_key": True, "discord": True}]
     assert ku.work_label({"task": "discord_draft", "ref": "#support"}) == "Discord Drafts agent draft (#support)"
-
-
-def test_payload_carries_the_discord_key_only_when_set():
-    with_key = asyncio.run(da.build_payload("inst", trigger(), api_key=DISCORD_KEY))
-    assert with_key["api_key"] == DISCORD_KEY
-    assert "api_key" not in asyncio.run(da.build_payload("inst", trigger()))
-    assert da.discord_api_key({"discord_api_key": "  " + DISCORD_KEY + " "}) == DISCORD_KEY
-
-
-def test_draft_usage_row_records_the_discord_key(monkeypatch):
-    import server
-    rows = []
-
-    async def log(*args, **kwargs):
-        rows.append((args, kwargs))
-    monkeypatch.setattr(server, "_log_llm_usage", log)
-    cfg = {"discord_api_key": DISCORD_KEY}
-    asyncio.run(server._log_draft_agent_usage("inst", cfg, trigger(),
-                                              result={"model": "claude-sonnet-5-5", "run_id": "r1",
-                                                      "usage": {"input_tokens": 900, "output_tokens": 120}}))
-    asyncio.run(server._log_draft_agent_usage("inst", {}, trigger(), error="agent down"))
-    (ok_args, ok_kw), (fail_args, fail_kw) = rows
-    assert ok_args[1] == "discord-draft-r1" and ok_args[5] is True and ok_args[9:11] == (900, 120)
-    assert (ok_kw["key_source"], ok_kw["key_id"], ok_kw["task"], ok_kw["ref"]) == \
-        ("discord", ku.key_id(DISCORD_KEY), "discord_draft", "#support")
-    assert fail_args[5] is False and fail_kw["key_source"] == "agent_own"
-    assert server._draft_agent_errors["inst"]["error"] == "agent down"
-    assert DISCORD_KEY not in str(rows)
