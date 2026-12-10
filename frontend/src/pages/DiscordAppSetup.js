@@ -1,97 +1,53 @@
 import { useState, useEffect } from "react";
-import api from "../utils/api";
+import api from "@/utils/api";
 import { toast } from "sonner";
 import {
-  Settings, CheckCircle, AlertCircle, Eye, EyeOff, Save, Trash2,
-  ExternalLink, Copy, Clock, AlertTriangle, BookOpen, Server,
+  Settings, Eye, EyeOff, Trash2, ExternalLink, Copy, Clock, AlertTriangle, BookOpen, Server, SlidersHorizontal,
+  Hash, KeyRound, Link2, Bot, RotateCcw,
 } from "lucide-react";
-import { colors, fonts, T, onFocus, onBlur } from "../theme";
+import { colors, fonts, T, onFocus, onBlur } from "@/theme";
+import { PAGE_COLUMN, S, Row, Pill, PageHeader, TabBar, SummaryItem, SummaryDivider, SummaryBar, OutlineButton, noteStyle } from "@/components/SettingsUI";
 
-function CredentialField({ label, value, onChange, placeholder, isSecret, testId, hint }) {
+const TABS = [
+  { id: "credentials", label: "Credentials", icon: KeyRound },
+  { id: "guide", label: "Setup guide", icon: BookOpen },
+  { id: "reset", label: "Reset", icon: RotateCcw },
+];
+
+const CREDENTIALS = [
+  { field: "client_id", label: "Client ID", icon: Hash, testId: "setup-client-id",
+    hint: "Developer Portal → your app → General Information.", placeholder: "Your Discord application's Client ID" },
+  { field: "client_secret", label: "Client secret", icon: KeyRound, testId: "setup-client-secret", secret: true,
+    hint: "Developer Portal → your app → OAuth2 → Reset Secret.", placeholder: "Paste a new client secret" },
+  { field: "redirect_uri", label: "Redirect URI", icon: Link2, testId: "setup-redirect-uri",
+    hint: "Must match Developer Portal → OAuth2 → Redirects exactly." },
+  { field: "bot_token", label: "Bot token", icon: Bot, testId: "setup-bot-token", secret: true,
+    hint: "Developer Portal → your app → Bot → Reset Token.", placeholder: "Paste a new bot token" },
+];
+
+// Numbered circles used as the row icons in the setup guide.
+const STEP_ICONS = [1, 2, 3, 4, 5, 6, 7].map((n) => function StepIcon({ style }) {
+  return (
+    <span style={{ ...style, width: "26px", height: "26px", borderRadius: "50%", display: "inline-flex", alignItems: "center", justifyContent: "center",
+      border: `1.5px solid ${colors.brand.light}`, color: colors.brand.light, fontFamily: fonts.mono, fontSize: "13px", fontWeight: 600 }}>{n}</span>
+  );
+});
+
+const stepText = { fontFamily: fonts.body, fontSize: "15px", color: colors.text.secondary, lineHeight: 1.6, margin: 0 };
+
+function CredentialField({ label, value, onChange, placeholder, isSecret, testId }) {
   const [show, setShow] = useState(false);
   return (
-    <div style={{ marginBottom: "14px" }}>
-      <label style={T.label}>{label}</label>
-      <div style={{ position: "relative" }}>
-        <input
-          type={isSecret && !show ? "password" : "text"}
-          value={value}
-          onChange={(e) => onChange(e.target.value)}
-          placeholder={placeholder}
-          data-testid={testId}
-          style={{ ...T.input, paddingRight: isSecret ? "40px" : undefined }}
-          onFocus={onFocus}
-          onBlur={onBlur}
-        />
-        {isSecret && (
-          <button
-            onClick={() => setShow(!show)}
-            type="button"
-            style={{
-              position: "absolute", right: "10px", top: "50%", transform: "translateY(-50%)",
-              background: "none", border: "none", cursor: "pointer", color: colors.text.muted, padding: "4px",
-            }}
-          >
-            {show ? <EyeOff size={14} /> : <Eye size={14} />}
-          </button>
-        )}
-      </div>
-      {hint && <p style={T.hint}>{hint}</p>}
-    </div>
-  );
-}
-
-function StepCard({ step, title, children }) {
-  return (
-    <div style={{ display: "flex", gap: "14px", marginBottom: "18px" }}>
-      <div
-        style={{
-          flexShrink: 0,
-          width: "28px", height: "28px",
-          borderRadius: "50%",
-          backgroundColor: "rgba(96,165,250,0.12)",
-          border: `1px solid ${colors.brand.light}`,
-          display: "flex", alignItems: "center", justifyContent: "center",
-          fontFamily: fonts.mono, fontSize: "11px", fontWeight: "600",
-          color: colors.brand.light,
-        }}
-      >
-        {step}
-      </div>
-      <div style={{ flex: 1 }}>
-        <p style={{ fontFamily: fonts.heading, fontSize: "13px", fontWeight: "600", color: colors.text.primary, margin: "0 0 6px" }}>
-          {title}
-        </p>
-        <div style={{ fontFamily: fonts.body, fontSize: "12px", color: colors.text.secondary, lineHeight: "1.6" }}>
-          {children}
-        </div>
-      </div>
-    </div>
-  );
-}
-
-function StatusBadge({ ok, label, display }) {
-  return (
-    <div
-      style={{
-        display: "flex", alignItems: "center", gap: "8px",
-        padding: "10px 14px",
-        backgroundColor: ok ? "rgba(52,211,153,0.04)" : "rgba(244,63,94,0.04)",
-        border: `1px solid ${ok ? "rgba(52,211,153,0.2)" : "rgba(244,63,94,0.2)"}`,
-        borderRadius: "10px",
-      }}
-    >
-      {ok ? <CheckCircle size={14} color={colors.brand.success} /> : <AlertCircle size={14} color={colors.brand.error} />}
-      <span style={{ fontFamily: fonts.body, fontSize: "12px", color: colors.text.secondary }}>{label}</span>
-      {ok && display && (
-        <span style={{ fontFamily: fonts.mono, fontSize: "11px", color: colors.text.muted, marginLeft: "auto" }}>
-          {display}
-        </span>
-      )}
-      {!ok && (
-        <span style={{ fontFamily: fonts.body, fontSize: "11px", color: colors.brand.error, marginLeft: "auto" }}>
-          Not set
-        </span>
+    <div style={{ position: "relative" }}>
+      <input type={isSecret && !show ? "password" : "text"} value={value} onChange={(e) => onChange(e.target.value)}
+        placeholder={placeholder} data-testid={testId} aria-label={label} autoComplete="off"
+        style={{ ...T.input, fontSize: "15px", padding: "12px 16px", paddingRight: isSecret ? "44px" : "16px" }} onFocus={onFocus} onBlur={onBlur} />
+      {isSecret && (
+        <button onClick={() => setShow(!show)} type="button" aria-label={show ? "Hide" : "Show"}
+          style={{ position: "absolute", right: "12px", top: "50%", transform: "translateY(-50%)", background: "none", border: "none",
+            cursor: "pointer", color: colors.text.muted, padding: "4px" }}>
+          {show ? <EyeOff size={16} /> : <Eye size={16} />}
+        </button>
       )}
     </div>
   );
@@ -106,6 +62,7 @@ export default function DiscordAppSetup() {
   const [loadingConnections, setLoadingConnections] = useState(false);
   const [clearConnections, setClearConnections] = useState(false);
   const [clearing, setClearing] = useState(false);
+  const [tab, setTab] = useState("credentials");
 
   const suggestedRedirect = `${window.location.origin}/api/discord/callback`;
 
@@ -189,308 +146,116 @@ export default function DiscordAppSetup() {
     ? new Date(existing.updated_at).toLocaleString()
     : "Never";
 
+  const missing = ["has_client_id", "has_client_secret", "has_redirect_uri", "has_bot_token"].filter((f) => !existing?.[f]).length;
+  const canClear = existing?.has_client_id || existing?.has_bot_token;
+
   return (
-    <div style={T.page} data-testid="discord-app-setup-page">
-      <p style={T.overline}>Platform Settings</p>
-      <h1 style={T.h1}>Discord App Setup</h1>
-      <p style={{ ...T.subtitle, marginBottom: "32px", maxWidth: "720px" }}>
-        Configure the global Discord application that powers every bot instance on this platform. You only need to do this once.
-      </p>
+    <div style={{ ...T.page, padding: "32px 40px" }} data-testid="discord-app-setup-page">
+     <div style={PAGE_COLUMN}>
+      <PageHeader icon={<SlidersHorizontal size={40} color={colors.brand.lighter} />} title="Discord App Setup"
+        subtitle="The one Discord application that powers every bot instance on this platform."
+        onSave={handleSave} saving={saving} saveTestId="setup-save-btn" />
 
-      <div style={{ display: "grid", gridTemplateColumns: "1.2fr 1fr", gap: "24px" }}>
-        {/* LEFT: Current Config + Update Form + Danger Zone */}
-        <div>
-          {/* Current Configuration */}
-          <div style={{ ...T.card, marginBottom: "20px", borderColor: allConfigured ? "rgba(52,211,153,0.25)" : colors.border.default }}>
-            <div style={{ display: "flex", alignItems: "center", gap: "10px", marginBottom: "20px" }}>
-              <div
-                style={{
-                  width: "36px", height: "36px", borderRadius: "10px",
-                  backgroundColor: allConfigured ? "rgba(52,211,153,0.1)" : "rgba(96,165,250,0.1)",
-                  display: "flex", alignItems: "center", justifyContent: "center",
-                }}
-              >
-                <Settings size={18} color={allConfigured ? colors.brand.success : colors.brand.light} />
-              </div>
-              <div style={{ flex: 1 }}>
-                <p style={{ fontFamily: fonts.heading, fontSize: "15px", fontWeight: "600", color: colors.text.primary, margin: 0 }}>
-                  Current Configuration
-                </p>
-                <p style={{ fontFamily: fonts.body, fontSize: "11px", color: allConfigured ? colors.brand.success : colors.text.secondary, margin: "2px 0 0" }}>
-                  {allConfigured ? "All credentials configured" : "Some credentials are missing"}
-                </p>
-              </div>
-              <div style={{ display: "flex", alignItems: "center", gap: "4px", color: colors.text.muted, fontFamily: fonts.mono, fontSize: "10px" }}>
-                <Clock size={11} /> {updatedDisplay}
-              </div>
-            </div>
+      <SummaryBar testId="discord-app-summary">
+        <SummaryItem icon={<Settings size={24} color={colors.brand.lighter} />} label="Discord app"
+          value={!existing ? <Pill tone="off">Checking…</Pill> : allConfigured ? <Pill tone="ok">All credentials set</Pill>
+            : <Pill tone="bad">{missing} of 4 missing</Pill>} />
+        <SummaryDivider />
+        <div style={{ flex: 1, minWidth: 0 }}>
+          <SummaryItem icon={<Clock size={24} color={colors.text.primary} />} label="Last updated" value={updatedDisplay} />
+        </div>
+        <OutlineButton icon={ExternalLink} onClick={() => window.open("https://discord.com/developers/applications", "_blank", "noopener")}
+          testId="open-dev-portal-link">Developer Portal</OutlineButton>
+      </SummaryBar>
 
-            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "8px" }}>
-              <StatusBadge ok={existing?.has_client_id} label="Client ID" display={existing?.client_id} />
-              <StatusBadge ok={existing?.has_client_secret} label="Client Secret" display={existing?.client_secret} />
-              <StatusBadge ok={existing?.has_redirect_uri} label="Redirect URI" display={existing?.redirect_uri} />
-              <StatusBadge ok={existing?.has_bot_token} label="Bot Token" display={existing?.bot_token} />
-            </div>
+      <TabBar label="Discord App Setup" tabs={TABS} value={tab} onChange={setTab} testPrefix="app-setup-tab" />
+
+      {tab === "credentials" && (
+        <div style={{ marginTop: "30px" }}>
+          <div style={{ ...S.card, padding: "6px 28px" }} data-testid="setup-credentials">
+            {CREDENTIALS.map((c, i) => (
+              <Row key={c.field} first={i === 0} icon={c.icon} title={c.label} desc={c.hint} testId={`setup-row-${c.field}`}>
+                <div style={{ display: "flex", alignItems: "center", gap: "12px", flexWrap: "wrap", marginBottom: "10px" }}>
+                  {existing?.[`has_${c.field}`] ? <Pill tone="ok">Set</Pill> : <Pill tone="bad">Not set</Pill>}
+                  {existing?.[`has_${c.field}`] && existing?.[c.field] && (
+                    <code style={{ fontFamily: fonts.mono, fontSize: "13px", color: colors.text.secondary, overflowWrap: "anywhere" }}>{existing[c.field]}</code>
+                  )}
+                </div>
+                <CredentialField value={creds[c.field]} onChange={(v) => setCreds((p) => ({ ...p, [c.field]: v }))}
+                  placeholder={c.field === "redirect_uri" ? (existing?.redirect_uri || suggestedRedirect) : c.placeholder}
+                  isSecret={c.secret} testId={c.testId} label={c.label} />
+              </Row>
+            ))}
+          </div>
+          <p style={noteStyle}>Paste values from the Discord Developer Portal, then select Save changes. Leave a field blank to keep its current value. The bot restarts with the new values.</p>
+        </div>
+      )}
+
+      {tab === "guide" && (
+        <div style={{ marginTop: "30px" }}>
+          <div style={{ ...S.card, padding: "6px 28px" }} data-testid="setup-guide">
+            <Row first icon={STEP_ICONS[0]} title="Create the application" desc="One-time setup for the global Discord app.">
+              <p style={stepText}>On the Developer Portal, select <b>New Application</b>, name it (for example "BridgeBot") and accept the terms.</p>
+            </Row>
+            <Row icon={STEP_ICONS[1]} title="Set app branding" desc="What people see on the invite screen.">
+              <p style={stepText}>Under <b>General Information</b>, upload an icon and add a short description.</p>
+            </Row>
+            <Row icon={STEP_ICONS[2]} title="Create the bot user" desc="Bot tab.">
+              <p style={stepText}>Select <b>Reset Token</b> and copy it. Turn on all three Privileged Gateway Intents: <b>Presence</b>,
+                <b> Server Members</b> and <b>Message Content</b>, then save.</p>
+            </Row>
+            <Row icon={STEP_ICONS[3]} title="Copy the OAuth2 credentials" desc="OAuth2 tab.">
+              <p style={stepText}>Copy the <b>Client ID</b>, then select <b>Reset Secret</b> and copy the secret.</p>
+            </Row>
+            <Row icon={STEP_ICONS[4]} title="Add the redirect URI" desc="OAuth2 → Redirects → Add Redirect.">
+              <div style={{ display: "flex", alignItems: "center", gap: "10px", padding: "10px 14px", backgroundColor: colors.bg.base,
+                border: `1px solid ${colors.border.subtle}`, borderRadius: "10px" }}>
+                <code style={{ flex: 1, fontFamily: fonts.mono, fontSize: "14px", color: colors.text.primary, wordBreak: "break-all" }}>{suggestedRedirect}</code>
+                <button onClick={copyRedirect} data-testid="copy-redirect-btn" type="button" style={T.btnGhost}><Copy size={12} /> Copy</button>
+              </div>
+              <p style={{ ...noteStyle, margin: "8px 0 0" }}>It must match exactly, including <code>https://</code> and with no trailing slash.</p>
+            </Row>
+            <Row icon={STEP_ICONS[5]} title="Paste the credentials here" desc="Credentials tab.">
+              <p style={stepText}>Paste the four values on the <b>Credentials</b> tab and select <b>Save changes</b>.{" "}
+                <button type="button" onClick={() => setTab("credentials")} style={{ ...T.btnGhost, display: "inline-flex", marginLeft: "6px" }}>Open Credentials</button></p>
+            </Row>
+            <Row icon={STEP_ICONS[6]} title="Invite the bot" desc="Per workspace.">
+              <p style={stepText}>Switch to the workspace in the sidebar, open <b>Discord Settings → Connection &amp; setup</b> and select <b>Invite Bot to Server</b>.</p>
+            </Row>
           </div>
 
-          {/* Update Form */}
-          <div style={{ ...T.card, marginBottom: "20px" }}>
-            <p style={{ fontFamily: fonts.heading, fontSize: "15px", fontWeight: "600", color: colors.text.primary, margin: "0 0 4px" }}>
-              Update Credentials
-            </p>
-            <p style={{ fontFamily: fonts.body, fontSize: "12px", color: colors.text.secondary, margin: "0 0 18px" }}>
-              Paste values from your Discord Developer Portal. Leave blank to keep existing values.
-            </p>
-
-            <CredentialField
-              label="Client ID"
-              value={creds.client_id}
-              onChange={(v) => setCreds((p) => ({ ...p, client_id: v }))}
-              placeholder={existing?.client_id || "Your Discord Application Client ID"}
-              testId="setup-client-id"
-              hint="Developer Portal → Your App → General Information"
-            />
-            <CredentialField
-              label="Client Secret"
-              value={creds.client_secret}
-              onChange={(v) => setCreds((p) => ({ ...p, client_secret: v }))}
-              placeholder={existing?.has_client_secret ? "Current: " + existing.client_secret : "Your Discord Application Client Secret"}
-              isSecret
-              testId="setup-client-secret"
-              hint="Developer Portal → Your App → OAuth2 → Reset Secret"
-            />
-            <CredentialField
-              label="Redirect URI"
-              value={creds.redirect_uri}
-              onChange={(v) => setCreds((p) => ({ ...p, redirect_uri: v }))}
-              placeholder={existing?.redirect_uri || suggestedRedirect}
-              testId="setup-redirect-uri"
-              hint={`Must match exactly in Discord Developer Portal → OAuth2 → Redirects`}
-            />
-            <CredentialField
-              label="Bot Token"
-              value={creds.bot_token}
-              onChange={(v) => setCreds((p) => ({ ...p, bot_token: v }))}
-              placeholder={existing?.has_bot_token ? "Current: " + existing.bot_token : "Your Discord Bot Token"}
-              isSecret
-              testId="setup-bot-token"
-              hint="Developer Portal → Your App → Bot → Reset Token"
-            />
-
-            <button
-              onClick={handleSave}
-              disabled={saving}
-              data-testid="setup-save-btn"
-              style={{ ...T.btnPrimary, opacity: saving ? 0.6 : 1, marginTop: "4px" }}
-            >
-              <Save size={14} /> {saving ? "Saving..." : "Save Credentials"}
-            </button>
-          </div>
-
-          {/* Danger Zone */}
-          <div
-            style={{
-              ...T.card,
-              marginBottom: "20px",
-              borderColor: "rgba(244,63,94,0.3)",
-              backgroundColor: "rgba(244,63,94,0.02)",
-            }}
-          >
-            <div style={{ display: "flex", alignItems: "center", gap: "10px", marginBottom: "12px" }}>
-              <div
-                style={{
-                  width: "36px", height: "36px", borderRadius: "10px",
-                  backgroundColor: "rgba(244,63,94,0.1)",
-                  display: "flex", alignItems: "center", justifyContent: "center",
-                }}
-              >
-                <AlertTriangle size={18} color={colors.brand.error} />
-              </div>
-              <div>
-                <p style={{ fontFamily: fonts.heading, fontSize: "15px", fontWeight: "600", color: colors.text.primary, margin: 0 }}>
-                  Danger Zone
-                </p>
-                <p style={{ fontFamily: fonts.body, fontSize: "11px", color: colors.text.secondary, margin: "2px 0 0" }}>
-                  Clear all Discord App credentials
-                </p>
-              </div>
-            </div>
-            <p style={{ fontFamily: fonts.body, fontSize: "12px", color: colors.text.secondary, lineHeight: "1.6", margin: "0 0 16px" }}>
-              This removes the saved Client ID, Client Secret, Redirect URI, and Bot Token. The bot will go offline immediately.
-              You'll need to reconfigure the app (and possibly re-invite the bot to each Discord server) before instances can send replies again.
-            </p>
-            <button
-              onClick={openConfirm}
-              disabled={!existing?.has_client_id && !existing?.has_bot_token}
-              data-testid="setup-clear-btn"
-              style={{
-                padding: "10px 16px",
-                backgroundColor: "rgba(244,63,94,0.08)",
-                color: colors.brand.error,
-                border: `1px solid rgba(244,63,94,0.3)`,
-                borderRadius: "10px",
-                fontFamily: fonts.body, fontSize: "12px", fontWeight: "600",
-                cursor: (!existing?.has_client_id && !existing?.has_bot_token) ? "not-allowed" : "pointer",
-                opacity: (!existing?.has_client_id && !existing?.has_bot_token) ? 0.5 : 1,
-                display: "flex", alignItems: "center", gap: "6px",
-                transition: "all 0.2s",
-              }}
-            >
-              <Trash2 size={14} /> Clear All Discord App Settings
-            </button>
+          <div style={{ ...S.card, padding: "6px 28px", marginTop: "20px" }} data-testid="setup-mapping">
+            <Row first icon={Server} title="How the mapping works" desc="One app, one bot, many workspaces.">
+              <ul style={{ ...stepText, paddingLeft: "20px", lineHeight: 1.8 }}>
+                <li><b>One Discord app</b> gives a single bot identity (name, avatar, token).</li>
+                <li>The backend keeps <b>one connection</b> to Discord with that bot token.</li>
+                <li>Each <b>bot instance</b> is mapped to <b>one Discord server</b> by its <code>guild_id</code>.</li>
+                <li>Incoming messages are routed by <code>guild_id</code> to the instance, its knowledge base and persona.</li>
+              </ul>
+            </Row>
           </div>
         </div>
+      )}
 
-        {/* RIGHT: Setup Guide */}
-        <div>
-          <div style={{ ...T.card, marginBottom: "20px" }}>
-            <div style={{ display: "flex", alignItems: "center", gap: "10px", marginBottom: "20px" }}>
-              <div
-                style={{
-                  width: "36px", height: "36px", borderRadius: "10px",
-                  backgroundColor: "rgba(96,165,250,0.1)",
-                  display: "flex", alignItems: "center", justifyContent: "center",
-                }}
-              >
-                <BookOpen size={18} color={colors.brand.light} />
-              </div>
-              <div>
-                <p style={{ fontFamily: fonts.heading, fontSize: "15px", fontWeight: "600", color: colors.text.primary, margin: 0 }}>
-                  Developer Portal Setup Guide
-                </p>
-                <p style={{ fontFamily: fonts.body, fontSize: "11px", color: colors.text.secondary, margin: "2px 0 0" }}>
-                  One-time setup for the global Discord app
-                </p>
-              </div>
-            </div>
-
-            <a
-              href="https://discord.com/developers/applications"
-              target="_blank"
-              rel="noreferrer"
-              data-testid="open-dev-portal-link"
-              style={{
-                display: "flex", alignItems: "center", gap: "8px",
-                padding: "10px 14px", marginBottom: "20px",
-                backgroundColor: "rgba(88,101,242,0.1)",
-                border: `1px solid rgba(88,101,242,0.25)`,
-                borderRadius: "10px",
-                textDecoration: "none",
-                color: colors.brand.discord,
-                fontFamily: fonts.body, fontSize: "12px", fontWeight: "600",
-              }}
-            >
-              <ExternalLink size={14} /> Open Discord Developer Portal
-            </a>
-
-            <StepCard step="1" title="Create the Application">
-              On the Developer Portal, click <b>New Application</b>, name it (e.g. "BridgeBot"), and accept the terms.
-            </StepCard>
-
-            <StepCard step="2" title="Set App Branding">
-              Under <b>General Information</b>, upload an icon and add a short description. This is what users see on the
-              invite screen.
-            </StepCard>
-
-            <StepCard step="3" title="Create the Bot User">
-              Open the <b>Bot</b> tab → click <b>Reset Token</b> and copy it. Enable all three Privileged Gateway Intents:
-              <b> Presence</b>, <b>Server Members</b>, <b>Message Content</b>. Save changes.
-            </StepCard>
-
-            <StepCard step="4" title="Copy OAuth2 Credentials">
-              Open the <b>OAuth2</b> tab → copy <b>Client ID</b>, then click <b>Reset Secret</b> and copy it. You'll paste both
-              in the form on the left.
-            </StepCard>
-
-            <StepCard step="5" title="Add Redirect URI">
-              In <b>OAuth2 → Redirects</b>, click <b>Add Redirect</b> and paste:
-              <div
-                style={{
-                  marginTop: "8px",
-                  display: "flex", alignItems: "center", gap: "8px",
-                  padding: "8px 10px",
-                  backgroundColor: colors.bg.base,
-                  border: `1px solid ${colors.border.subtle}`,
-                  borderRadius: "8px",
-                }}
-              >
-                <code style={{ flex: 1, fontFamily: fonts.mono, fontSize: "11px", color: colors.text.primary, wordBreak: "break-all" }}>
-                  {suggestedRedirect}
-                </code>
-                <button
-                  onClick={copyRedirect}
-                  data-testid="copy-redirect-btn"
-                  type="button"
-                  style={{
-                    background: "none", border: `1px solid ${colors.border.default}`,
-                    color: colors.text.secondary, padding: "4px 8px",
-                    borderRadius: "6px", cursor: "pointer",
-                    display: "flex", alignItems: "center", gap: "4px",
-                    fontFamily: fonts.body, fontSize: "10px",
-                  }}
-                >
-                  <Copy size={11} /> Copy
-                </button>
-              </div>
-              <p style={{ marginTop: "6px", marginBottom: 0, fontSize: "11px", color: colors.text.muted }}>
-                Must match exactly — including <code>https://</code>, no trailing slash.
+      {tab === "reset" && (
+        <div style={{ marginTop: "30px" }}>
+          <div style={{ ...S.card, padding: "6px 28px", borderColor: "rgba(244,63,94,0.35)" }} data-testid="setup-danger">
+            <Row first icon={AlertTriangle} title="Clear all Discord app settings" desc="The bot goes offline immediately.">
+              <p style={{ ...stepText, marginBottom: "16px" }}>
+                Removes the saved Client ID, Client Secret, Redirect URI and Bot Token. You'll need to set the app up again (and possibly
+                re-invite the bot to each Discord server) before instances can reply again.
               </p>
-            </StepCard>
-
-            <StepCard step="6" title="Paste Credentials Here">
-              Paste the four values into the <b>Update Credentials</b> form on the left and click <b>Save</b>.
-            </StepCard>
-
-            <StepCard step="7" title="Invite the Bot">
-              Go to <b>Discord → Discord Bot</b> in the sidebar, switch to the instance you want, and click
-              <b> Invite Bot to Server</b>.
-            </StepCard>
-          </div>
-
-          {/* How Mappings Work */}
-          <div style={{ ...T.card }}>
-            <div style={{ display: "flex", alignItems: "center", gap: "10px", marginBottom: "16px" }}>
-              <div
-                style={{
-                  width: "36px", height: "36px", borderRadius: "10px",
-                  backgroundColor: "rgba(96,165,250,0.1)",
-                  display: "flex", alignItems: "center", justifyContent: "center",
-                }}
-              >
-                <Server size={18} color={colors.brand.light} />
-              </div>
-              <p style={{ fontFamily: fonts.heading, fontSize: "15px", fontWeight: "600", color: colors.text.primary, margin: 0 }}>
-                How the mapping works
-              </p>
-            </div>
-            <ul style={{ margin: 0, paddingLeft: "18px", fontFamily: fonts.body, fontSize: "12px", color: colors.text.secondary, lineHeight: "1.8" }}>
-              <li><b>1 Discord App</b> → produces a single bot identity (name, avatar, token).</li>
-              <li>The backend uses <b>one WebSocket</b> to Discord with that bot token.</li>
-              <li>Each <b>bot instance</b> is mapped to <b>1 Discord server</b> via its <code>guild_id</code>.</li>
-              <li>Incoming messages are routed by <code>guild_id</code> → instance → its knowledge base and persona.</li>
-            </ul>
-            <a
-              href="/docs#architecture"
-              target="_blank"
-              rel="noreferrer"
-              data-testid="open-architecture-docs"
-              style={{
-                display: "inline-flex", alignItems: "center", gap: "6px",
-                marginTop: "14px",
-                padding: "8px 12px",
-                backgroundColor: "rgba(96,165,250,0.06)",
-                border: `1px solid rgba(96,165,250,0.2)`,
-                borderRadius: "8px",
-                textDecoration: "none",
-                color: colors.brand.light,
-                fontFamily: fonts.body, fontSize: "12px", fontWeight: "600",
-              }}
-            >
-              <ExternalLink size={12} /> View full Architecture & Flow diagrams
-            </a>
+              <button onClick={openConfirm} disabled={!canClear} data-testid="setup-clear-btn"
+                style={{ padding: "12px 20px", backgroundColor: "rgba(244,63,94,0.08)", color: colors.brand.error, border: "1px solid rgba(244,63,94,0.35)",
+                  borderRadius: "10px", fontFamily: fonts.body, fontSize: "15px", fontWeight: 600, display: "flex", alignItems: "center", gap: "8px",
+                  cursor: canClear ? "pointer" : "not-allowed", opacity: canClear ? 1 : 0.5 }}>
+                <Trash2 size={16} /> Clear all Discord app settings
+              </button>
+            </Row>
           </div>
         </div>
-      </div>
+      )}
+     </div>
 
       {/* Confirm dialog */}
       {showConfirm && (
