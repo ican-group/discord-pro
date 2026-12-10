@@ -53,10 +53,13 @@ export function RadioCard({ active, label, desc, onClick, testId }) {
 }
 
 // One row of the Bot behavior card: icon, title and description, and its control.
-export function Row({ icon: Icon, title, desc, children, aside, first = false, testId }) {
+// stacked: the title and description above the controls (for narrow cards). inline: a small control
+// (a switch) at the far right of the title.
+export function Row({ icon: Icon, title, desc, children, aside, first = false, testId, stacked = false, inline = false }) {
+  const layout = inline ? { display: "flex", alignItems: "flex-start", gap: "16px", justifyContent: "space-between" } : undefined;
   return (
     <div data-testid={testId} style={{ padding: "22px 0", borderTop: first ? "none" : `1px solid ${colors.border.subtle}` }}>
-      <div className="grid items-start gap-4 min-[1000px]:grid-cols-[minmax(0,3fr)_minmax(0,8fr)]">
+      <div style={layout} className={inline ? undefined : stacked ? "grid items-start gap-4" : "grid items-start gap-4 min-[1000px]:grid-cols-[minmax(0,3fr)_minmax(0,8fr)]"}>
         <div style={{ display: "flex", gap: "16px", alignItems: "flex-start" }}>
           <Icon size={26} color={colors.text.primary} style={{ flexShrink: 0, marginTop: "2px" }} />
           <div>
@@ -64,7 +67,7 @@ export function Row({ icon: Icon, title, desc, children, aside, first = false, t
             {desc && <p style={S.rowDesc}>{desc}</p>}
           </div>
         </div>
-        <div style={{ minWidth: 0 }}>{children}</div>
+        <div style={{ minWidth: 0, flexShrink: inline ? 0 : undefined }}>{children}</div>
       </div>
       {aside}
     </div>
