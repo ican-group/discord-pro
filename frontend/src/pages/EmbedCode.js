@@ -1,8 +1,10 @@
 import { useState, useEffect, useCallback, useRef } from "react";
 import { useAuth } from "../context/AuthContext";
 import { toast } from "sonner";
-import { Copy, Check, Code2, Globe, Monitor, Paintbrush, MessageCircle, Layout, Maximize, ChevronDown, ExternalLink, Link2, RefreshCw, MessageSquareText, ToggleLeft, ToggleRight } from "lucide-react";
+import { Copy, Check, Code2, Globe, Monitor, MessageCircle, Layout, Maximize, ChevronDown, ExternalLink, Link2, RefreshCw, MessageSquareText, Palette, Maximize2, FileCode } from "lucide-react";
 import { colors, fonts, T, onFocus, onBlur } from "../theme";
+import { TAB_SCALE, PAGE_COLUMN, S, Row, Pill, Toggle, Expandable, PageHeader, TabBar, SummaryItem, SummaryDivider, SummaryBar, OutlineButton,
+  textareaStyle, noteStyle } from "../components/SettingsUI";
 import api from "../utils/api";
 
 // Embed Code page (spec 016), ported from BridgeBot 5509ca6/1b8e0a3 (last at aa55976^).
@@ -70,19 +72,19 @@ function ThemeColorInput({ label, value, onChange, placeholder }) {
   return (
     <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
       <div style={{
-        width: "20px", height: "20px", borderRadius: "6px", flexShrink: 0,
+        width: "28px", height: "28px", borderRadius: "8px", flexShrink: 0,
         border: `1px solid ${colors.border.default}`,
         backgroundColor: value || placeholder || "#333",
       }} />
       <div style={{ flex: 1 }}>
-        <label style={{ fontFamily: fonts.mono, fontSize: "10px", color: colors.text.muted, textTransform: "uppercase", letterSpacing: "0.05em", display: "block", marginBottom: "2px" }}>
+        <label style={{ fontFamily: fonts.mono, fontSize: "11px", color: colors.text.muted, textTransform: "uppercase", letterSpacing: "0.05em", display: "block", marginBottom: "3px" }}>
           {label}
         </label>
         <input
           value={value} onChange={e => onChange(e.target.value)}
           placeholder={placeholder || "inherit"}
           style={{
-            width: "100%", padding: "4px 8px", borderRadius: "6px", fontSize: "11px",
+            width: "100%", padding: "7px 10px", borderRadius: "8px", fontSize: "13px",
             fontFamily: fonts.mono, backgroundColor: colors.bg.base,
             border: `1px solid ${colors.border.faint}`, color: colors.text.primary,
             outline: "none", boxSizing: "border-box",
@@ -102,6 +104,7 @@ export default function EmbedCode() {
   const [savedCssUrl, setSavedCssUrl] = useState("");
   const [saving, setSaving] = useState(false);
   const [showAdvanced, setShowAdvanced] = useState(false);
+  const [showCss, setShowCss] = useState(false);
   const [theme, setTheme] = useState({ ...DEFAULT_THEME });
   const [previewKey, setPreviewKey] = useState(0);
   const [previewStylesheet, setPreviewStylesheet] = useState(null);
@@ -281,149 +284,64 @@ export default function EmbedCode() {
 
   const snippets = getSnippets();
 
-  const tabStyle = (isActive) => ({
-    padding: "10px 16px",
-    background: isActive ? "rgba(59,130,246,0.12)" : "transparent",
-    border: `1px solid ${isActive ? "rgba(59,130,246,0.3)" : colors.border.subtle}`,
-    borderRadius: "10px", cursor: "pointer", transition: "all 0.2s ease",
-    display: "flex", alignItems: "center", gap: "10px", flex: 1, minWidth: 0,
-  });
+  const method = METHOD_TABS.find(t => t.id === activeMethod) || METHOD_TABS[0];
+  const onOff = (on, testId) => <Pill tone={on ? "ok" : "off"} testId={testId}>{on ? "On" : "Off"}</Pill>;
 
   return (
-    <div style={T.page} data-testid="embed-code-page">
-      <p style={T.overline}>Integration</p>
-      <h1 style={T.h1}>Embed Your Chatbot</h1>
+    <div style={{ ...T.page, padding: "32px 40px" }} data-testid="embed-code-page">
+     <div style={PAGE_COLUMN}>
+      <PageHeader icon={<Code2 size={40} color={colors.brand.lighter} />} title="Embed Code"
+        subtitle="Add the chat widget to your website: pick a style, match your colours, then copy the code."
+        onSave={saveEmbedConfig} saving={saving} saveTestId="save-behavior-btn" />
 
-      {/* Method Selector */}
-      <div data-testid="method-tabs" style={{ display: "flex", gap: "12px", marginBottom: "24px", maxWidth: "1100px" }}>
-        {METHOD_TABS.map(tab => {
-          const Icon = tab.icon;
-          const isActive = activeMethod === tab.id;
-          return (
-            <button key={tab.id} onClick={() => setActiveMethod(tab.id)}
-              data-testid={`method-tab-${tab.id}`} style={tabStyle(isActive)}>
-              <div style={{
-                width: "32px", height: "32px", borderRadius: "8px",
-                background: isActive ? "rgba(59,130,246,0.2)" : colors.bg.panel,
-                display: "flex", alignItems: "center", justifyContent: "center", flexShrink: 0,
-              }}>
-                <Icon size={15} color={isActive ? colors.brand.blue : colors.text.secondary} />
-              </div>
-              <div style={{ textAlign: "left", minWidth: 0 }}>
-                <p style={{ fontFamily: fonts.heading, fontSize: "13px", fontWeight: "600", color: isActive ? colors.text.primary : colors.text.secondary, margin: 0 }}>{tab.label}</p>
-                <p style={{ fontFamily: fonts.body, fontSize: "11px", color: colors.text.muted, margin: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{tab.desc}</p>
-              </div>
-            </button>
-          );
-        })}
-      </div>
+      <SummaryBar testId="embed-summary">
+        <SummaryItem icon={<method.icon size={24} color={colors.brand.lighter} />} label="Widget style" value={method.label} />
+        <SummaryDivider />
+        <SummaryItem icon={<MessageSquareText size={24} color={colors.text.primary} />} label="Welcome message"
+          value={onOff(Boolean(savedWelcomeMessage), "welcome-pill")} />
+        <SummaryDivider />
+        <SummaryItem icon={<Maximize2 size={22} color={colors.text.primary} />} label="Expand on load"
+          value={onOff(savedDefaultOpen, "expand-pill")} />
+        <SummaryDivider />
+        <div style={{ flex: 1, minWidth: 0 }}>
+          <SummaryItem icon={<FileCode size={22} color={colors.text.primary} />} label="Custom stylesheet"
+            value={<Pill tone={savedCssUrl ? "ok" : "off"} testId="stylesheet-pill">{savedCssUrl ? "Active" : "None"}</Pill>} />
+        </div>
+        <OutlineButton icon={ExternalLink} onClick={() => window.open(chatUrl, "_blank", "noopener")} testId="open-chat-page-btn">Open chat page</OutlineButton>
+      </SummaryBar>
 
-      <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 420px) minmax(0, 1fr)", gap: "24px", maxWidth: "1100px" }}>
-        {/* Left Column */}
-        <div>
-          {/* Widget Behavior */}
-          <div style={{ ...T.card, marginBottom: "20px" }} data-testid="widget-behavior-card">
-            <div style={{ display: "flex", alignItems: "center", gap: "10px", marginBottom: "6px" }}>
-              <MessageSquareText size={16} color={colors.brand.cyan} />
-              <p style={T.sectionTitle}>Widget Behavior</p>
-            </div>
-            <p style={T.sectionSub}>
-              Set a welcome message and control how the popup loads for visitors.
-            </p>
+      <TabBar label="Widget style" tabs={METHOD_TABS} value={activeMethod} onChange={setActiveMethod} testPrefix="method-tab" />
+      <p style={{ ...noteStyle, margin: "12px 0 0" }} data-testid="method-tabs">{method.desc}.</p>
 
-            {/* Default Open Toggle */}
-            <div style={{
-              display: "flex", alignItems: "center", justifyContent: "space-between",
-              padding: "10px 14px", backgroundColor: colors.bg.base, border: `1px solid ${colors.border.subtle}`,
-              borderRadius: "10px", marginBottom: "14px", marginTop: "12px",
-            }}>
-              <div>
-                <p style={{ fontFamily: fonts.heading, fontSize: "12px", fontWeight: "600", color: colors.text.primary, margin: 0 }}>
-                  Expand on Load
-                </p>
-                <p style={{ fontFamily: fonts.body, fontSize: "11px", color: colors.text.muted, margin: "2px 0 0" }}>
-                  Popup opens automatically when the page loads
-                </p>
-              </div>
-              <button
-                onClick={() => setDefaultOpen(o => !o)}
-                data-testid="default-open-toggle"
-                style={{
-                  background: "none", border: "none", cursor: "pointer", padding: "4px",
-                  color: defaultOpen ? colors.brand.success : colors.text.muted,
-                  transition: "color 0.15s",
-                }}
-              >
-                {defaultOpen ? <ToggleRight size={28} /> : <ToggleLeft size={28} />}
-              </button>
-            </div>
-
-            {/* Welcome Message */}
-            <label style={T.label}>Welcome Message</label>
-            <textarea
-              value={welcomeMessage}
-              onChange={e => setWelcomeMessage(e.target.value)}
-              placeholder="Hello! 👋 Welcome! I'm your assistant. How can I help you today?"
-              rows={5}
-              data-testid="welcome-message-input"
-              style={{
-                ...T.input, minHeight: "100px", resize: "vertical", lineHeight: "1.5",
-                fontFamily: fonts.body, fontSize: "12px",
-              }}
-              onFocus={onFocus} onBlur={onBlur}
-            />
-            <p style={{ ...T.hint, marginTop: "4px" }}>
-              This message appears as the first bot message when the widget loads. Plain text. Leave blank for no greeting.
-            </p>
-
-            {/* Save button */}
-            <button onClick={saveEmbedConfig} disabled={saving} data-testid="save-behavior-btn"
-              style={{
-                ...T.btnPrimary, padding: "8px 16px", fontSize: "12px", marginTop: "10px",
-                opacity: saving ? 0.6 : 1, width: "100%",
-              }}>
-              {saving ? "Saving..." : "Save Configuration"}
-            </button>
-            {savedWelcomeMessage && (
-              <p style={{ ...T.hint, color: colors.brand.success, marginTop: "6px" }}>
-                Welcome message active ({savedWelcomeMessage.length} chars)
-              </p>
-            )}
-          </div>
-
-          {/* Theme Configurator */}
-          <div style={{ ...T.card, marginBottom: "20px" }} data-testid="theme-configurator">
-            <div style={{ display: "flex", alignItems: "center", gap: "10px", marginBottom: "6px" }}>
-              <Paintbrush size={16} color={colors.brand.cyan} />
-              <p style={T.sectionTitle}>Theme Configurator</p>
-            </div>
-            <p style={T.sectionSub}>
-              Customize the widget colors to match your site. Changes update the embed code and live preview instantly.
-            </p>
-
-            {/* Presets */}
-            <div style={{ display: "flex", gap: "6px", flexWrap: "wrap", marginBottom: "16px", marginTop: "12px" }}>
+      <div className="grid items-start gap-5 min-[1100px]:grid-cols-[minmax(0,7fr)_minmax(0,5fr)]" style={{ marginTop: 20 }}>
+        {/* Behaviour and theme */}
+        <div style={{ ...S.card, padding: "6px 28px", minWidth: 0 }}>
+          <Row first inline icon={Maximize2} title="Expand on load" desc="The popup opens by itself when the page loads." testId="widget-behavior-card">
+            <Toggle on={defaultOpen} onChange={setDefaultOpen} label="Expand on load" testId="default-open-toggle" />
+          </Row>
+          <Row stacked icon={MessageSquareText} title="Welcome message" desc="The first bot message when the widget loads. Plain text; leave blank for none.">
+            <textarea value={welcomeMessage} onChange={e => setWelcomeMessage(e.target.value)}
+              placeholder="Hello! 👋 Welcome! I'm your assistant. How can I help you today?" rows={4}
+              data-testid="welcome-message-input" style={{ ...textareaStyle, minHeight: "100px" }} onFocus={onFocus} onBlur={onBlur} />
+            {savedWelcomeMessage && <p style={{ ...noteStyle, color: colors.brand.success }}>Welcome message active ({savedWelcomeMessage.length} characters).</p>}
+          </Row>
+          <Row stacked icon={Palette} title="Theme" desc="Match your site. The code and the live preview update as you change it." testId="theme-configurator">
+            <div style={{ display: "flex", gap: "8px", flexWrap: "wrap", marginBottom: "16px" }}>
               {THEME_PRESETS.map(preset => (
-                <button key={preset.label} onClick={() => applyPreset(preset)}
+                <button key={preset.label} type="button" onClick={() => applyPreset(preset)}
                   data-testid={`theme-preset-${preset.label.toLowerCase().replace(/\s/g, "-")}`}
                   style={{
-                    padding: "5px 12px", borderRadius: "8px", fontSize: "11px", fontFamily: fonts.body,
+                    padding: "8px 14px", borderRadius: "10px", fontSize: "13px", fontFamily: fonts.body,
                     backgroundColor: colors.bg.base, border: `1px solid ${colors.border.default}`,
-                    color: colors.text.secondary, cursor: "pointer", transition: "all 0.15s",
-                    display: "flex", alignItems: "center", gap: "6px",
+                    color: colors.text.primary, cursor: "pointer", display: "flex", alignItems: "center", gap: "8px",
                   }}>
-                  <div style={{
-                    width: "10px", height: "10px", borderRadius: "50%",
-                    backgroundColor: preset.theme.accent || colors.brand.blue,
-                    border: "1px solid rgba(255,255,255,0.1)",
-                  }} />
+                  <span style={{ width: "12px", height: "12px", borderRadius: "50%", backgroundColor: preset.theme.accent || colors.brand.blue,
+                    border: "1px solid rgba(255,255,255,0.15)" }} />
                   {preset.label}
                 </button>
               ))}
             </div>
-
-            {/* Color Inputs Grid */}
-            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "10px" }}>
+            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "12px" }}>
               <ThemeColorInput label="Accent" value={theme.accent} onChange={v => updateTheme("accent", v)} placeholder="#3B82F6" />
               <ThemeColorInput label="Accent Light" value={theme.accentLight} onChange={v => updateTheme("accentLight", v)} placeholder="#60A5FA" />
               <ThemeColorInput label="Background" value={theme.bg} onChange={v => updateTheme("bg", v)} placeholder="#0B1120" />
@@ -433,69 +351,160 @@ export default function EmbedCode() {
               <ThemeColorInput label="User Bubble" value={theme.userBubble} onChange={v => updateTheme("userBubble", v)} placeholder="#3B82F6" />
               <ThemeColorInput label="Bot Bubble" value={theme.botBubble} onChange={v => updateTheme("botBubble", v)} placeholder="#1E293B" />
             </div>
-          </div>
+          </Row>
+        </div>
 
-          {/* Embed Snippets */}
-          <div style={T.card} data-testid="embed-snippets-card">
-            <div style={{ display: "flex", alignItems: "center", gap: "10px", marginBottom: "6px" }}>
-              <Code2 size={16} color={colors.brand.blue} />
-              <p style={T.sectionTitle}>Integration Code</p>
+        {/* Live preview */}
+        <div style={{ ...S.card, padding: "20px 22px", minWidth: 0 }} data-testid="widget-preview-card">
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: "14px" }}>
+            <div style={{ display: "flex", alignItems: "center", gap: "10px" }}>
+              <Monitor size={20} color={colors.brand.lighter} />
+              <p style={{ fontFamily: fonts.heading, fontSize: "18px", fontWeight: 600, color: colors.text.primary, margin: 0 }}>Live preview</p>
             </div>
-            <p style={T.sectionSub}>
-              {activeMethod === "popup" && "Paste the script tag. The launcher auto-injects with your theme colors."}
-              {activeMethod === "inline" && "Add the container div and script tag where you want the chat."}
-              {activeMethod === "fullpage" && "Link to or embed the full-page chat experience."}
-            </p>
-
-            <CodeBlock code={snippets.primary.code} label={snippets.primary.label} testId="copy-primary-btn" />
-            <CodeBlock code={snippets.alt.code} label={snippets.alt.label} testId="copy-alt-btn" />
-            <CodeBlock code={snippets.react.code} label={snippets.react.label} testId="copy-react-btn" />
-          </div>
-
-          {/* Custom CSS */}
-          <div style={{ ...T.card, marginTop: "20px" }} data-testid="css-config-card">
-            <div style={{ display: "flex", alignItems: "center", gap: "10px", marginBottom: "6px" }}>
-              <Code2 size={16} color={colors.text.secondary} />
-              <p style={T.sectionTitle}>Custom Stylesheet (Advanced)</p>
-            </div>
-            <p style={T.sectionSub}>Use a direct HTTPS link to a CSS file or import a local stylesheet to try it in Live Preview.</p>
-            <label style={T.label}>Stylesheet URL</label>
-            <div style={{ display: "flex", gap: "8px", marginBottom: "12px" }}>
-              <div style={{ flex: 1, position: "relative" }}>
-                <Link2 size={14} color={colors.text.muted} style={{ position: "absolute", left: "12px", top: "50%", transform: "translateY(-50%)" }} />
-                <input value={cssUrl} onChange={e => setCssUrl(e.target.value)}
-                  placeholder="https://your-site.com/bridgebot-theme.css" data-testid="css-url-input"
-                  style={{ ...T.input, paddingLeft: "34px" }} onFocus={onFocus} onBlur={onBlur} />
-              </div>
-              <button onClick={saveEmbedConfig} disabled={saving} data-testid="save-css-btn"
-                style={{ ...T.btnPrimary, padding: "10px 16px", opacity: saving ? 0.6 : 1, whiteSpace: "nowrap", fontSize: "12px" }}>
-                {saving ? "Saving..." : "Save"}
-              </button>
-            </div>
-            <div style={{ display: "flex", gap: "8px", flexWrap: "wrap", marginBottom: "8px" }}>
-              <button type="button" onClick={previewCssUrl} style={T.btnSecondary}>Preview URL</button>
-              <label style={T.btnSecondary}>
-                Import CSS for preview
-                <input type="file" accept=".css,text/css" onChange={previewCssFile} />
-              </label>
-              {previewStylesheet && <button type="button" style={T.btnSecondary}
-                onClick={() => { setPreviewStylesheet(null); setStylesheetStatus(""); }}>Use saved stylesheet</button>}
-            </div>
-            {stylesheetStatus && <p role="status" style={T.hint}>{stylesheetStatus}</p>}
-            {savedCssUrl && <p style={{ ...T.hint, color: colors.brand.success }}>Active: {savedCssUrl}</p>}
-
-            <button onClick={() => setShowAdvanced(!showAdvanced)} data-testid="toggle-css-vars"
-              style={{
-                display: "flex", alignItems: "center", gap: "6px", background: "none", border: "none",
-                cursor: "pointer", color: colors.text.secondary, fontFamily: fonts.body, fontSize: "12px",
-                padding: "8px 0", marginTop: "8px",
-              }}>
-              <ChevronDown size={14} style={{ transform: showAdvanced ? "rotate(180deg)" : "rotate(0deg)", transition: "transform 0.2s ease" }} />
-              CSS Variables Reference
+            <button onClick={refreshPreview} data-testid="refresh-preview-btn" style={T.btnGhost}>
+              <RefreshCw size={11} /> Refresh
             </button>
-            {showAdvanced && (
-              <div data-testid="css-vars-ref" style={{ backgroundColor: colors.bg.base, border: `1px solid ${colors.border.subtle}`, borderRadius: "10px", padding: "14px 16px", marginTop: "8px" }}>
-                <pre style={{ fontFamily: fonts.mono, fontSize: "11px", lineHeight: "1.8", color: colors.text.secondary, margin: 0, whiteSpace: "pre-wrap" }}>{`:root {
+          </div>
+          <div style={{
+            backgroundColor: activeMethod === "inline" ? "#f8fafc" : colors.bg.base,
+            border: `1px solid ${colors.border.subtle}`, borderRadius: "10px",
+            height: "540px", position: "relative", maxWidth: "100%", overflow: "hidden",
+          }}>
+            {activeMethod === "popup" && (
+              <div style={{ height: "100%", position: "relative", background: "linear-gradient(135deg, #f1f5f9 0%, #e2e8f0 100%)", padding: "20px" }}>
+                <div style={{ background: "#fff", borderRadius: "8px", padding: "16px 20px", boxShadow: "0 1px 3px rgba(0,0,0,0.1)", marginBottom: "12px" }}>
+                  <div style={{ height: "8px", width: "50%", background: "#cbd5e1", borderRadius: "4px", marginBottom: "8px" }} />
+                  <div style={{ height: "6px", width: "85%", background: "#e2e8f0", borderRadius: "4px", marginBottom: "4px" }} />
+                  <div style={{ height: "6px", width: "70%", background: "#e2e8f0", borderRadius: "4px" }} />
+                </div>
+                <div style={{
+                  position: "absolute", bottom: "12px", right: "12px",
+                  width: "280px", height: "400px", borderRadius: "12px", overflow: "hidden",
+                  boxShadow: "0 12px 48px rgba(0,0,0,0.3)",
+                }}>
+                  <iframe key={previewKey} ref={previewFrame} src={previewUrl} onLoad={sendPreviewStylesheet}
+                    title="Popup Preview" data-testid="widget-preview-iframe"
+                    style={{ width: "100%", height: "100%", border: "none" }} />
+                </div>
+                <div style={{
+                  position: "absolute", bottom: "12px", right: "300px",
+                  width: "44px", height: "44px", borderRadius: "50%",
+                  background: theme.accent || colors.brand.blue,
+                  display: "flex", alignItems: "center", justifyContent: "center",
+                  boxShadow: `0 4px 16px ${theme.accent || colors.brand.blue}40`,
+                  animation: "bb-pulse-preview 2.5s ease-in-out infinite",
+                }}>
+                  <MessageCircle size={18} color="#fff" />
+                </div>
+              </div>
+            )}
+            {activeMethod === "inline" && (
+              <div style={{ padding: "20px", height: "100%", background: "linear-gradient(135deg, #f1f5f9 0%, #e2e8f0 100%)", display: "flex", flexDirection: "column", alignItems: "center" }}>
+                <div style={{ width: "100%", flex: 1, borderRadius: "10px", overflow: "hidden", border: "1px solid #e2e8f0" }}>
+                  <iframe key={previewKey} ref={previewFrame} src={previewUrl} onLoad={sendPreviewStylesheet}
+                    title="Inline Preview" data-testid="widget-preview-iframe"
+                    style={{ width: "100%", height: "100%", border: "none" }} />
+                </div>
+              </div>
+            )}
+            {activeMethod === "fullpage" && (
+              <iframe key={previewKey} ref={previewFrame} src={previewUrl} onLoad={sendPreviewStylesheet}
+                title="Fullpage Preview" data-testid="widget-preview-iframe"
+                style={{ width: "100%", height: "100%", border: "none" }} />
+            )}
+          </div>
+          <p style={{ ...noteStyle, fontSize: "13px" }}>
+            Try a live message to test the selected bot. Uploaded CSS is preview-only. Theme controls override matching stylesheet variables.
+          </p>
+        </div>
+      </div>
+
+      {/* Code and links */}
+      <div className="grid items-start gap-5 min-[1100px]:grid-cols-[minmax(0,7fr)_minmax(0,5fr)]" style={{ marginTop: 20, ...TAB_SCALE }}>
+        <div style={{ ...T.card, minWidth: 0 }} data-testid="embed-snippets-card">
+          <div style={{ display: "flex", alignItems: "center", gap: "10px", marginBottom: "6px" }}>
+            <Code2 size={16} color={colors.brand.blue} />
+            <p style={T.sectionTitle}>Integration code</p>
+          </div>
+          <p style={T.sectionSub}>
+            {activeMethod === "popup" && "Paste the script tag. The launcher auto-injects with your theme colors."}
+            {activeMethod === "inline" && "Add the container div and script tag where you want the chat."}
+            {activeMethod === "fullpage" && "Link to or embed the full-page chat experience."}
+          </p>
+          <CodeBlock code={snippets.primary.code} label={snippets.primary.label} testId="copy-primary-btn" />
+          <CodeBlock code={snippets.alt.code} label={snippets.alt.label} testId="copy-alt-btn" />
+          <CodeBlock code={snippets.react.code} label={snippets.react.label} testId="copy-react-btn" />
+        </div>
+        <div style={{ ...T.card, minWidth: 0 }} data-testid="direct-urls-card">
+          <div style={{ display: "flex", alignItems: "center", gap: "10px", marginBottom: "16px" }}>
+            <Globe size={16} color={colors.text.secondary} />
+            <p style={T.sectionTitle}>Direct URLs</p>
+          </div>
+          {[
+            { label: "Widget URL", url: widgetUrl, desc: `Direct link to the ${activeMethod} mode widget with theme` },
+            { label: "Embed Script", url: loaderUrl, desc: "JavaScript loader URL — add data-* attributes for config" },
+            { label: "Standalone Chat Page", url: chatUrl, desc: "Full-page chat experience for sharing" },
+          ].map(({ label, url, desc }) => (
+            <div key={label} style={{ marginBottom: "12px", padding: "12px 14px", backgroundColor: colors.bg.base, border: `1px solid ${colors.border.subtle}`, borderRadius: "10px" }}>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start" }}>
+                <div style={{ minWidth: 0, flex: 1 }}>
+                  <p style={{ fontFamily: fonts.body, fontSize: "13px", fontWeight: "500", color: colors.text.primary, margin: "0 0 3px" }}>{label}</p>
+                  <p style={{ fontFamily: fonts.body, fontSize: "11px", color: colors.text.secondary, margin: 0 }}>{desc}</p>
+                </div>
+                <a href={url} target="_blank" rel="noopener noreferrer"
+                  data-testid={`link-${label.toLowerCase().replace(/\s+/g, '-')}`}
+                  style={{
+                    padding: "5px 10px", backgroundColor: colors.bg.panel,
+                    border: `1px solid ${colors.border.default}`, color: colors.brand.cyan,
+                    borderRadius: "8px", fontSize: "11px", fontFamily: fonts.body,
+                    textDecoration: "none", flexShrink: 0, display: "flex", alignItems: "center", gap: "4px",
+                  }}>
+                  <ExternalLink size={11} /> Open
+                </a>
+              </div>
+              <code style={{ display: "block", marginTop: "6px", fontFamily: fonts.mono, fontSize: "10.5px", color: colors.text.muted, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                {url}
+              </code>
+            </div>
+          ))}
+        </div>
+      </div>
+
+      {/* Custom stylesheet */}
+      <Expandable icon={FileCode} title="Custom stylesheet" desc="Advanced: a CSS file of your own, on top of the theme." testId="css-config-card"
+        pill={<Pill tone={savedCssUrl ? "ok" : "off"}>{savedCssUrl ? "Active" : "None"}</Pill>}
+        open={showCss} onToggle={() => setShowCss(v => !v)}>
+        <div style={{ paddingTop: "20px" }}>
+          <p style={{ ...noteStyle, margin: "0 0 14px" }}>Use a direct HTTPS link to a CSS file, or import a local stylesheet to try it in the live preview. Saved with Save changes.</p>
+          <div style={{ position: "relative", marginBottom: "12px" }}>
+            <Link2 size={15} color={colors.text.muted} style={{ position: "absolute", left: "14px", top: "50%", transform: "translateY(-50%)" }} />
+            <input value={cssUrl} onChange={e => setCssUrl(e.target.value)} aria-label="Stylesheet URL"
+              placeholder="https://your-site.com/bridgebot-theme.css" data-testid="css-url-input"
+              style={{ ...T.input, height: "46px", fontSize: "15px", paddingLeft: "38px" }} onFocus={onFocus} onBlur={onBlur} />
+          </div>
+          <div style={{ display: "flex", gap: "8px", flexWrap: "wrap", marginBottom: "8px" }}>
+            <button type="button" onClick={previewCssUrl} style={T.btnSecondary}>Preview URL</button>
+            <label style={T.btnSecondary}>
+              Import CSS for preview
+              <input type="file" accept=".css,text/css" onChange={previewCssFile} />
+            </label>
+            {previewStylesheet && <button type="button" style={T.btnSecondary}
+              onClick={() => { setPreviewStylesheet(null); setStylesheetStatus(""); }}>Use saved stylesheet</button>}
+          </div>
+          {stylesheetStatus && <p role="status" style={noteStyle}>{stylesheetStatus}</p>}
+          {savedCssUrl && <p style={{ ...noteStyle, color: colors.brand.success }}>Active: {savedCssUrl}</p>}
+          <button onClick={() => setShowAdvanced(!showAdvanced)} data-testid="toggle-css-vars"
+            style={{
+              display: "flex", alignItems: "center", gap: "6px", background: "none", border: "none",
+              cursor: "pointer", color: colors.text.secondary, fontFamily: fonts.body, fontSize: "14px",
+              padding: "8px 0", marginTop: "8px",
+            }}>
+            <ChevronDown size={15} style={{ transform: showAdvanced ? "rotate(180deg)" : "rotate(0deg)", transition: "transform 0.2s ease" }} />
+            CSS variables reference
+          </button>
+          {showAdvanced && (
+            <div data-testid="css-vars-ref" style={{ backgroundColor: colors.bg.base, border: `1px solid ${colors.border.subtle}`, borderRadius: "10px", padding: "14px 16px", marginTop: "8px" }}>
+              <pre style={{ fontFamily: fonts.mono, fontSize: "12px", lineHeight: "1.8", color: colors.text.secondary, margin: 0, whiteSpace: "pre-wrap" }}>{`:root {
   --bb-bg: #0B1120;           /* Main background */
   --bb-surface: #111827;      /* Header background */
   --bb-panel: #1E293B;        /* Cards & panels */
@@ -510,120 +519,11 @@ export default function EmbedCode() {
   --bb-radius: 12px;
   --bb-font: 'Your Font', sans-serif;
 }`}</pre>
-              </div>
-            )}
-          </div>
+            </div>
+          )}
         </div>
-
-        {/* Right Column — Preview */}
-        <div>
-          <div style={{ ...T.card, marginBottom: "20px" }} data-testid="widget-preview-card">
-            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: "16px" }}>
-              <div style={{ display: "flex", alignItems: "center", gap: "10px" }}>
-                <Monitor size={16} color={colors.brand.blue} />
-                <p style={T.sectionTitle}>Live Preview</p>
-              </div>
-              <button onClick={refreshPreview} data-testid="refresh-preview-btn"
-                style={{
-                  padding: "5px 10px", borderRadius: "8px", fontSize: "11px", fontFamily: fonts.body,
-                  backgroundColor: "transparent", border: `1px solid ${colors.border.default}`,
-                  color: colors.text.secondary, cursor: "pointer",
-                  display: "flex", alignItems: "center", gap: "4px",
-                }}>
-                <RefreshCw size={11} /> Refresh
-              </button>
-            </div>
-            <div style={{
-              backgroundColor: activeMethod === "inline" ? "#f8fafc" : colors.bg.base,
-              border: `1px solid ${colors.border.subtle}`, borderRadius: "8px",
-              height: "520px", position: "relative",
-              maxWidth: "100%", overflow: "hidden",
-            }}>
-              {activeMethod === "popup" && (
-                <div style={{ height: "100%", position: "relative", background: "linear-gradient(135deg, #f1f5f9 0%, #e2e8f0 100%)", padding: "20px" }}>
-                  <div style={{ background: "#fff", borderRadius: "8px", padding: "16px 20px", boxShadow: "0 1px 3px rgba(0,0,0,0.1)", marginBottom: "12px" }}>
-                    <div style={{ height: "8px", width: "50%", background: "#cbd5e1", borderRadius: "4px", marginBottom: "8px" }} />
-                    <div style={{ height: "6px", width: "85%", background: "#e2e8f0", borderRadius: "4px", marginBottom: "4px" }} />
-                    <div style={{ height: "6px", width: "70%", background: "#e2e8f0", borderRadius: "4px" }} />
-                  </div>
-                  <div style={{
-                    position: "absolute", bottom: "12px", right: "12px",
-                    width: "260px", height: "360px", borderRadius: "12px", overflow: "hidden",
-                    boxShadow: "0 12px 48px rgba(0,0,0,0.3)",
-                  }}>
-                    <iframe key={previewKey} ref={previewFrame} src={previewUrl} onLoad={sendPreviewStylesheet}
-                      title="Popup Preview" data-testid="widget-preview-iframe"
-                      style={{ width: "100%", height: "100%", border: "none" }} />
-                  </div>
-                  <div style={{
-                    position: "absolute", bottom: "12px", right: "280px",
-                    width: "44px", height: "44px", borderRadius: "50%",
-                    background: theme.accent || colors.brand.blue,
-                    display: "flex", alignItems: "center", justifyContent: "center",
-                    boxShadow: `0 4px 16px ${theme.accent || colors.brand.blue}40`,
-                    animation: "bb-pulse-preview 2.5s ease-in-out infinite",
-                  }}>
-                    <MessageCircle size={18} color="#fff" />
-                  </div>
-                </div>
-              )}
-              {activeMethod === "inline" && (
-                <div style={{ padding: "20px", height: "100%", background: "linear-gradient(135deg, #f1f5f9 0%, #e2e8f0 100%)", display: "flex", flexDirection: "column", alignItems: "center" }}>
-                  <div style={{ width: "100%", flex: 1, borderRadius: "10px", overflow: "hidden", border: "1px solid #e2e8f0" }}>
-                    <iframe key={previewKey} ref={previewFrame} src={previewUrl} onLoad={sendPreviewStylesheet}
-                      title="Inline Preview" data-testid="widget-preview-iframe"
-                      style={{ width: "100%", height: "100%", border: "none" }} />
-                  </div>
-                </div>
-              )}
-              {activeMethod === "fullpage" && (
-                <iframe key={previewKey} ref={previewFrame} src={previewUrl} onLoad={sendPreviewStylesheet}
-                  title="Fullpage Preview" data-testid="widget-preview-iframe"
-                  style={{ width: "100%", height: "100%", border: "none" }} />
-              )}
-            </div>
-            <p style={{ fontFamily: fonts.body, fontSize: "11px", color: colors.text.muted, marginTop: "12px" }}>
-              Try a live message to test the selected bot. Uploaded CSS is preview-only.
-              Theme controls override matching stylesheet variables.
-            </p>
-          </div>
-
-          {/* Direct URLs */}
-          <div style={T.card} data-testid="direct-urls-card">
-            <div style={{ display: "flex", alignItems: "center", gap: "10px", marginBottom: "16px" }}>
-              <Globe size={16} color={colors.text.secondary} />
-              <p style={T.sectionTitle}>Direct URLs</p>
-            </div>
-            {[
-              { label: "Widget URL", url: widgetUrl, desc: `Direct link to the ${activeMethod} mode widget with theme` },
-              { label: "Embed Script", url: loaderUrl, desc: "JavaScript loader URL — add data-* attributes for config" },
-              { label: "Standalone Chat Page", url: chatUrl, desc: "Full-page chat experience for sharing" },
-            ].map(({ label, url, desc }) => (
-              <div key={label} style={{ marginBottom: "12px", padding: "12px 14px", backgroundColor: colors.bg.base, border: `1px solid ${colors.border.subtle}`, borderRadius: "10px" }}>
-                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start" }}>
-                  <div style={{ minWidth: 0, flex: 1 }}>
-                    <p style={{ fontFamily: fonts.body, fontSize: "13px", fontWeight: "500", color: colors.text.primary, margin: "0 0 3px" }}>{label}</p>
-                    <p style={{ fontFamily: fonts.body, fontSize: "11px", color: colors.text.secondary, margin: 0 }}>{desc}</p>
-                  </div>
-                  <a href={url} target="_blank" rel="noopener noreferrer"
-                    data-testid={`link-${label.toLowerCase().replace(/\s+/g, '-')}`}
-                    style={{
-                      padding: "5px 10px", backgroundColor: colors.bg.panel,
-                      border: `1px solid ${colors.border.default}`, color: colors.brand.cyan,
-                      borderRadius: "8px", fontSize: "11px", fontFamily: fonts.body,
-                      textDecoration: "none", flexShrink: 0, display: "flex", alignItems: "center", gap: "4px",
-                    }}>
-                    <ExternalLink size={11} /> Open
-                  </a>
-                </div>
-                <code style={{ display: "block", marginTop: "6px", fontFamily: fonts.mono, fontSize: "10.5px", color: colors.text.muted, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                  {url}
-                </code>
-              </div>
-            ))}
-          </div>
-        </div>
-      </div>
+      </Expandable>
+     </div>
     </div>
   );
 }
