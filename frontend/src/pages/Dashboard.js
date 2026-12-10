@@ -1,188 +1,181 @@
-import { useState, useEffect } from "react";
-import api from "../utils/api";
-import { useAuth } from "../context/AuthContext";
-import { MessageSquare, BookOpen, CheckCircle, Zap } from "lucide-react";
-import { colors, fonts, radius, T, rowEnter, rowLeave } from "../theme";
+import { useCallback, useEffect, useState } from "react";
+import { useNavigate } from "react-router-dom";
+import api from "@/utils/api";
+import { useAuth } from "@/context/AuthContext";
+import { Activity, ArrowRight, Coins, Headphones, LayoutDashboard, Radar, RefreshCw, Zap } from "lucide-react";
+import { colors, fonts, T } from "@/theme";
+import KeyActivity, { money, num } from "@/components/KeyActivity";
+import { TAB_SCALE, PAGE_COLUMN, S, Row, Pill, PageHeader, SummaryItem, SummaryDivider, SummaryBar, OutlineButton } from "@/components/SettingsUI";
 
-function StatCard({ title, value, icon: Icon, color }) {
-  const [hovered, setHovered] = useState(false);
+const REFRESH_MS = 60000;
+const when = (ts) => (ts ? new Date(ts).toLocaleString() : null);
+const failedLast = (s) => s?.last_failure && (!s.last_success || s.last_failure.timestamp > s.last_success.timestamp);
+
+// An agent BridgeBot reaches over HTTP (ZD agent, GridScan agent): off / down / warn / up.
+function agentState(s) {
+  if (!s) return "checking";
+  if (s.error) return "error";
+  if (!s.configured) return "off";
+  if (!s.health?.ok) return "down";
+  return failedLast(s) ? "warn" : "up";
+}
+
+// The Discord bot runs inside BridgeBot: online or not, and whether its latest draft failed.
+function discordState(status, drafts) {
+  if (!status) return "checking";
+  if (status.error) return "error";
+  if (status.status !== "online") return "down";
+  return failedLast(drafts) ? "warn" : "up";
+}
+
+const PILLS = {
+  checking: ["off", "Checking…"], up: ["ok", "Up and responding"], warn: ["warn", "Up, latest run failed"],
+  down: ["bad", "Not responding"], off: ["off", "Not set up"], error: ["bad", "Couldn’t check"],
+};
+
+function StatePill({ state, testId }) {
+  const [tone, text] = PILLS[state] || PILLS.error;
+  return <Pill tone={tone} testId={testId}>{text}</Pill>;
+}
+
+function Detail({ children, testId }) {
   return (
-    <div
-      data-testid={`stat-card-${title.toLowerCase().replace(/\s+/g, '-')}`}
-      style={{
-        ...T.card,
-        transition: "transform 0.25s ease, box-shadow 0.25s ease",
-        transform: hovered ? "translateY(-3px)" : "none",
-        boxShadow: hovered ? colors.shadow.cardHover : colors.shadow.card,
-      }}
-      onMouseEnter={() => setHovered(true)}
-      onMouseLeave={() => setHovered(false)}
-    >
-      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start" }}>
-        <p style={T.monoLabel}>{title}</p>
-        <div style={{ width: "32px", height: "32px", borderRadius: radius.md, background: `${color}18`, display: "flex", alignItems: "center", justifyContent: "center" }}>
-          <Icon size={16} color={color} />
-        </div>
-      </div>
-      <p style={{ fontFamily: fonts.heading, fontSize: "38px", fontWeight: "700", color: colors.text.primary, margin: "6px 0 0", letterSpacing: "-1px" }}>
-        {value ?? "\u2014"}
-      </p>
-    </div>
+    <p data-testid={testId} style={{ fontFamily: fonts.body, fontSize: "14px", color: colors.text.secondary, margin: "10px 0 0 42px",
+      lineHeight: 1.55, overflowWrap: "anywhere" }}>{children}</p>
   );
 }
 
-function PlatformBadge({ platform }) {
-  const c = platform === "discord"
-    ? { bg: "rgba(88,101,242,0.12)", text: colors.brand.discord }
-    : { bg: "rgba(59,130,246,0.12)", text: colors.brand.primary };
-  return (
-    <span style={{
-      display: "inline-block", padding: "2px 8px", borderRadius: radius.sm,
-      fontSize: "11px", fontFamily: fonts.mono,
-      textTransform: "uppercase", letterSpacing: "0.05em",
-      backgroundColor: c.bg, color: c.text
-    }}>{platform}</span>
-  );
+function runsLine(s) {
+  const parts = [`${num(s.runs_24h)} run${s.runs_24h === 1 ? "" : "s"} in the last 24 hours`];
+  if (s.failures_24h) parts.push(`${num(s.failures_24h)} failed`);
+  if (s.last_success) parts.push(`last success ${when(s.last_success.timestamp)}`);
+  if (failedLast(s)) parts.push(`last failure ${when(s.last_failure.timestamp)}${s.last_failure.error ? ` (${s.last_failure.error})` : ""}`);
+  return parts.join(" · ");
 }
 
+function healthProblem(s) {
+  const h = s?.health || {};
+  return s?.configured && !h.ok && (h.error || h.message) ? ` · ${h.error || h.message}` : "";
+}
+
+const sectionTitle = { fontFamily: fonts.heading, fontSize: "24px", fontWeight: 600, color: colors.text.primary, margin: 0 };
+
+// Dashboard: whether every agent is up and responding, and what this workspace's API keys are spending.
 export default function Dashboard() {
-  const [overview, setOverview] = useState(null);
-  const [conversations, setConversations] = useState([]);
-  const [loading, setLoading] = useState(true);
   const { selectedInstance, user } = useAuth();
+  const id = selectedInstance?.id;
+  const navigate = useNavigate();
+  const [discord, setDiscord] = useState(null);
+  const [drafts, setDrafts] = useState(null);
+  const [zd, setZd] = useState(null);
+  const [gridscan, setGridscan] = useState(null);
+  const [usage, setUsage] = useState(null);
+  const [checkedAt, setCheckedAt] = useState(null);
+  const [reload, setReload] = useState(0);
+
+  const check = useCallback(() => {
+    const failed = { error: true };
+    Promise.all([
+      api.get("/discord/status").then(({ data }) => setDiscord(data)).catch(() => setDiscord(failed)),
+      api.get("/discord/draft-agent/status").then(({ data }) => setDrafts(data)).catch(() => setDrafts(null)),
+      api.get("/zendesk/agent/status").then(({ data }) => setZd(data)).catch(() => setZd(failed)),
+      api.get("/api-integrations/agent/status").then(({ data }) => setGridscan(data)).catch(() => setGridscan(failed)),
+      api.get("/admin/key-activity?limit=1").then(({ data }) => setUsage(data)).catch(() => setUsage(null)),
+    ]).then(() => setCheckedAt(new Date()));
+  }, []);
 
   useEffect(() => {
-    if (!selectedInstance) { setLoading(false); return; }
-    setLoading(true);
-    Promise.all([
-      api.get(`/analytics/overview`),
-      api.get(`/conversations?limit=6`)
-    ]).then(([ov, convs]) => {
-      setOverview(ov.data);
-      setConversations(convs.data.conversations || []);
-    }).catch(() => {}).finally(() => setLoading(false));
-  }, [selectedInstance]);
+    if (!id) return undefined;
+    setDiscord(null); setDrafts(null); setZd(null); setGridscan(null); setUsage(null); setCheckedAt(null);
+    check();
+    const timer = setInterval(check, REFRESH_MS);
+    return () => clearInterval(timer);
+  }, [id, check]);
 
-  if (loading) {
-    return (
-      <div style={{ ...T.page, display: "flex", alignItems: "center", justifyContent: "center" }}>
-        <p style={{ fontFamily: fonts.mono, color: colors.text.secondary, fontSize: "13px" }}>Loading...</p>
-      </div>
-    );
-  }
-
-  if (!selectedInstance) {
+  if (!id) {
     return (
       <div style={{ ...T.page, display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", textAlign: "center" }}>
-        <p style={{ fontFamily: fonts.heading, fontSize: "22px", fontWeight: "700", color: colors.text.primary, margin: "0 0 8px" }}>
-          No workspace selected
-        </p>
+        <p style={{ fontFamily: fonts.heading, fontSize: "22px", fontWeight: "700", color: colors.text.primary, margin: "0 0 8px" }}>No workspace selected</p>
         <p style={{ fontFamily: fonts.body, fontSize: "14px", color: colors.text.secondary }}>
-          {user?.role === "superadmin"
-            ? "Create an instance from the Instances page, then select it from the sidebar."
+          {user?.role === "superadmin" ? "Create an instance from the Instances page, then select it from the sidebar."
             : "Contact your admin to get access to a workspace."}
         </p>
       </div>
     );
   }
 
+  const states = { discord: discordState(discord, drafts), zd: agentState(zd), gridscan: agentState(gridscan) };
+  const all = Object.values(states);
+  const checking = all.includes("checking");
+  const setUp = all.filter((s) => s !== "off");
+  const healthy = all.filter((s) => s === "up").length;
+  const allPill = checking ? <Pill tone="off" testId="agents-overall-pill">Checking…</Pill>
+    : healthy === setUp.length ? <Pill tone="ok" testId="agents-overall-pill">All up</Pill>
+    : setUp.some((s) => s === "down" || s === "error") ? <Pill tone="bad" testId="agents-overall-pill">Needs attention</Pill>
+    : <Pill tone="warn" testId="agents-overall-pill">Recent failure</Pill>;
+  const t = usage?.totals || {};
+  const spend = (period) => (usage ? money(t[period]?.cost) : "…");
+
   return (
-    <div style={T.page}>
-      <p style={T.overline}>Overview</p>
-      <h1 style={T.h1}>Dashboard</h1>
+    <div style={{ ...T.page, padding: "32px 40px" }}>
+     <div style={PAGE_COLUMN}>
+      <PageHeader icon={<LayoutDashboard size={40} color={colors.brand.lighter} />} title="Dashboard"
+        subtitle="Whether every agent is up and responding, and what the API keys are spending." />
 
-      {/* Stats */}
-      <div style={{ display: "grid", gridTemplateColumns: "repeat(4, 1fr)", gap: "16px", marginBottom: "32px" }}>
-        <StatCard title="Conversations" value={overview?.total_conversations ?? 0} icon={MessageSquare} color={colors.brand.blue} />
-        <StatCard title="Total Messages" value={overview?.total_messages ?? 0} icon={Zap} color={colors.brand.success} />
-        <StatCard title="Knowledge Sources" value={overview?.knowledge_sources ?? 0} icon={BookOpen} color={colors.text.secondary} />
-        <StatCard title="Training Examples" value={overview?.approved_for_training ?? 0} icon={CheckCircle} color={colors.brand.success} />
+      <SummaryBar testId="dashboard-summary">
+        <SummaryItem icon={<Activity size={24} color={colors.brand.lighter} />} label="Agents"
+          value={checking ? "…" : `${healthy} of ${setUp.length} up`} extra={allPill} />
+        <SummaryDivider />
+        <SummaryItem icon={<Coins size={24} color={colors.text.primary} />} label="Spend today" value={spend("today")} />
+        <SummaryDivider />
+        <SummaryItem icon={<Coins size={24} color={colors.text.primary} />} label="Last 7 days" value={spend("days_7")} />
+        <SummaryDivider />
+        <div style={{ flex: 1, minWidth: 0 }}>
+          <SummaryItem icon={<Coins size={24} color={colors.text.primary} />} label="Last 30 days" value={spend("days_30")} />
+        </div>
+        <OutlineButton icon={RefreshCw} onClick={() => { check(); setReload((n) => n + 1); }} testId="dashboard-refresh">Check again</OutlineButton>
+      </SummaryBar>
+
+      <div style={{ marginTop: "34px" }}>
+        <div style={{ display: "flex", alignItems: "baseline", justifyContent: "space-between", gap: "12px", marginBottom: "14px" }}>
+          <h2 style={sectionTitle}>Agents</h2>
+          <span style={{ fontFamily: fonts.body, fontSize: "14px", color: colors.text.secondary }} data-testid="dashboard-checked-at">
+            {checkedAt ? `Checked at ${checkedAt.toLocaleTimeString()} · checks again every minute` : "Checking…"}
+          </span>
+        </div>
+        <div style={{ ...S.card, padding: "6px 28px" }} data-testid="dashboard-agents">
+          <Row first inline icon={Zap} title="Discord bot" testId="agent-discord"
+            desc={discord?.bot_name ? `Online as ${discord.bot_name}. Answers in Discord and writes drafts (Answer this).`
+              : "Answers in Discord and writes drafts (Answer this)."}
+            aside={drafts && <Detail testId="agent-discord-detail">Drafts: {runsLine(drafts)}{drafts.pending_drafts ? ` · ${num(drafts.pending_drafts)} waiting` : ""}</Detail>}>
+            <StatePill state={states.discord} testId="agent-discord-pill" />
+          </Row>
+          <Row inline icon={Headphones} title="ZD agent" testId="agent-zd" desc="Writes Zendesk ticket summaries and suggested replies."
+            aside={zd && !zd.error && <Detail testId="agent-zd-detail">
+              {zd.configured ? `${zd.url} · ${runsLine(zd)}${healthProblem(zd)}` : "TICKET_AGENT_URL isn't set in BridgeBot's backend .env."}</Detail>}>
+            <StatePill state={states.zd} testId="agent-zd-pill" />
+          </Row>
+          <Row inline icon={Radar} title="GridScan agent" testId="agent-gridscan"
+            desc={gridscan && !gridscan.error ? `Live Cardano lookups for the bot. Bot access is ${gridscan.bot_access ? "on" : "off"}.` : "Live Cardano lookups for the bot."}
+            aside={gridscan && !gridscan.error && <Detail testId="agent-gridscan-detail">
+              {gridscan.configured ? `${gridscan.url} · ${runsLine(gridscan)}${healthProblem(gridscan)}` : "The GridScan agent URL isn't set in BridgeBot's backend .env."}</Detail>}>
+            <StatePill state={states.gridscan} testId="agent-gridscan-pill" />
+          </Row>
+        </div>
+        <div style={{ display: "flex", gap: "10px", marginTop: "12px", flexWrap: "wrap", ...TAB_SCALE }}>
+          {[["Discord Settings", "/admin/discord"], ["Zendesk Settings", "/admin/zendesk-settings?tab=agent"], ["API Integrations", "/admin/api-integrations"]].map(([label, to]) => (
+            <button key={to} type="button" onClick={() => navigate(to)} style={T.btnGhost}>{label} <ArrowRight size={11} /></button>
+          ))}
+        </div>
       </div>
 
-      {/* Platform + Quick Actions */}
-      <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "20px", marginBottom: "32px" }}>
-        <div style={T.card}>
-          <p style={{ ...T.monoLabel, marginBottom: "20px" }}>Platform Breakdown</p>
-          <div style={{ display: "flex", gap: "32px" }}>
-            {[
-              { label: "Web", value: overview?.platform_breakdown?.web ?? 0, color: colors.brand.blue },
-              { label: "Discord", value: overview?.platform_breakdown?.discord ?? 0, color: colors.brand.discord }
-            ].map(({ label, value, color }) => (
-              <div key={label} data-testid={`platform-${label.toLowerCase()}`}>
-                <p style={{ fontFamily: fonts.heading, fontSize: "36px", fontWeight: "700", color: colors.text.primary, margin: 0 }}>{value}</p>
-                <p style={{ fontFamily: fonts.body, fontSize: "13px", color, margin: "4px 0 0" }}>{label}</p>
-              </div>
-            ))}
-          </div>
-        </div>
-
-        <div style={T.card}>
-          <p style={{ ...T.monoLabel, marginBottom: "16px" }}>Quick Actions</p>
-          <div style={{ display: "flex", flexDirection: "column", gap: "10px" }}>
-            <a href="/admin/knowledge" data-testid="quick-add-knowledge" style={{
-              display: "block", padding: "10px 16px", backgroundColor: colors.brand.blue,
-              color: colors.text.primary, borderRadius: "10px", fontSize: "13px",
-              fontFamily: fonts.body, fontWeight: "500", textDecoration: "none",
-              border: `1px solid rgba(96, 165, 250, 0.3)`, transition: "box-shadow 0.3s",
-            }}>Add Knowledge Source</a>
-            <a href="/chat" target="_blank" rel="noopener noreferrer" data-testid="quick-test-chat" style={{
-              display: "block", padding: "10px 16px", backgroundColor: colors.bg.panel,
-              border: `1px solid ${colors.border.default}`, color: colors.text.primary, borderRadius: "6px",
-              fontSize: "13px", fontFamily: fonts.body, fontWeight: "500", textDecoration: "none",
-              transition: "border-color 0.3s",
-            }}>Test Chat Demo</a>
-          </div>
+      <div style={{ marginTop: "34px" }}>
+        <h2 style={{ ...sectionTitle, marginBottom: "14px" }}>API key usage</h2>
+        <div style={TAB_SCALE}>
+          <KeyActivity key={`activity-${id}-${reload}`} instanceId={id} />
         </div>
       </div>
-
-      {/* Recent Conversations */}
-      <div style={{ backgroundColor: colors.bg.surface, border: `1px solid ${colors.border.default}`, borderRadius: "10px", overflow: "hidden" }}>
-        <div style={{ padding: "18px 20px", borderBottom: `1px solid ${colors.border.default}`, display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-          <p style={{ fontFamily: fonts.heading, fontSize: "15px", fontWeight: "600", color: colors.text.primary, margin: 0 }}>Recent Conversations</p>
-          <a href="/admin/conversations" style={{ fontFamily: fonts.body, fontSize: "12px", color: colors.brand.cyan, textDecoration: "none" }}>View all</a>
-        </div>
-        <table style={{ width: "100%", borderCollapse: "collapse" }}>
-          <thead>
-            <tr style={{ borderBottom: `1px solid ${colors.border.subtle}` }}>
-              {["Session ID", "Platform", "Messages", "Date", "Status"].map(h => (
-                <th key={h} style={T.th}>{h}</th>
-              ))}
-            </tr>
-          </thead>
-          <tbody>
-            {conversations.length === 0 ? (
-              <tr>
-                <td colSpan={5} style={{ padding: "48px 20px", textAlign: "center", color: colors.text.secondary, fontFamily: fonts.body, fontSize: "14px" }}>
-                  No conversations yet — <a href="/chat" target="_blank" rel="noopener noreferrer" style={{ color: colors.brand.cyan }}>start a chat demo</a>
-                </td>
-              </tr>
-            ) : conversations.map((conv) => (
-              <tr key={conv.session_id}
-                style={{ borderBottom: `1px solid ${colors.border.faint}`, transition: "background-color 0.2s ease", cursor: "pointer" }}
-                onMouseEnter={rowEnter}
-                onMouseLeave={rowLeave}
-                onClick={() => window.location.href = "/admin/conversations"}
-                data-testid="dashboard-conversation-row"
-              >
-                <td style={{ ...T.td, fontFamily: fonts.mono, fontSize: "12px", color: colors.text.secondary }}>
-                  {conv.session_id?.slice(0, 14)}...
-                </td>
-                <td style={T.td}><PlatformBadge platform={conv.platform} /></td>
-                <td style={T.td}>{conv.messages?.length ?? 0}</td>
-                <td style={{ ...T.td, color: colors.text.secondary, fontSize: "12px" }}>
-                  {conv.created_at ? new Date(conv.created_at).toLocaleDateString() : "\u2014"}
-                </td>
-                <td style={T.td}>
-                  {conv.is_approved_for_training
-                    ? <span style={{ color: colors.brand.success, fontFamily: fonts.mono, fontSize: "11px" }}>APPROVED</span>
-                    : <span style={{ color: colors.text.muted, fontFamily: fonts.mono, fontSize: "11px" }}>PENDING</span>
-                  }
-                </td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      </div>
+     </div>
     </div>
   );
 }
