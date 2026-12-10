@@ -76,7 +76,7 @@ export function AuthSteps({ steps, current }) {
                 border: `1px solid ${active ? ACCENT : done ? `${colors.brand.success}66` : colors.border.default}` }}>
                 {done ? <Check size={16} /> : i + 1}
               </span>
-              <span style={{ fontFamily: fonts.body, fontSize: "15px", fontWeight: active ? 600 : 400,
+              <span style={{ fontFamily: fonts.body, fontSize: "15px", fontWeight: active ? 600 : 400, whiteSpace: "nowrap",
                 color: active ? colors.text.primary : done ? colors.text.secondary : colors.text.muted }}>{label}</span>
             </span>
           </div>
