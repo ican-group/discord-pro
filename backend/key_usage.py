@@ -38,7 +38,7 @@ TASK_LABELS = {
     "zendesk_summary": "Zendesk ticket summary",
     "zendesk_draft": "Zendesk suggested reply",
     "ticket_agent": "ZD agent ticket analysis",
-    "discord_draft": "Discord Drafts agent draft",
+    "discord_draft": "Discord draft reply",
     "gridscan_lookup": "GridScan agent lookup",
 }
 GRIDSCAN_TASKS = ("gridscan_lookup",)
@@ -50,12 +50,12 @@ ZENDESK_TASKS = ("zendesk_spam_check", "zendesk_summary", "zendesk_draft", "tick
 # Zendesk Settings' own key (bot config): used for all Zendesk work, the ZD agent included.
 ZENDESK_KEY_FIELD = "zendesk_api_key"
 ZENDESK_LABEL_FIELD = "zendesk_api_key_label"
-# Discord Settings' own key: used for Discord replies and sent to the Discord Drafts agent.
+# Discord Settings' own key: used for Discord replies and drafts (Answer this).
 DISCORD_KEY_FIELD = "discord_api_key"
 DISCORD_LABEL_FIELD = "discord_api_key_label"
 SOURCE_LABELS = {"server": "Server key", "workspace": "Workspace key", "discord": "Discord key",
                  "zendesk": "Zendesk key", "gridscan": "API Integrations key",
-                 "agent_own": "Drafts agent's own key", "gridscan_own": "GridScan agent's own key"}
+                 "agent_own": "Drafts agent's own key (before Draft Mode)", "gridscan_own": "GridScan agent's own key"}
 # Rows logged before tasks were recorded: work it out from the platform and session id.
 _PLATFORM_TASKS = {"discord": "discord_reply", "web": "web_chat", "api": "api_chat"}
 _SESSION_TASKS = (("ticket-agent-", "ticket_agent"), ("zendesk-spam-", "zendesk_spam_check"),
@@ -82,7 +82,7 @@ def last4(api_key: Optional[str]) -> Optional[str]:
 
 def key_fields(instance_api_key: Optional[str], source: Optional[str] = None) -> Dict[str, Optional[str]]:
     """The llm_usage fields for the key a call used: the given key (as source, default "workspace")
-    when set, else the server key. source "agent_own": the Drafts agent's own key, unknown here."""
+    when set, else the server key. source "agent_own": the retired Drafts agent's own key (older rows), unknown here."""
     if source in ("agent_own", "gridscan_own"):
         return {"key_source": source, "key_id": None, "key_last4": None}
     source = (source or "workspace") if instance_api_key else "server"

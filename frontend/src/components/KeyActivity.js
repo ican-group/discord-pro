@@ -22,7 +22,7 @@ export function keyText(k) {
   return k.last4 ? `${label} …${k.last4}` : label;
 }
 
-const SOURCE_LABELS = { server: "Server key", workspace: "Workspace key", discord: "Discord key", zendesk: "Zendesk key", gridscan: "API Integrations key", agent_own: "Drafts agent's own key", gridscan_own: "GridScan agent's own key" };
+const SOURCE_LABELS = { server: "Server key", workspace: "Workspace key", discord: "Discord key", zendesk: "Zendesk key", gridscan: "API Integrations key", agent_own: "Drafts agent's own key (before Draft Mode)", gridscan_own: "GridScan agent's own key" };
 
 export function rowKey(r) {
   if (!r.key_source) return "Not recorded";
@@ -91,7 +91,7 @@ export function ActivityTable({ rows, showWorkspace = false }) {
 }
 
 // This workspace's Claude calls in the last 30 days, and which Anthropic key paid for each.
-// scope="discord": Discord work only (replies and Drafts agent runs), with the keys Discord uses.
+// scope="discord": Discord work only (replies and drafts), with the keys Discord uses.
 export default function KeyActivity({ instanceId, scope = "", style }) {
   const [data, setData] = useState(null);
   const [error, setError] = useState("");
@@ -118,7 +118,7 @@ export default function KeyActivity({ instanceId, scope = "", style }) {
         <div>
           <p style={T.sectionTitle}>{discord ? "Discord API Key Activity" : zendesk ? "Zendesk API Key Activity" : gridscan ? "API Integrations Key Activity" : "API Key Activity"}</p>
           <p style={T.sectionSub}>
-            {discord ? "Every Discord reply and Discord Drafts agent run in the last 30 days, and the key that paid for it."
+            {discord ? "Every Discord reply and draft (Answer this) in the last 30 days, and the key that paid for it."
               : zendesk ? "Every ZD agent analysis and Zendesk spam check in the last 30 days, and the key that paid for it."
               : gridscan ? "Every GridScan agent lookup the bot made in the last 30 days, the API calls it made, and the key that paid for it."
               : "Every Claude call this workspace made in the last 30 days, and the key that paid for it."}
@@ -151,7 +151,7 @@ export default function KeyActivity({ instanceId, scope = "", style }) {
         <p style={T.hint}>
           Costs are estimates from token counts and each model's price; the Anthropic Console has the actual bill.
           Calls made before key tracking was added show the key as "Not recorded".{" "}
-          {discord ? "Without a Discord key, the Drafts agent uses the key in its own .env, so its runs show as \"Drafts agent's own key\"."
+          {discord ? "Drafts use the same key as the bot's live replies. Older drafts made by the retired Drafts agent show as \"Drafts agent's own key (before Draft Mode)\"."
             : gridscan ? "Answers the agent gives from its memory of the conversation make no model call and aren't listed."
             : zendesk ? "A ZD agent result is reused for a few minutes when the same ticket is opened again; reused results aren't charged and don't appear here."
             : data.own_key_agents_note}

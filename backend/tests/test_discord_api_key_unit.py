@@ -28,4 +28,4 @@ def test_labels_and_overview_include_discord_keys(monkeypatch):
     keys = ku.keys_overview([{"instance_id": "a"}], {"a": "Midnight"}, [], discord)
     assert [k["source"] for k in keys] == ["server", "discord"]
     assert keys[1]["workspaces"] == [{"id": "a", "name": "Midnight", "own_key": True, "discord": True}]
-    assert ku.work_label({"task": "discord_draft", "ref": "#support"}) == "Discord Drafts agent draft (#support)"
+    assert ku.work_label({"task": "discord_draft", "ref": "#support"}) == "Discord draft reply (#support)"
