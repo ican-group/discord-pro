@@ -1,9 +1,70 @@
 import { useCallback, useEffect, useState } from "react";
 import api from "@/utils/api";
-import { Activity, Coins, Key, KeyRound, RefreshCw, Server } from "lucide-react";
-import { colors, fonts, T } from "@/theme";
+import { Activity, Coins, Key, KeyRound, Mail, RefreshCw, Send, Server } from "lucide-react";
+import { useAuth } from "@/context/AuthContext";
+import { colors, fonts, T, onFocus, onBlur } from "@/theme";
 import { ActivityTable, keyText, money, num } from "@/components/KeyActivity";
-import { TAB_SCALE, PAGE_COLUMN, S, Pill, PageHeader, SummaryItem, SummaryDivider, SummaryBar, OutlineButton, noteStyle } from "@/components/SettingsUI";
+import { ACCENT, TAB_SCALE, PAGE_COLUMN, S, Row, Pill, PageHeader, SummaryItem, SummaryDivider, SummaryBar, OutlineButton, noteStyle } from "@/components/SettingsUI";
+
+// Resend sends the verification and password reset codes. This sends a test email and shows Resend's
+// own error if it fails (those emails otherwise fall back to the BridgeBot log without saying so).
+function EmailSettings() {
+  const { user } = useAuth();
+  const [status, setStatus] = useState(null);
+  const [to, setTo] = useState("");
+  const [sending, setSending] = useState(false);
+  const [result, setResult] = useState(null);
+
+  useEffect(() => {
+    api.get("/admin/email/status").then(({ data }) => setStatus(data)).catch(() => setStatus({ error: true }));
+  }, []);
+
+  async function sendTest() {
+    setSending(true); setResult(null);
+    try {
+      const { data } = await api.post("/admin/email/test", { to: to.trim() || null });
+      setResult({ ok: true, text: `Sent to ${data.to} from ${data.from}. Check that inbox (and spam).` });
+    } catch (e) {
+      const d = e?.response?.data?.detail;
+      setResult({ ok: false, text: typeof d === "string" ? d : "Couldn’t send the test email." });
+    } finally { setSending(false); }
+  }
+
+  const statusPill = !status ? <Pill tone="off">Checking…</Pill> : status.error ? <Pill tone="bad">Couldn’t check</Pill>
+    : status.configured ? <Pill tone="ok">Key set</Pill> : <Pill tone="bad">No key</Pill>;
+  const tone = result?.ok ? colors.brand.success : colors.brand.error;
+
+  return (
+    <div style={{ ...S.card, marginTop: "30px", padding: "6px 28px" }} data-testid="email-settings">
+      <Row first icon={Mail} title="Email (Resend)" testId="email-resend-row"
+        desc="Sends the sign-up verification and password reset codes.">
+        <div style={{ display: "flex", alignItems: "center", gap: "12px", flexWrap: "wrap" }}>
+          {statusPill}
+          {status?.from && <span style={{ fontFamily: fonts.body, fontSize: "15px", color: colors.text.secondary }}>From <code>{status.from}</code></span>}
+        </div>
+        {status && !status.error && !status.configured && (
+          <p style={noteStyle}>Set <code>RESEND_API_KEY</code> in BridgeBot's backend .env and restart BridgeBot. Until then, codes are only printed to the BridgeBot log.</p>
+        )}
+        <div style={{ display: "flex", gap: "10px", marginTop: "16px", flexWrap: "wrap" }}>
+          <input type="email" value={to} onChange={(e) => setTo(e.target.value)} placeholder={user?.email || "you@example.com"}
+            aria-label="Send the test email to" data-testid="test-email-to" onFocus={onFocus} onBlur={onBlur}
+            style={{ ...T.input, flex: 1, minWidth: "240px", width: "auto", fontSize: "15px", padding: "12px 16px" }} />
+          <button type="button" onClick={sendTest} disabled={sending || !status?.configured} data-testid="send-test-email-btn"
+            style={{ ...T.btnPrimary, background: ACCENT, boxShadow: "none", padding: "12px 20px", fontSize: "15px", fontWeight: 600, borderRadius: "10px",
+              opacity: sending || !status?.configured ? 0.5 : 1, cursor: sending || !status?.configured ? "not-allowed" : "pointer" }}>
+            <Send size={16} /> {sending ? "Sending…" : "Send test email"}
+          </button>
+        </div>
+        <p style={{ ...noteStyle, margin: "8px 0 0" }}>Leave the address blank to send it to yourself.</p>
+        {result && (
+          <p role={result.ok ? "status" : "alert"} data-testid="test-email-result"
+            style={{ margin: "14px 0 0", padding: "12px 16px", borderRadius: "10px", fontFamily: fonts.body, fontSize: "15px", lineHeight: 1.5,
+              color: tone, backgroundColor: `${tone}14`, border: `1px solid ${tone}55`, overflowWrap: "anywhere" }}>{result.text}</p>
+        )}
+      </Row>
+    </div>
+  );
+}
 
 // Super admins: every Anthropic key on this server, the workspaces using it and its last 30 days.
 export default function ApiKeys() {
@@ -100,6 +161,8 @@ export default function ApiKeys() {
           {rows ? <ActivityTable rows={rows} showWorkspace /> : <p style={T.sectionSub}>Loading…</p>}
         </div>
       )}
+
+      <EmailSettings />
      </div>
     </div>
   );

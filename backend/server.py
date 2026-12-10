@@ -3178,6 +3178,45 @@ async def key_activity(instance_id: str = Depends(get_instance_access), task: Op
     }
 
 
+_EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+
+
+class TestEmailBody(BaseModel):
+    to: Optional[str] = None
+
+
+@api_router.get("/admin/email/status")
+async def email_status(current_user: dict = Depends(require_admin)):
+    """Super admins: is Resend set up (key present, never shown) and the address emails come from."""
+    return {"configured": bool(resend.api_key), "from": FROM_EMAIL}
+
+
+@api_router.post("/admin/email/test")
+async def send_test_email(body: TestEmailBody, current_user: dict = Depends(require_admin)):
+    """Super admins: send a test email through Resend and report Resend's own error if it fails
+    (verification and reset emails fall back to the log silently, so this is how to check)."""
+    if not resend.api_key:
+        raise HTTPException(status_code=400, detail="RESEND_API_KEY isn't set in BridgeBot's backend .env. "
+                                                    "Add it and restart BridgeBot.")
+    to = (body.to or current_user.get("email") or "").strip()
+    if not _EMAIL_RE.match(to):
+        raise HTTPException(status_code=400, detail="Enter a valid email address to send the test to.")
+    params = {
+        "from": FROM_EMAIL,
+        "to": [to],
+        "subject": "BridgeBot test email",
+        "html": "<div style=\"font-family:sans-serif\"><h2>BridgeBot</h2><p>This is a test email from BridgeBot. "
+                "If you can read this, verification and password reset emails will be delivered.</p></div>",
+    }
+    try:
+        result = await asyncio.to_thread(resend.Emails.send, params)
+    except Exception as e:  # Resend raises its own error types with a readable message
+        logger.error(f"Resend test email failed: {e}")
+        raise HTTPException(status_code=502, detail=f"Resend didn't send it: {e}")
+    logger.info(f"Test email sent to {to}")
+    return {"sent": True, "to": to, "from": FROM_EMAIL, "id": (result or {}).get("id") if isinstance(result, dict) else None}
+
+
 @api_router.get("/admin/keys")
 async def keys_overview(current_user: dict = Depends(require_admin)):
     """Super admins: every Anthropic key on this server (server-wide and workspace keys), the
