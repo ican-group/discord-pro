@@ -185,6 +185,7 @@ export const noteStyle = { fontFamily: fonts.body, fontSize: "14px", color: colo
 // left: the customer or member; right: everyone answering them.
 export const CHAT_KINDS = {
   customer: { label: "Customer", initial: "C", side: "left", bg: "#1f2937", border: "rgba(148,163,184,0.25)", text: "#e2e8f0", avatar: "#475569" },
+  user: { label: "User", initial: "U", side: "left", bg: "#1f2937", border: "rgba(148,163,184,0.25)", text: "#e2e8f0", avatar: "#475569" },
   member: { label: "Member", initial: "M", side: "left", bg: "#1f2937", border: "rgba(148,163,184,0.25)", text: "#e2e8f0", avatar: "#475569" },
   agent: { label: "Agent reply", initial: "A", side: "right", bg: "rgba(10,108,245,0.22)", border: "rgba(96,165,250,0.45)", text: "#93c5fd", avatar: ACCENT },
   staff: { label: "Staff", initial: "S", side: "right", bg: "rgba(10,108,245,0.22)", border: "rgba(96,165,250,0.45)", text: "#93c5fd", avatar: ACCENT },
