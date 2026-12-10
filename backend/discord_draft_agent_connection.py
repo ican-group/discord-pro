@@ -213,6 +213,7 @@ def _result_fields(result: Dict[str, Any]) -> Dict[str, Any]:
                           "reply": l.get("reply") or ""} for l in (result.get("live") or {}).get("lookups") or [] if l.get("ok")],
         "identifiers": [{k: i.get(k) for k in ("type", "value", "valid", "detail")} for i in result.get("identifiers") or []],
         "model": result.get("model"), "usage": result.get("usage") or {}, "agent_run_id": result.get("run_id"),
+        "offer_update": result.get("offer_update") or {"set": False},   # spec 036: redemption check offer
     }
 
 

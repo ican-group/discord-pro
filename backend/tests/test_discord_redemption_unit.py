@@ -1,0 +1,185 @@
+"""Redemption portal checks in Discord chat (spec 036): the bot asks before checking anything, checks
+an address on "yes", then offers the rest of the wallet."""
+import asyncio
+import os
+import sys
+from types import SimpleNamespace
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.dirname(HERE))
+for k, v in {"MONGO_URL": "mongodb://127.0.0.1:9/none", "DB_NAME": "none", "JWT_SECRET": "x",
+             "ADMIN_EMAIL": "a@example.com", "ADMIN_PASSWORD": "x", "APP_MODE": "api"}.items():
+    os.environ.setdefault(k, v)
+import redemption_check as rc  # noqa: E402
+
+# CIP-19 test vectors: a base address (key payment, key stake) and its reward address.
+BASE = "addr1qx2fxv2umyhttkxyxp8x0dlpdt3k6cwng5pxj3jhsydzer3n0d3vllmyqwsx5wktcd8cc3sq835lu7drv2xwl2wywfgse35a3x"
+STAKE = "stake1uyehkck0lajq8gr28t9uxnuvgcqrc6070x3k9r8048z8y5gh6ffgw"
+ENTERPRISE = "addr1vx2fxv2umyhttkxyxp8x0dlpdt3k6cwng5pxj3jhsydzers66hrl8"
+SCRIPT = "addr1z8phkx6acpnf78fuvxn0mkew3l0fd058hzquvz7w36x4gten0d3vllmyqwsx5wktcd8cc3sq835lu7drv2xwl2wywfgs9yc0hh"
+TX = "a" * 64
+NIGHT = rc.NIGHT_UNIT
+
+
+def test_addresses_and_stake_key():
+    text = f"my wallet is {BASE}, also {BASE} and a typo {BASE[:-1]}x"
+    assert rc.find_addresses(text) == [BASE]
+    assert rc.stake_address(BASE) == STAKE
+    assert rc.stake_address(ENTERPRISE) is None and rc.find_addresses(ENTERPRISE) == [ENTERPRISE]
+    assert rc.payment_kind(BASE) == "wallet" and rc.payment_kind(SCRIPT) == "script"
+    assert rc.wallet_offer(ENTERPRISE) is None and rc.wallet_offer(BASE)["stage"] == "wallet"
+
+
+def test_yes_detection():
+    for yes in ("yes", "Yes please!", "yeah", "sure", "ok", "go ahead", "y"):
+        assert rc.is_yes(yes), yes
+    for other in ("no", "yes but first tell me about staking rewards", "what?", ""):
+        assert not rc.is_yes(other), other
+
+
+def _chat(receipt_reply="NIGHT receipts: none", wallet=None, source=None):
+    calls = []
+
+    async def chat(message):
+        calls.append(message)
+        if "/accounts/" in message:
+            return {"ok": True, "reply": "done", "raw_json": [{"endpoint": f"/api/accounts/{STAKE}/addresses",
+                                                               "data": [{"address": a} for a in wallet or []]}]}
+        if message.startswith("/raw"):
+            return {"ok": True, "reply": "done", "raw_json": [{"endpoint": f"/api/txs/{TX}/utxos", "data": source}]}
+        return {"ok": True, "reply": receipt_reply}
+    return chat, calls
+
+
+def test_address_check_reports_schedule_receipt_and_payout(monkeypatch):
+    async def schedule(address, client=None, url=None):
+        return {"ok": True, "thaws": [{"date": "2026-11-01", "amount": "1,000.000000 NIGHT", "raw": 10**9,
+                                       "status": "redeemed", "tx": TX}], "error": None}
+    monkeypatch.setattr(rc, "thaw_schedule", schedule)
+    source = {"hash": TX, "inputs": [{"address": SCRIPT, "amount": [{"unit": NIGHT, "quantity": "1000000000"}]}]}
+    chat, calls = _chat(f"NIGHT receipt: block_time=1793491200 | 1,000 NIGHT | {TX}", source=source)
+    result = asyncio.run(rc.check_address(chat, BASE))
+    text = rc.address_report(result)
+    assert "2026-11-01: 1,000.000000 NIGHT, redeemed" in text and "the latest NIGHT receipt" in text
+    assert "Latest NIGHT receipt: 1,000 NIGHT on 2026-11-01" in text
+    assert "redemption payout" in text and "matches the redeemed thaw of 2026-11-01" in text
+    assert len(calls) == 2
+
+
+def test_wallet_check_limits_and_reports(monkeypatch):
+    async def schedule(address, client=None, url=None):
+        return {"ok": True, "thaws": [], "error": None, "none_found": True}
+    monkeypatch.setattr(rc, "thaw_schedule", schedule)
+    others = [rc.bech32_encode("addr", bytes([0x01]) + bytes([n]) * 28 + rc._payload(BASE)[29:]) for n in range(7)]
+    chat, calls = _chat(wallet=[BASE, *others, "not-an-address"])
+    wallet = asyncio.run(rc.check_wallet(chat, BASE))
+    assert wallet["ok"] and wallet["total"] == 7 and len(wallet["results"]) == rc.WALLET_LIMIT == 5
+    assert BASE not in [r["address"] for r in wallet["results"]]
+    text = rc.wallet_report(wallet)
+    assert text.startswith("I checked 5 other addresses in this wallet (of 7).")
+    assert "None of them has a NIGHT allocation" in text
+    no_stake = asyncio.run(rc.check_wallet(chat, ENTERPRISE))
+    assert not no_stake["ok"] and "no stake key" in no_stake["error"]
+
+
+class Offers:
+    def __init__(self):
+        self.rows = {}
+
+    async def find_one(self, q, projection=None):
+        row = self.rows.get(q["_id"])
+        return dict(row) if row and row["expires_at"] > q["expires_at"]["$gt"] else None
+
+    async def replace_one(self, q, doc, upsert=False):
+        self.rows[q["_id"]] = doc
+
+    async def delete_one(self, q):
+        self.rows.pop(q["_id"], None)
+
+
+def _server(monkeypatch, offers):
+    import server
+
+    async def bot_config(*a, **k):
+        return {}
+    monkeypatch.setattr(server, "db", SimpleNamespace(discord_redemption_offers=offers,
+                                                      bot_config=SimpleNamespace(find_one=bot_config)))
+    return server
+
+
+def test_bot_asks_first_and_checks_only_on_yes(monkeypatch):
+    offers = Offers()
+    server = _server(monkeypatch, offers)
+    checked = []
+
+    async def check_address(chat, address, client=None, with_source=True):
+        checked.append(address)
+        return {"address": address, "schedule": {"ok": True, "thaws": [], "none_found": True},
+                "receipt": {"ok": True, "night": {"received": False}}}
+
+    async def no_lookup(instance_id, text, *a, **k):
+        assert BASE not in text, "nothing is looked up before the member says yes"
+        return {"context": "", "reply": None, "hint": ""}
+
+    async def kb(*a, **k):
+        return ""
+
+    async def claude(session_id, text, system_prompt, **kw):
+        assert (rc.ADDRESS_HINT in system_prompt) == (BASE in text)
+        return "Thanks for the address!"
+    monkeypatch.setattr(rc, "check_address", check_address)
+    monkeypatch.setattr(server, "_api_lookup_context", no_lookup)
+    monkeypatch.setattr(server, "search_knowledge", kb)
+    monkeypatch.setattr(server, "get_tone_examples_text", kb)
+    monkeypatch.setattr(server, "call_claude", claude)
+    monkeypatch.setattr(server.agentconn, "agent_url", lambda: "http://gridscan")
+    run = asyncio.run
+
+    def reply(text, extras):
+        return run(server._discord_reply("i", {}, text, "discord_7", is_mentioned=True, is_dm=False, channel_id="55",
+                                         guild_id="1", author_id="7", author_name="m", extras=extras))
+    extras = {}
+    first = reply(f"where is my NIGHT? {BASE}", extras)
+    assert first.startswith("Thanks for the address!") and rc.OFFER_MARKER in first and not checked
+    assert extras["offer_update"] == {"stage": "address", "address": BASE}
+    run(server._set_redemption_offer("i", "55", "7", extras["offer_update"]))   # the reply was sent
+
+    extras = {}
+    second = reply("yes please", extras)
+    assert checked == [BASE] and "Here's what I found" in second and "other addresses in this wallet" in second
+    assert extras["redemption"] and extras["offer_update"] == {"stage": "wallet", "address": BASE}
+    run(server._set_redemption_offer("i", "55", "7", extras["offer_update"]))
+
+    extras = {}
+    third = reply("actually, how do I stake?", extras)          # anything but yes cancels the offer
+    assert third == "Thanks for the address!" and extras["offer_update"] is None and checked == [BASE]
+
+
+def test_draft_keeps_the_offer_until_staff_post_it(monkeypatch):
+    import server
+    import discord_draft_agent_connection as da
+
+    async def live_reply(instance_id, cfg, text, session_id, **kw):
+        kw["extras"]["offer_update"] = {"stage": "address", "address": BASE}
+        return f"Thanks!\n\n{rc.offer_text(kw['extras']['offer_update'])}"
+
+    async def bot_config(*a, **k):
+        return {}
+    monkeypatch.setattr(server, "_discord_reply", live_reply)
+    monkeypatch.setattr(server, "db", SimpleNamespace(bot_config=SimpleNamespace(find_one=bot_config)))
+    monkeypatch.setattr(server, "_shared_discord_client", SimpleNamespace(user=SimpleNamespace(id=999)))
+
+    class Channel:
+        id, name = 55, "support"
+
+        def history(self, limit, before):
+            async def gen():
+                if False:
+                    yield None
+            return gen()
+    author = SimpleNamespace(id=7, display_name="m", name="m", bot=False, roles=[])
+    trigger = SimpleNamespace(id=1, channel=Channel(), guild=SimpleNamespace(id=1), author=author, content=BASE,
+                              mentions=[], reference=None, created_at=__import__("datetime").datetime(2026, 12, 10))
+    result = asyncio.run(server._bot_draft("i", {}, trigger, ""))
+    assert result["offer_update"] == {"set": True, "offer": {"stage": "address", "address": BASE}}
+    assert da._result_fields(result)["offer_update"]["set"]
