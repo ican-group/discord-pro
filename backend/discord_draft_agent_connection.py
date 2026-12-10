@@ -176,7 +176,8 @@ STATE_NEW, STATE_ANSWERED = "new", "answered"
 FEED_NEW = (STATE_NEW, STATE_PENDING, STATE_POSTING)
 FEED_REPLIED = (STATE_POSTED, STATE_ANSWERED, STATE_DISMISSED)
 OPEN_STATES = (STATE_NEW, STATE_PENDING)            # can be answered, posted or marked "No reply needed"
-LIST_STATES = ("new", "replied")
+LIST_STATES = ("new", "replies", "replied", "open")   # new: @mentions of the bot; replies: Replies to the bot (spec 037); open: all
+FEED_HISTORY = 60                                 # messages shown in the live channel feed
 NO_REPLY_NEEDED = "No reply needed"
 SUPERSEDED = "Replaced by a newer draft for the same conversation."
 _KB_EXCERPT = 600
@@ -242,6 +243,28 @@ def list_view(doc: Dict[str, Any]) -> Dict[str, Any]:
             "replied_at": doc.get("posted_at") or doc.get("answered_at") or doc.get("dismissed_at")}
 
 
+def feed_message(message, staff_role_name: str, bot_id: Optional[str], doc: Optional[Dict[str, Any]],
+                 replied_to: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """One message of the live channel feed (spec 037): who wrote it, what it replies to, whether it
+    @mentions or replies to the bot, and its feed item (draft) when it has one."""
+    author = message.author
+    ref = getattr(message, "reference", None)
+    role = "bot" if author.bot else "staff" if has_staff_role(author, staff_role_name) else "user"
+    mentions = bool(bot_id) and any(str(getattr(u, "id", "")) == str(bot_id) for u in (getattr(message, "mentions", None) or []))
+    return {
+        "id": str(message.id), "author_name": getattr(author, "display_name", None) or author.name, "role": role,
+        "is_me": bool(bot_id) and str(author.id) == str(bot_id),
+        # clean_content shows mentions as Discord does (@Name, #channel) instead of <@123...>
+        "content": getattr(message, "clean_content", None) or message.content or "", "created_at": message.created_at.isoformat(),
+        "attachments": [a.filename for a in (getattr(message, "attachments", None) or []) if getattr(a, "filename", None)],
+        "reference_id": str(ref.message_id) if ref and getattr(ref, "message_id", None) else None,
+        "replied_to": replied_to, "mentions_bot": mentions,
+        "replies_to_bot": bool(replied_to and replied_to.get("is_me")),
+        "draft": None if not doc else {"id": doc["_id"], "state": doc.get("state"), "has_draft": bool(doc.get("agent_status")),
+                                       "reply_kind": reply_kind(doc)},
+    }
+
+
 def _role(entry: Dict[str, Any]) -> str:
     author = entry["author"]
     return "bot" if author["bot"] else "staff" if author["is_staff"] else "user"
@@ -280,8 +303,9 @@ class DraftStore:
             self._indexed = True
 
     async def ingest(self, instance_id: str, message, guild_id: Optional[str] = None, follow_up: bool = False,
-                     follow_up_of: Optional[str] = None) -> Optional[Dict[str, Any]]:
-        """Store a member message as New (no agent run). follow_up: it replies to the bot's answer."""
+                     follow_up_of: Optional[str] = None, mentions_bot: bool = False) -> Optional[Dict[str, Any]]:
+        """Store a member message as New (no agent run). follow_up: it replies to the bot's message;
+        mentions_bot: it @mentions the bot (spec 037: the New and Replies lists)."""
         await self._ensure_indexes()
         channel = message.channel
         key = draft_key(instance_id, str(message.id))
@@ -294,7 +318,7 @@ class DraftStore:
                         "author_name": getattr(message.author, "display_name", None) or message.author.name,
                         "content": message.content or "", "created_at": message.created_at.isoformat()},
             "reference_id": str(ref.message_id) if ref and getattr(ref, "message_id", None) else None,
-            "follow_up": bool(follow_up), "follow_up_of": follow_up_of,
+            "follow_up": bool(follow_up), "follow_up_of": follow_up_of, "mentions_bot": bool(mentions_bot),
             "state": STATE_NEW, "created_at": now, "updated_at": now,
         }
         await self.c.update_one({"_id": key}, {"$setOnInsert": doc}, upsert=True)
@@ -347,17 +371,54 @@ class DraftStore:
     def _states(feed: str) -> List[str]:
         return list(FEED_REPLIED if feed == "replied" else FEED_NEW)
 
-    async def list(self, instance_id: str, feed: str = "new", limit: int = 100) -> List[Dict[str, Any]]:
+    @staticmethod
+    def _mention_query(bot_id: Optional[str]) -> Dict[str, Any]:
+        """Messages that @mention the bot: flagged when stored, or (for messages stored before the flag)
+        with the bot's mention in their text."""
+        ors: List[Dict[str, Any]] = [{"mentions_bot": True}]
+        if bot_id and str(bot_id).isdigit():
+            ors.append({"trigger.content": {"$regex": f"<@!?{bot_id}>"}})
+        return {"$or": ors}
+
+    def _list_query(self, instance_id: str, feed: str, bot_id: Optional[str] = None) -> Dict[str, Any]:
+        q: Dict[str, Any] = {"instance_id": instance_id, "state": {"$in": self._states(feed)}}
+        if feed == "new":
+            q.update(self._mention_query(bot_id))
+        elif feed == "replies":
+            q["follow_up"] = True
+        return q
+
+    async def list(self, instance_id: str, feed: str = "new", limit: int = 100, bot_id: Optional[str] = None) -> List[Dict[str, Any]]:
+        """new: open messages that @mention the bot; replies: open Replies to the bot's messages;
+        replied: answered messages (kept for the API)."""
         await self._ensure_indexes()
         order = "updated_at" if feed == "replied" else "created_at"
-        cursor = self.c.find({"instance_id": instance_id, "state": {"$in": self._states(feed)}}).sort(order, -1).limit(limit)
+        cursor = self.c.find(self._list_query(instance_id, feed, bot_id)).sort(order, -1).limit(limit)
         return [list_view(d) async for d in cursor]
 
-    async def counts(self, instance_id: str) -> Dict[str, int]:
+    async def counts(self, instance_id: str, bot_id: Optional[str] = None) -> Dict[str, int]:
+        """new: open @mentions; replies (and follow_ups, the older name): open Replies to the bot; open:
+        every open message; replied: answered messages."""
         q = {"instance_id": instance_id}
-        return {"new": await self.c.count_documents({**q, "state": {"$in": list(FEED_NEW)}}),
-                "replied": await self.c.count_documents({**q, "state": {"$in": list(FEED_REPLIED)}}),
-                "follow_ups": await self.c.count_documents({**q, "state": {"$in": list(FEED_NEW)}, "follow_up": True})}
+        replies = await self.c.count_documents(self._list_query(instance_id, "replies"))
+        return {"new": await self.c.count_documents(self._list_query(instance_id, "new", bot_id)),
+                "replies": replies, "follow_ups": replies,
+                "open": await self.c.count_documents({**q, "state": {"$in": list(FEED_NEW)}}),
+                "replied": await self.c.count_documents({**q, "state": {"$in": list(FEED_REPLIED)}})}
+
+    async def by_triggers(self, instance_id: str, message_ids: List[str]) -> Dict[str, Dict[str, Any]]:
+        """The feed items for these Discord message ids, by message id (for the live channel feed)."""
+        keys = [draft_key(instance_id, m) for m in message_ids]
+        out: Dict[str, Dict[str, Any]] = {}
+        async for d in self.c.find({"_id": {"$in": keys}, "instance_id": instance_id}):
+            out[str((d.get("trigger") or {}).get("id"))] = d
+        return out
+
+    async def open_counts_by_channel(self, instance_id: str) -> Dict[str, int]:
+        out: Dict[str, int] = {}
+        async for d in self.c.find({"instance_id": instance_id, "state": {"$in": list(FEED_NEW)}}, {"channel_id": 1}):
+            out[str(d.get("channel_id"))] = out.get(str(d.get("channel_id")), 0) + 1
+        return out
 
     async def get(self, instance_id: str, key: str) -> Optional[Dict[str, Any]]:
         return await self.c.find_one({"_id": key, "instance_id": instance_id})

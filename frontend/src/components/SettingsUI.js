@@ -1,3 +1,4 @@
+import { useEffect, useRef } from "react";
 import { Save, ChevronDown } from "lucide-react";
 import { colors, fonts, T } from "@/theme";
 
@@ -178,3 +179,83 @@ export function SummaryBar({ children, testId }) {
 
 export const textareaStyle = { ...T.textarea, fontSize: "15px", padding: "12px 16px", minHeight: "120px" };
 export const noteStyle = { fontFamily: fonts.body, fontSize: "14px", color: colors.text.secondary, margin: "10px 0 0", lineHeight: 1.55 };
+
+// ---------- chat (Zendesk Drafts and Discord Drafts conversations) ----------
+
+// left: the customer or member; right: everyone answering them.
+export const CHAT_KINDS = {
+  customer: { label: "Customer", initial: "C", side: "left", bg: "#1f2937", border: "rgba(148,163,184,0.25)", text: "#e2e8f0", avatar: "#475569" },
+  member: { label: "Member", initial: "M", side: "left", bg: "#1f2937", border: "rgba(148,163,184,0.25)", text: "#e2e8f0", avatar: "#475569" },
+  agent: { label: "Agent reply", initial: "A", side: "right", bg: "rgba(10,108,245,0.22)", border: "rgba(96,165,250,0.45)", text: "#93c5fd", avatar: ACCENT },
+  staff: { label: "Staff", initial: "S", side: "right", bg: "rgba(10,108,245,0.22)", border: "rgba(96,165,250,0.45)", text: "#93c5fd", avatar: ACCENT },
+  bot: { label: "Bot", initial: "B", side: "right", bg: "rgba(139,92,246,0.18)", border: "rgba(167,139,250,0.45)", text: "#c4b5fd", avatar: "#7c3aed" },
+  note: { label: "Internal note", initial: "N", side: "right", bg: "rgba(245,158,11,0.14)", border: "rgba(245,158,11,0.45)", text: "#fcd34d", avatar: "#b45309" },
+};
+
+// A framed conversation on a darker background: a header with the count and a colour key, then messages.
+// scrollKey: when it changes, the panel scrolls to the newest message at the bottom (if it was already
+// near the bottom, so reading older messages isn't interrupted). header: extra controls in the header.
+export function ChatPanel({ title = "Conversation", count, kinds = [], note, children, maxHeight = "60vh", testId, label, scrollKey, header, flush = false }) {
+  const listRef = useRef(null);
+  const seen = useRef(null);
+  useEffect(() => {
+    const el = listRef.current;
+    if (!el || scrollKey === undefined) return;
+    const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 160;
+    if (seen.current === null || nearBottom) el.scrollTop = el.scrollHeight;
+    seen.current = scrollKey;
+  }, [scrollKey]);
+  return (
+    <section aria-label={label || title} data-testid={testId} style={{ marginTop: flush ? 0 : 16, marginBottom: 4, backgroundColor: "#070c18",
+      border: `1px solid ${colors.border.default}`, borderRadius: "14px", overflow: "hidden" }}>
+      <div style={{ display: "flex", alignItems: "center", gap: "10px", flexWrap: "wrap", padding: "12px 18px",
+        backgroundColor: colors.bg.surface, borderBottom: `1px solid ${colors.border.default}` }}>
+        <span style={{ fontFamily: fonts.heading, fontSize: "16px", fontWeight: 600, color: colors.text.primary }}>{title}</span>
+        {header}
+        {count > 0 && <span style={{ fontFamily: fonts.body, fontSize: "13px", color: colors.text.secondary }}>
+          {count} message{count === 1 ? "" : "s"}</span>}
+        <span style={{ marginLeft: "auto", display: "flex", gap: "12px", flexWrap: "wrap", fontFamily: fonts.body, fontSize: "12px", color: colors.text.secondary }}>
+          {kinds.map((kind) => (
+            <span key={kind} style={{ display: "inline-flex", alignItems: "center", gap: "6px" }}>
+              <span style={{ width: "10px", height: "10px", borderRadius: "3px", backgroundColor: CHAT_KINDS[kind].bg,
+                border: `1px solid ${CHAT_KINDS[kind].border}` }} />{CHAT_KINDS[kind].label}
+            </span>
+          ))}
+        </span>
+      </div>
+      {note && <p style={{ fontFamily: fonts.body, fontSize: "13px", color: colors.text.secondary, margin: 0, padding: "10px 18px 0" }}>{note}</p>}
+      <ol ref={listRef} style={{ display: "grid", gap: 14, padding: "16px 18px 20px", margin: 0, listStyle: "none", maxHeight, overflowY: "auto" }}>
+        {children}
+      </ol>
+    </section>
+  );
+}
+
+// One message. who: the name or number shown after the label. highlight: the message being answered.
+export function ChatMessage({ kind, label, who, when, children, attachments, highlight, dashed, footer, testId, quote }) {
+  const k = CHAT_KINDS[kind] || CHAT_KINDS.member;
+  const right = k.side === "right";
+  return (
+    <li data-testid={testId} style={{ display: "flex", gap: "10px", alignItems: "flex-end", flexDirection: right ? "row-reverse" : "row" }}>
+      <span aria-hidden="true" style={{ width: "30px", height: "30px", borderRadius: "50%", flexShrink: 0, display: "flex", alignItems: "center",
+        justifyContent: "center", fontFamily: fonts.body, fontSize: "12px", fontWeight: 700, color: "#fff", backgroundColor: k.avatar }}>{k.initial}</span>
+      <div style={{ maxWidth: "82%", minWidth: 0 }}>
+        <p style={{ fontFamily: fonts.body, fontSize: "12px", color: colors.text.secondary, margin: "0 4px 4px", textAlign: right ? "right" : "left" }}>
+          <strong style={{ color: k.text }}>{label || k.label}</strong>{who && ` · ${who}`}{when && ` · ${when}`}
+        </p>
+        <div style={{ padding: "10px 14px", borderRadius: "14px", fontFamily: fonts.body, fontSize: "14px", lineHeight: 1.55, color: colors.text.primary,
+          backgroundColor: k.bg, border: `1px ${dashed ? "dashed" : "solid"} ${k.border}`,
+          boxShadow: highlight ? `0 0 0 2px ${colors.brand.light}` : "none",
+          borderBottomRightRadius: right ? "4px" : "14px", borderBottomLeftRadius: right ? "14px" : "4px" }}>
+          {quote && <p style={{ fontSize: "12px", color: colors.text.secondary, margin: "0 0 6px", paddingLeft: "8px",
+            borderLeft: `2px solid ${colors.border.default}`, overflowWrap: "anywhere" }}>{quote}</p>}
+          <p style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere", margin: 0 }}>{children}</p>
+          {attachments?.length > 0 && (
+            <p style={{ fontSize: "12px", color: colors.text.secondary, margin: "8px 0 0", overflowWrap: "anywhere" }}>📎 {attachments.join(", ")}</p>
+          )}
+        </div>
+        {footer && <div style={{ margin: "6px 4px 0", textAlign: right ? "right" : "left" }}>{footer}</div>}
+      </div>
+    </li>
+  );
+}

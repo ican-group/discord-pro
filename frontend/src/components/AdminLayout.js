@@ -93,7 +93,7 @@ export default function AdminLayout() {
   const navigate = useNavigate();
   const [dropdownOpen, setDropdownOpen] = useState(false);
 
-  // Discord Drafts feed (spec 034): New messages and follow-ups for the sidebar badge, checked every
+  // Discord Drafts (spec 034, 037): @mentions and Replies to the bot for the sidebar badge, checked every
   // minute; a new follow-up (a member replied to the bot's answer) also shows a notification.
   const [feed, setFeed] = useState(null);
   const lastFollowUps = useRef(null);
@@ -105,8 +105,8 @@ export default function AdminLayout() {
       if (stopped) return;
       setFeed(data);
       if (lastFollowUps.current !== null && data.follow_ups > lastFollowUps.current) {
-        toast("A member replied to an answer in Discord", {
-          description: "It's in Discord Drafts → New, marked as a follow-up.",
+        toast("A member replied to the bot in Discord", {
+          description: "It's in Discord Drafts → Replies.",
           action: { label: "Open", onClick: () => navigate("/admin/discord-drafts") },
         });
       }
@@ -270,11 +270,11 @@ export default function AdminLayout() {
                 >
                   <Icon size={16} />
                   {label}
-                  {path === "/admin/discord-drafts" && feed?.new > 0 && (
-                    <span data-testid="discord-feed-badge" title={`${feed.new} new${feed.follow_ups ? `, ${feed.follow_ups} follow-up${feed.follow_ups === 1 ? "" : "s"}` : ""}`}
+                  {path === "/admin/discord-drafts" && (feed?.new || 0) + (feed?.follow_ups || 0) > 0 && (
+                    <span data-testid="discord-feed-badge" title={`${feed.new || 0} @mention${feed.new === 1 ? "" : "s"}, ${feed.follow_ups || 0} repl${feed.follow_ups === 1 ? "y" : "ies"} to the bot`}
                       style={{ marginLeft: "auto", minWidth: "20px", padding: "1px 6px", borderRadius: "10px", fontSize: "11px", fontWeight: 600, textAlign: "center",
                         color: "#fff", backgroundColor: feed.follow_ups ? colors.brand.warning : colors.brand.blue }}>
-                      {feed.new}
+                      {(feed.new || 0) + (feed.follow_ups || 0)}
                     </span>
                   )}
                 </NavLink>
