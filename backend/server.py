@@ -33,6 +33,7 @@ import agent_connection as agentconn
 import ticket_agent_connection as ticketagent
 import key_usage
 import discord_draft_agent_connection as draftagent
+import redemption_check as redemption
 from collections import deque
 
 import anthropic
@@ -1808,7 +1809,10 @@ async def _bot_draft(instance_id: str, cfg: dict, trigger, staff_role: str) -> d
     elif extras.get("files"):
         reason = (f"The bot would also attach {len(extras['files'])} file(s) with the full lookup result; "
                   "posting from here sends the text only.")
-    return draftagent.bot_result(payload, reply, model=_current_model_id(bot_config.get("model")), reason=reason)
+    result = draftagent.bot_result(payload, reply, model=_current_model_id(bot_config.get("model")), reason=reason)
+    if "offer_update" in extras:   # spec 036: saved when staff post the reply
+        result["offer_update"] = {"set": True, "offer": extras["offer_update"]}
+    return result
 
 
 async def _remember_discord_exchange(instance_id: str, author_id: str, question: str, reply: str) -> None:
@@ -1864,17 +1868,89 @@ async def _sync_guild_nickname(token: str, guild_id: str, name: str):
         logger.warning(f"Nickname sync exception for guild {guild_id}: {e}")
 
 
+def _redemption_chat(instance_id: str, bot_config: dict):
+    """GridScan agent calls for redemption checks: a fresh session each, with the API Integrations key
+    when set, logged in API key activity. None when the agent isn't set up on this server."""
+    if not agentconn.agent_url():
+        return None
+
+    async def chat(message: str) -> dict:
+        return await _agent_chat(instance_id, bot_config, message, f"discord-redemption-{uuid.uuid4().hex}", "discord")
+    return chat
+
+
+async def _redemption_step(instance_id: str, bot_config: dict, text: str, channel_id: str, author_id: str,
+                           typing=None) -> dict:
+    """Spec 036. {"reply"}: the member said yes to an open offer, so this is the check's result (with
+    the next offer, if any). {"offer"}: the message has a Cardano address, so the reply ends with an
+    offer to check it. "offer_update": the member's open offer after this reply (None clears it)."""
+    out: dict = {}
+    try:
+        now = datetime.now(timezone.utc).isoformat()
+        pending = await db.discord_redemption_offers.find_one(
+            {"_id": redemption.offer_key(instance_id, channel_id, author_id), "expires_at": {"$gt": now}}, {"_id": 0})
+        if pending and redemption.is_yes(text):
+            chat = _redemption_chat(instance_id, bot_config)
+            following = None
+            async with (typing() if typing else contextlib.nullcontext()):
+                if pending["stage"] == "address":
+                    reply = redemption.address_report(await redemption.check_address(chat, pending["address"]))
+                    following = redemption.wallet_offer(pending["address"]) if chat else None
+                elif chat:
+                    reply = redemption.wallet_report(await redemption.check_wallet(chat, pending["address"]))
+                else:
+                    reply = "I can't look up the rest of the wallet right now, sorry: the lookup service isn't set up."
+            if following:
+                reply = f"{reply}\n\n{redemption.offer_text(following)}"
+            logger.info(f"[redemption] instance={instance_id[:12]} channel={channel_id} checked: {pending['stage']}")
+            return {"reply": reply, "offer_update": following}
+        if pending:
+            out["offer_update"] = None          # anything but yes cancels the offer
+        addresses = redemption.find_addresses(text)
+        if addresses:
+            out["offer"] = redemption.address_offer(addresses[0])
+    except Exception as e:
+        logger.warning(f"[redemption] instance={instance_id[:12]} failed: {type(e).__name__}: {e}")
+    return out
+
+
+async def _set_redemption_offer(instance_id: str, channel_id: str, author_id: str, offer: Optional[dict]) -> None:
+    """Save the member's open offer once the reply that makes it is posted (None clears it)."""
+    try:
+        key = redemption.offer_key(instance_id, str(channel_id), str(author_id))
+        if offer:
+            await db.discord_redemption_offers.replace_one(
+                {"_id": key}, {**offer, "instance_id": instance_id, "expires_at": redemption.expires_at()}, upsert=True)
+        else:
+            await db.discord_redemption_offers.delete_one({"_id": key})
+    except Exception as e:
+        logger.warning(f"[redemption] couldn't save the offer: {type(e).__name__}: {e}")
+
+
 async def _discord_reply(instance_id: str, live_cfg: dict, user_text: str, session_id: str, *,
                          is_mentioned: bool, is_dm: bool, channel_id: str, guild_id: Optional[str], author_id: str,
                          author_name: str, typing=None, extras: Optional[dict] = None, task: str = "discord_reply",
                          remember: bool = True, seed: Optional[List[Dict[str, str]]] = None) -> Optional[str]:
     """The Discord bot's answer to one message, or None to stay silent (passive mode). Moved out of
     on_message unchanged (spec 018), except that a direct lookup reply — one short question or an
-    input problem — is sent as is. Passive messages (not mentioned, not a DM) never trigger lookups."""
+    input problem — is sent as is. Passive messages (not mentioned, not a DM) never trigger lookups.
+
+    Redemption portal checks (spec 036): a message with a Cardano address gets an offer to check it,
+    and nothing is looked up for it until the member says yes. extras["offer_update"] (when present) is
+    the member's open offer after this reply (None: no offer); the caller saves it once the reply is
+    posted."""
     bot_config = await db.bot_config.find_one({"instance_id": instance_id}, {"_id": 0}) or {}
+    step = await _redemption_step(instance_id, bot_config, user_text, channel_id, author_id, typing)
+    if extras is not None and "offer_update" in step:
+        extras["offer_update"] = step["offer_update"]
+    if step.get("reply"):
+        if extras is not None:
+            extras["redemption"] = True
+        return step["reply"]
+    offer = step.get("offer")
     knowledge = await search_knowledge(user_text, instance_id)
     passive_msg = live_cfg.get("passive_mode", False) and not is_mentioned and not is_dm
-    looked = {"context": "", "reply": None, "hint": ""} if passive_msg \
+    looked = {"context": "", "reply": None, "hint": ""} if passive_msg or offer \
         else await _api_lookup_context(instance_id, user_text, bot_config, "discord", conversation=f"discord:{author_id}:{channel_id}",
                                        typing=typing)
     lookup = looked["context"]
@@ -1898,7 +1974,8 @@ async def _discord_reply(instance_id: str, live_cfg: dict, user_text: str, sessi
     passive_mode = bool(live_cfg.get("passive_mode", False))
     # In passive mode, allow the LLM to skip unless the user @mentioned the bot or DM'd it
     allow_skip = passive_mode and not is_mentioned and not is_dm
-    system_prompt = build_system_prompt(bot_config, knowledge, tone, passive_mode=passive_mode, allow_skip=allow_skip, lookup_context=lookup, lookup_hint=looked.get("hint", ""))
+    hint = " ".join(h for h in (looked.get("hint", ""), redemption.ADDRESS_HINT if offer else "") if h)
+    system_prompt = build_system_prompt(bot_config, knowledge, tone, passive_mode=passive_mode, allow_skip=allow_skip, lookup_context=lookup, lookup_hint=hint)
     async with (typing() if typing else contextlib.nullcontext()):
         response = await call_claude(session_id, user_text, system_prompt, instance_id=instance_id, platform="discord", model=bot_config.get("model"), instance_api_key=key_usage.discord_key(live_cfg) or bot_config.get("api_key"), effort=bot_config.get("effort"), task=task, ref="DM" if is_dm else None, key_source="discord" if key_usage.discord_key(live_cfg) else None, remember=remember, seed=seed)
     # Passive mode: detect [SKIP] sentinel and stay silent
@@ -1917,6 +1994,10 @@ async def _discord_reply(instance_id: str, live_cfg: dict, user_text: str, sessi
         except Exception as _e:
             logger.warning(f"Failed to log passive skip: {_e}")
         return None
+    if offer and response:
+        response = f"{response}\n\n{redemption.offer_text(offer)}"
+        if extras is not None:
+            extras["offer_update"] = offer
     return response
 
 
@@ -2130,6 +2211,10 @@ async def start_shared_discord_bot(token: str):
                                                                  for f in files[:10]])
                     else:
                         await message.channel.send(chunk)
+                if "offer_update" in extras:       # spec 036: the offer is open once the reply is sent
+                    await _set_redemption_offer(instance_id, channel_id, str(message.author.id), extras["offer_update"])
+                if extras.get("redemption"):       # the check's result, for the bot's memory of the member
+                    await _remember_discord_exchange(instance_id, str(message.author.id), user_text, response)
             except Exception as e:
                 logger.error(f"Discord message error (instance={instance_id}): {type(e).__name__}: {e}", exc_info=True)
                 err_kind = type(e).__name__
@@ -5758,6 +5843,10 @@ async def post_discord_draft(draft_id: str, body: DiscordDraftPost, instance_id:
     saved = await _draft_store.mark_posted(instance_id, draft_id, reviewer, text, str(first.id))
     await _remember_discord_exchange(instance_id, str(doc["trigger"].get("author_id")),
                                      _without_bot_mention(doc["trigger"].get("content") or ""), text)
+    update = doc.get("offer_update") or {}
+    if update.get("set"):   # spec 036: the redemption check offer is open once it's posted (unless staff removed it)
+        offer = update.get("offer") if redemption.OFFER_MARKER in text else None
+        await _set_redemption_offer(instance_id, doc.get("channel_id") or "", str(doc["trigger"].get("author_id")), offer)
     try:  # also list it under Conversations, like the bot's own Discord replies (already posted either way)
         await save_conversation(session_id=f"discord_{doc['trigger'].get('author_id')}",
                                 user_message=doc["trigger"].get("content") or "", bot_response=text, platform="discord",
