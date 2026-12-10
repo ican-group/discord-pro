@@ -4,7 +4,8 @@ import { useAuth } from "@/context/AuthContext";
 import api from "@/utils/api";
 import { Bot, CheckCircle2, Clock, Headphones, Inbox, MailOpen, RefreshCw, Settings, ShieldAlert } from "lucide-react";
 import { colors, fonts, T } from "@/theme";
-import { ACCENT, TAB_SCALE, PAGE_COLUMN, S, Pill, PageHeader, TabBar, SummaryItem, SummaryDivider, SummaryBar, OutlineButton } from "@/components/SettingsUI";
+import { ACCENT, TAB_SCALE, PAGE_COLUMN, S, Pill, PageHeader, TabBar, SummaryItem, SummaryDivider, SummaryBar, OutlineButton,
+  ChatPanel, ChatMessage } from "@/components/SettingsUI";
 
 const reviewStyles = {
   needs_summary: { color: "#fecaca", borderColor: "#ef4444", label: "Needs summary" },
@@ -14,26 +15,12 @@ const reviewStyles = {
   unavailable: { color: "#cbd5e1", borderColor: "#64748b", label: "Status unavailable" },
 };
 
-// The ticket conversation as a chat (spec: Zendesk Drafts look): the customer on the left, agents'
-// public replies and internal notes on the right, each in its own colour, on a darker panel.
-const CHAT_KINDS = {
-  customer: { label: "Customer", initial: "C", bg: "#1f2937", border: "rgba(148,163,184,0.25)", text: "#e2e8f0", avatar: "#475569" },
-  agent: { label: "Agent reply", initial: "A", bg: "rgba(10,108,245,0.22)", border: "rgba(96,165,250,0.45)", text: "#93c5fd", avatar: "#0A6CF5" },
-  note: { label: "Internal note", initial: "N", bg: "rgba(245,158,11,0.14)", border: "rgba(245,158,11,0.45)", text: "#fcd34d", avatar: "#b45309" },
-};
+// The ticket conversation as a chat: the customer on the left, agents' public replies and internal notes on
+// the right (shared ChatPanel / ChatMessage).
 function chatKind(comment) {
   if (!comment.public) return "note";
   return comment.role === "end-user" || !comment.role ? "customer" : "agent";
 }
-const CHAT = {
-  panel: { marginTop: 16, marginBottom: 4, backgroundColor: "#070c18", border: `1px solid ${colors.border.default}`, borderRadius: "14px",
-    boxShadow: "inset 0 1px 0 rgba(255,255,255,0.03)", overflow: "hidden" },
-  header: { display: "flex", alignItems: "center", gap: "10px", flexWrap: "wrap", padding: "12px 18px",
-    backgroundColor: colors.bg.surface, borderBottom: `1px solid ${colors.border.default}` },
-  avatar: { width: "30px", height: "30px", borderRadius: "50%", flexShrink: 0, display: "flex", alignItems: "center", justifyContent: "center",
-    fontFamily: fonts.body, fontSize: "12px", fontWeight: 700, color: "#fff" },
-  bubble: { padding: "10px 14px", borderRadius: "14px", fontFamily: fonts.body, fontSize: "14px", lineHeight: 1.55, color: colors.text.primary },
-};
 
 function ZendeskTicketHistory({ instanceId, ticket, canPostNotes, onSummaryPosted, onSavedToKb }) {
   const [history, setHistory] = useState(null);
@@ -128,56 +115,19 @@ function ZendeskTicketHistory({ instanceId, ticket, canPostNotes, onSummaryPoste
 
   return (
     <>
-      <section aria-label="Ticket conversation" data-testid="ticket-conversation" style={CHAT.panel}>
-        <div style={CHAT.header}>
-          <span style={{ fontFamily: fonts.heading, fontSize: "16px", fontWeight: 600, color: colors.text.primary }}>Conversation</span>
-          <span style={{ fontFamily: fonts.body, fontSize: "13px", color: colors.text.secondary }}>
-            {history?.length ? `${history.length} message${history.length === 1 ? "" : "s"}` : ""}
-          </span>
-          <span style={{ marginLeft: "auto", display: "flex", gap: "12px", fontFamily: fonts.body, fontSize: "12px", color: colors.text.secondary }}>
-            {Object.values(CHAT_KINDS).map((k) => (
-              <span key={k.label} style={{ display: "inline-flex", alignItems: "center", gap: "6px" }}>
-                <span style={{ width: "10px", height: "10px", borderRadius: "3px", backgroundColor: k.bg, border: `1px solid ${k.border}` }} />{k.label}
-              </span>
-            ))}
-          </span>
-        </div>
-        {historyError && <p role="alert" style={{ padding: "0 18px" }}>{historyError}</p>}
-        {history === null && !historyError && <p role="status" style={{ padding: "0 18px", color: colors.text.secondary }}>Loading ticket history…</p>}
-        {history?.length === 0 && <p style={{ ...T.sectionSub, padding: "0 18px" }}>No comments on this ticket.</p>}
-        {history?.length > 0 && (
-          <ol style={{ display: "grid", gap: 14, padding: "16px 18px 20px", margin: 0, listStyle: "none", maxHeight: "60vh", overflowY: "auto" }}>
-            {history.map((comment) => {
-              const kind = chatKind(comment);
-              const k = CHAT_KINDS[kind];
-              const mine = kind !== "customer";
-              return (
-                <li key={comment.id} data-testid={`chat-${kind}`}
-                  style={{ display: "flex", gap: "10px", alignItems: "flex-end", flexDirection: mine ? "row-reverse" : "row" }}>
-                  <span aria-hidden="true" style={{ ...CHAT.avatar, backgroundColor: k.avatar }}>{k.initial}</span>
-                  <div style={{ maxWidth: "82%", minWidth: 0 }}>
-                    <p style={{ fontFamily: fonts.body, fontSize: "12px", color: colors.text.secondary, margin: "0 4px 4px",
-                      textAlign: mine ? "right" : "left" }}>
-                      <strong style={{ color: k.text }}>{k.label}</strong>
-                      {comment.author_id && ` · #${comment.author_id}`}
-                      {comment.created_at && ` · ${new Date(comment.created_at).toLocaleString()}`}
-                    </p>
-                    <div style={{ ...CHAT.bubble, backgroundColor: k.bg, border: `1px solid ${k.border}`,
-                      borderBottomRightRadius: mine ? "4px" : "14px", borderBottomLeftRadius: mine ? "14px" : "4px" }}>
-                      <p style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere", margin: 0 }}>{comment.body}</p>
-                      {comment.attachments.length > 0 && (
-                        <p style={{ fontSize: "12px", color: colors.text.secondary, margin: "8px 0 0", overflowWrap: "anywhere" }}>
-                          📎 {comment.attachments.join(", ")}
-                        </p>
-                      )}
-                    </div>
-                  </div>
-                </li>
-              );
-            })}
-          </ol>
-        )}
-      </section>
+      <ChatPanel label="Ticket conversation" testId="ticket-conversation" count={history?.length || 0} kinds={["customer", "agent", "note"]}>
+        {historyError && <li role="alert">{historyError}</li>}
+        {history === null && !historyError && <li role="status" style={{ color: colors.text.secondary }}>Loading ticket history…</li>}
+        {history?.length === 0 && <li style={T.sectionSub}>No comments on this ticket.</li>}
+        {(history || []).map((comment) => (
+          <ChatMessage key={comment.id} kind={chatKind(comment)} testId={`chat-${chatKind(comment)}`}
+            who={comment.author_id ? `#${comment.author_id}` : null}
+            when={comment.created_at ? new Date(comment.created_at).toLocaleString() : null}
+            attachments={comment.attachments}>
+            {comment.body}
+          </ChatMessage>
+        ))}
+      </ChatPanel>
       {history !== null && (
         <section aria-label="AI ticket summary" style={{
           ...T.card, marginTop: 20, marginBottom: 20, background: "#14263d",

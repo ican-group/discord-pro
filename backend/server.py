@@ -1752,8 +1752,9 @@ async def _feed_ingest(message, instance_id: str, cfg: dict) -> None:
             follow_up = True
             answered = await _draft_store.find_posted(instance_id, str(referenced.id))
             follow_up_of = answered["_id"] if answered else None
+        mentions_bot = me is not None and any(getattr(u, "id", None) == me.id for u in (getattr(message, "mentions", None) or []))
         saved = await _draft_store.ingest(instance_id, message, guild_id=str(message.guild.id) if message.guild else None,
-                                          follow_up=follow_up, follow_up_of=follow_up_of)
+                                          follow_up=follow_up, follow_up_of=follow_up_of, mentions_bot=mentions_bot)
         if saved and draftagent.hold_replies(cfg):
             try:  # 👀: the question is with the team
                 await message.add_reaction(draftagent.REACT_QUESTION)
@@ -5729,20 +5730,117 @@ _FEED_ALIASES = {"pending": "new", "posted": "replied", "dismissed": "replied"} 
 
 @api_router.get("/discord/drafts")
 async def list_discord_drafts(state: str = "new", instance_id: str = Depends(get_instance_access)):
-    """The Discord Drafts feed (spec 034): state "new" (waiting for an answer, follow-ups flagged) or
-    "replied" (posted from BridgeBot, answered in Discord, or No reply needed)."""
+    """Discord Drafts lists (spec 034, 037): state "new" (open messages that @mention the bot), "replies"
+    (open Replies to the bot's messages) or "replied" (answered). The whole channel is the live feed."""
     feed = _FEED_ALIASES.get(state, state)
     if feed not in draftagent.LIST_STATES:
         raise HTTPException(422, "Unknown list")
     config = await db.discord_config.find_one({"instance_id": instance_id}, {"_id": 0}) or {}
-    return {"drafts": await _draft_store.list(instance_id, feed), "counts": await _draft_store.counts(instance_id),
+    bot_id = _discord_bot_id()
+    return {"drafts": await _draft_store.list(instance_id, feed, bot_id=bot_id),
+            "counts": await _draft_store.counts(instance_id, bot_id=bot_id),
             "enabled": bool(config.get(draftagent.ENABLED_FIELD))}
+
+
+def _discord_bot_id() -> Optional[str]:
+    me = getattr(_shared_discord_client, "user", None)
+    return str(me.id) if me is not None else None
+
+
+async def _feed_channels(instance_id: str, config: dict) -> list:
+    """The text channels the feed shows: the watched channels (every text channel of the connected
+    server when none are chosen), busiest first (most open messages)."""
+    client = _shared_discord_client
+    if not client or not client.is_ready():
+        raise HTTPException(503, "The Discord bot isn't connected right now. Try again in a moment.")
+    guild_id = config.get("guild_id")
+    guild = client.get_guild(int(guild_id)) if guild_id and str(guild_id).isdigit() else None
+    if guild is None:
+        raise HTTPException(409, "No Discord server is connected to this workspace.")
+    watched = draftagent.watched_channels(config)
+    channels = [c for c in guild.text_channels if not watched or str(c.id) in watched]
+    counts = await _draft_store.open_counts_by_channel(instance_id)
+    rows = [{"id": str(c.id), "name": c.name, "open": counts.get(str(c.id), 0), "position": c.position} for c in channels]
+    return sorted(rows, key=lambda r: (-r["open"], r["position"]))
+
+
+@api_router.get("/discord/feed/channels")
+async def discord_feed_channels(instance_id: str = Depends(get_instance_access)):
+    """Channels for the live feed's picker (spec 037)."""
+    config = await db.discord_config.find_one({"instance_id": instance_id}, {"_id": 0}) or {}
+    return {"channels": await _feed_channels(instance_id, config)}
+
+
+@api_router.get("/discord/feed")
+async def discord_feed(channel_id: str, limit: int = draftagent.FEED_HISTORY, instance_id: str = Depends(get_instance_access)):
+    """The live channel feed (spec 037): the channel's latest messages read from Discord, oldest first
+    (newest at the bottom), with each member message's feed item when it has one."""
+    config = await db.discord_config.find_one({"instance_id": instance_id}, {"_id": 0}) or {}
+    allowed = {c["id"] for c in await _feed_channels(instance_id, config)}
+    if channel_id not in allowed:
+        raise HTTPException(404, "That channel isn't in the feed")
+    channel = _shared_discord_client.get_channel(int(channel_id)) or await _shared_discord_client.fetch_channel(int(channel_id))
+    limit = max(10, min(int(limit or draftagent.FEED_HISTORY), 100))
+    try:
+        messages = [m async for m in channel.history(limit=limit)]
+    except Exception as e:
+        logger.warning(f"[discord-feed] couldn't read #{getattr(channel, 'name', channel_id)}: {type(e).__name__}: {e}")
+        raise HTTPException(502, "Couldn't read the channel from Discord right now")
+    messages.reverse()
+    by_id = {str(m.id): m for m in messages}
+    docs = await _draft_store.by_triggers(instance_id, list(by_id))
+    staff_role = config.get("staff_role_name") or ""
+    bot_id = _discord_bot_id()
+    out = []
+    for m in messages:
+        ref = getattr(m, "reference", None)
+        target = by_id.get(str(getattr(ref, "message_id", "") or "")) if ref else None
+        if ref and target is None and isinstance(getattr(ref, "resolved", None), type(m)):
+            target = ref.resolved
+        replied_to = None if target is None else {
+            "id": str(target.id), "author_name": getattr(target.author, "display_name", None) or target.author.name,
+            "is_me": bool(bot_id) and str(target.author.id) == bot_id, "content": (target.content or "")[:120]}
+        out.append(draftagent.feed_message(m, staff_role, bot_id, docs.get(str(m.id)), replied_to))
+    return {"channel": {"id": channel_id, "name": getattr(channel, "name", "")}, "messages": out,
+            "enabled": bool(config.get(draftagent.ENABLED_FIELD))}
+
+
+class DiscordFeedOpen(BaseModel):
+    channel_id: str
+    message_id: str
+
+
+@api_router.post("/discord/feed/open")
+async def discord_feed_open(body: DiscordFeedOpen, instance_id: str = Depends(get_instance_access)):
+    """Open a member message from the live feed (spec 037): its feed item, stored now if it wasn't (for
+    example a message from before Draft mode was on), so it can be answered."""
+    import discord
+    config = await db.discord_config.find_one({"instance_id": instance_id}, {"_id": 0}) or {}
+    allowed = {c["id"] for c in await _feed_channels(instance_id, config)}
+    if body.channel_id not in allowed or not body.message_id.isdigit():
+        raise HTTPException(404, "That message isn't in the feed")
+    channel = _shared_discord_client.get_channel(int(body.channel_id)) or await _shared_discord_client.fetch_channel(int(body.channel_id))
+    try:
+        message = await channel.fetch_message(int(body.message_id))
+    except discord.NotFound:
+        raise HTTPException(404, "That message was deleted")
+    if message.author.bot or draftagent.has_staff_role(message.author, config.get("staff_role_name") or ""):
+        raise HTTPException(422, "Only a member's message can be answered")
+    doc = await _draft_store.get(instance_id, draftagent.draft_key(instance_id, str(message.id)))
+    if not doc:
+        me = getattr(_shared_discord_client, "user", None)
+        referenced = await draftagent.referenced_message(message)
+        follow_up = referenced is not None and me is not None and referenced.author.id == me.id
+        doc = await _draft_store.ingest(
+            instance_id, message, guild_id=str(message.guild.id) if message.guild else None, follow_up=follow_up,
+            mentions_bot=me is not None and any(getattr(u, "id", None) == me.id for u in (message.mentions or [])))
+    return draftagent.detail_view(doc)
 
 
 @api_router.get("/discord/drafts-counts")
 async def discord_feed_counts(instance_id: str = Depends(get_instance_access)):
-    """New messages and follow-ups waiting, for the sidebar badge and notifications."""
-    return await _draft_store.counts(instance_id)
+    """@mentions and Replies to the bot waiting, for the sidebar badge and notifications."""
+    return await _draft_store.counts(instance_id, bot_id=_discord_bot_id())
 
 
 _ticket_agent_errors: dict = {}  # instance_id -> the latest failed ZD agent run (also in llm_usage)
@@ -5792,7 +5890,7 @@ async def discord_draft_agent_status(instance_id: str = Depends(get_instance_acc
     last_fail = await db.llm_usage.find_one({**runs, "success": False}, {"_id": 0, "timestamp": 1, "error_type": 1},
                                             sort=[("timestamp", -1)])
     day = key_usage.since(1)
-    counts = await _draft_store.counts(instance_id)
+    counts = await _draft_store.counts(instance_id, bot_id=_discord_bot_id())
     return {
         "enabled": bool(config.get(draftagent.ENABLED_FIELD)),
         "hold_replies": draftagent.hold_replies(config),
@@ -5803,7 +5901,7 @@ async def discord_draft_agent_status(instance_id: str = Depends(get_instance_acc
         "last_failure": last_fail,
         "runs_24h": await db.llm_usage.count_documents({**runs, "timestamp": {"$gte": day}}),
         "failures_24h": await db.llm_usage.count_documents({**runs, "success": False, "timestamp": {"$gte": day}}),
-        "pending_drafts": (counts or {}).get("new", 0),
+        "pending_drafts": (counts or {}).get("open", 0),
     }
 
 

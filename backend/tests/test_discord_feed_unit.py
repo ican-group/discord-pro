@@ -18,10 +18,18 @@ import discord_draft_agent_connection as da  # noqa: E402
 
 def _match(doc, q):
     for k, v in q.items():
+        if k == "$or":
+            if not any(_match(doc, sub) for sub in v):
+                return False
+            continue
         cur = doc
         for part in k.split("."):
             cur = cur.get(part) if isinstance(cur, dict) else None
-        if isinstance(v, dict) and "$in" in v:
+        if isinstance(v, dict) and "$regex" in v:
+            import re as _re
+            if not isinstance(cur, str) or not _re.search(v["$regex"], cur):
+                return False
+        elif isinstance(v, dict) and "$in" in v:
             if cur not in v["$in"]:
                 return False
         elif isinstance(v, dict) and "$ne" in v:
@@ -129,10 +137,10 @@ def test_ingest_lists_and_counts():
     run(store.ingest("i", msg(ch, 1, 7, "How do I redeem?", 0)))
     run(store.ingest("i", msg(ch, 1, 7, "How do I redeem?", 0)))       # the same message twice: one item
     run(store.ingest("i", msg(ch, 2, 8, "thanks!", 1)))
-    items = run(store.list("i", "new"))
+    items = run(store.list("i", "open"))
     assert [x["trigger_preview"] for x in items] == ["thanks!", "How do I redeem?"]
     assert items[0]["state"] == "new" and not items[0]["has_draft"] and not items[0]["follow_up"]
-    assert run(store.counts("i")) == {"new": 2, "replied": 0, "follow_ups": 0}
+    assert run(store.counts("i")) == {"new": 0, "replies": 0, "follow_ups": 0, "open": 2, "replied": 0}
 
 
 def test_no_reply_needed_staff_reply_and_post_move_to_replied():
@@ -151,7 +159,7 @@ def test_no_reply_needed_staff_reply_and_post_move_to_replied():
     assert run(store.counts("i"))["new"] == 0
     assert run(store.mark_answered("i", da.draft_key("i", "1"), "Bob", "late", "902")) is None   # already replied
     run(store.restore("i", da.draft_key("i", "2")))
-    assert [x["trigger_preview"] for x in run(store.list("i", "new"))] == ["thanks"]
+    assert [x["trigger_preview"] for x in run(store.list("i", "open"))] == ["thanks"]
 
 
 def test_answer_keeps_the_message_and_stores_the_draft():
@@ -193,7 +201,7 @@ def test_feed_ingest_flags_a_follow_up_to_the_bots_answer(monkeypatch):
     msg(ch, 100, 999, "Use the redemption page.", 5, reply_to=1, bot=True)
     run(server._feed_ingest(msg(ch, 101, 7, "It says no thaws?", 6, reply_to=100), "i", {}))
     run(server._feed_ingest(msg(ch, 102, 8, "unrelated", 7, reply_to=1), "i", {}))   # a reply, not to the bot
-    new = {x["trigger_preview"]: x for x in run(store.list("i", "new"))}
+    new = {x["trigger_preview"]: x for x in run(store.list("i", "open"))}
     assert new["It says no thaws?"]["follow_up"] and not new["unrelated"]["follow_up"]
     doc = run(store.get("i", da.draft_key("i", "101")))
     assert doc["follow_up_of"] == da.draft_key("i", "1") and doc["reference_id"] == "100"
@@ -260,3 +268,42 @@ def test_draft_isnt_remembered_until_posted(monkeypatch):
     assert [m["content"] for m in session.messages[1:]] == ["q", "a"]          # the seed isn't added twice
     run(server._remember_discord_exchange("i", "7", "hello", "Hi there!"))
     assert [m["content"] for m in session.messages[-2:]] == ["hello", "Hi there!"]
+
+
+
+def test_new_is_mentions_and_replies_is_replies_to_the_bot(monkeypatch):
+    """Spec 037: New lists open messages that @mention the bot (flagged when stored, or with the mention
+    in their text for older ones); Replies lists open Replies to the bot's messages."""
+    import server
+    store, ch = da.DraftStore(FakeColl()), Channel()
+    monkeypatch.setattr(server, "_draft_store", store)
+    me = SimpleNamespace(id=999)
+    monkeypatch.setattr(server, "_shared_discord_client", SimpleNamespace(user=me))
+    run = asyncio.run
+    mention = msg(ch, 1, 7, "<@999> where are my tokens?", 0)
+    mention.mentions = [me]
+    run(server._feed_ingest(mention, "i", {}))
+    run(server._feed_ingest(msg(ch, 2, 8, "just chatting", 1), "i", {}))
+    msg(ch, 100, 999, "Use the redemption page.", 2, bot=True)
+    run(server._feed_ingest(msg(ch, 3, 7, "It says no thaws?", 3, reply_to=100), "i", {}))
+    old = msg(ch, 4, 9, "hey <@!999> help", 4)
+    run(store.ingest("i", old))                                        # stored before the flag existed
+    new = [x["trigger_preview"] for x in run(store.list("i", "new", bot_id="999"))]
+    assert sorted(new) == ["<@999> where are my tokens?", "hey <@!999> help"]
+    assert [x["trigger_preview"] for x in run(store.list("i", "replies"))] == ["It says no thaws?"]
+    counts = run(store.counts("i", bot_id="999"))
+    assert counts["new"] == 2 and counts["replies"] == counts["follow_ups"] == 1 and counts["open"] == 4
+
+
+def test_feed_message_marks_role_mentions_and_replies_to_the_bot():
+    ch = Channel()
+    me = SimpleNamespace(id=999)
+    member = msg(ch, 5, 7, "<@999> hi", 0)
+    member.mentions = [me]
+    member.attachments = [SimpleNamespace(filename="shot.png")]
+    view = da.feed_message(member, "", "999", {"_id": "k", "state": "new", "agent_status": "draft"},
+                           {"id": "100", "author_name": "Bot", "is_me": True, "content": "Use the page."})
+    assert view["role"] == "user" and view["mentions_bot"] and view["replies_to_bot"]
+    assert view["attachments"] == ["shot.png"] and view["draft"]["has_draft"] and view["draft"]["state"] == "new"
+    bot = da.feed_message(msg(ch, 6, 999, "hello", 1, bot=True), "", "999", None)
+    assert bot["role"] == "bot" and bot["is_me"] and bot["draft"] is None and not bot["mentions_bot"]

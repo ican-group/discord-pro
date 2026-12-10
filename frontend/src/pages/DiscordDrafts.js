@@ -1,16 +1,30 @@
-import { useEffect, useState } from "react";
-import { Link } from "react-router-dom";
+import { useEffect, useRef, useState } from "react";
+import { Link, useNavigate } from "react-router-dom";
 import { useAuth } from "@/context/AuthContext";
 import api from "@/utils/api";
-import { T } from "@/theme";
+import { AtSign, MessagesSquare, Radio, RefreshCw, Reply, Settings, Sparkles } from "lucide-react";
+import { colors, fonts, T } from "@/theme";
+import { ACCENT, TAB_SCALE, PAGE_COLUMN, S, Pill, PageHeader, TabBar, SummaryItem, SummaryDivider, SummaryBar, OutlineButton,
+  ChatPanel, ChatMessage } from "@/components/SettingsUI";
 
-// The Discord feed (spec 034): every member message in the watched channels arrives as New. Answer this
-// shows the reply the live bot would give (spec 035); nothing reaches Discord until a reviewer posts it. Answered messages
-// (posted here, answered with a staff Reply in Discord, or No reply needed) are under Replied.
+// Discord Drafts (spec 034, 035, 037). Feed: the watched channel live from Discord, newest at the bottom, with
+// Answer this on members' messages. New: open messages that @mention the bot. Replies: open Replies to the bot's
+// messages. Answer this shows the reply the live bot would give; nothing reaches Discord until a reviewer posts it.
 const LISTS = [
-  { state: "new", label: "New" },
-  { state: "replied", label: "Replied" },
+  { state: "feed", label: "Feed", icon: Radio },
+  { state: "new", label: "New", icon: AtSign, count: "new" },
+  { state: "replies", label: "Replies", icon: Reply, count: "follow_ups" },
 ];
+const FEED_REFRESH_MS = 8000;
+const CHAT_KIND = { user: "member", staff: "staff", bot: "bot" };
+// One message in the list: a full-width row, highlighted when it's the open one.
+const messageRow = (selected, style) => ({
+  display: "block", width: "100%", textAlign: "left", padding: "12px 14px", cursor: "pointer", borderRadius: "10px",
+  fontFamily: fonts.body, fontSize: "14px", fontWeight: 500, lineHeight: 1.45, color: style?.color || colors.text.primary,
+  backgroundColor: selected ? "rgba(10,108,245,0.14)" : colors.bg.base,
+  border: `1.5px solid ${selected ? ACCENT : style?.borderColor || colors.border.default}`,
+});
+const detailTitle = { fontFamily: fonts.heading, fontSize: "19px", fontWeight: 600, color: colors.text.primary, margin: 0 };
 const OPEN_STATES = ["new", "pending", "posting"];
 const REPLY_KINDS = {
   posted: { label: "Replied from BridgeBot", color: "#bbf7d0", borderColor: "#22c55e" },
@@ -105,8 +119,9 @@ function Sources({ draft }) {
   );
 }
 
-function DraftDetail({ instanceId, draftId, onChanged }) {
+function DraftDetail({ instanceId, draftId, onChanged, autoAnswer = false }) {
   const [draft, setDraft] = useState(null);
+  const autoAnswered = useRef(false);
   const [reply, setReply] = useState("");
   const [dismissReason, setDismissReason] = useState("");
   const [busy, setBusy] = useState("");
@@ -188,6 +203,13 @@ function DraftDetail({ instanceId, draftId, onChanged }) {
     }
   }
 
+  // Answer this from the live feed: draft as soon as the message opens (once).
+  useEffect(() => {
+    if (!autoAnswer || autoAnswered.current || !draft || draft.agent_status || !OPEN_STATES.includes(draft.state)) return;
+    autoAnswered.current = true;
+    act("answer", "answer", null, "Reply ready: review it, edit if needed, then post.");
+  }, [autoAnswer, draft]); // eslint-disable-line react-hooks/exhaustive-deps
+
   if (error && !draft) return <p role="alert">{error}</p>;
   if (!draft) return <p role="status">Loading message…</p>;
   const open = OPEN_STATES.includes(draft.state);
@@ -204,7 +226,7 @@ function DraftDetail({ instanceId, draftId, onChanged }) {
   if (open && !draft.agent_status) {
     return (
       <div>
-        <h3 style={T.sectionTitle}>{channel} · {draft.trigger?.author_name || "Member"}</h3>
+        <h3 style={detailTitle}>{channel} · {draft.trigger?.author_name || "Member"}</h3>
         <p style={T.sectionSub}>
           {when(draft.trigger?.created_at || draft.created_at)}
           {draft.jump_url && <> · <a href={draft.jump_url} target="_blank" rel="noopener noreferrer">Open in Discord</a></>}
@@ -213,9 +235,11 @@ function DraftDetail({ instanceId, draftId, onChanged }) {
         {draft.staff_replied_at && (
           <span style={staffTagStyle}>Staff spoke in {channel} at {when(draft.staff_replied_at)}: check it isn’t already answered</span>
         )}
-        <blockquote style={{ ...T.card, marginTop: 12, padding: 12, whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>
-          {draft.trigger?.content || "(no text)"}
-        </blockquote>
+        <ChatPanel title="Message" kinds={["member"]} testId="discord-message">
+          <ChatMessage kind="member" who={draft.trigger?.author_name} when={when(draft.trigger?.created_at || draft.created_at)} highlight>
+            {draft.trigger?.content || "(no text)"}
+          </ChatMessage>
+        </ChatPanel>
         {draft.follow_up && (
           <p style={T.sectionSub}>
             This member replied to an answer the bot posted. Answer this gives the bot the earlier question and answer, so
@@ -237,7 +261,7 @@ function DraftDetail({ instanceId, draftId, onChanged }) {
 
   return (
     <div>
-      <h3 style={T.sectionTitle}>{channel} · {draft.trigger?.author_name || "Member"}</h3>
+      <h3 style={detailTitle}>{channel} · {draft.trigger?.author_name || "Member"}</h3>
       <p style={T.sectionSub}>
         {when(draft.trigger?.created_at || draft.created_at)}
         {draft.jump_url && <> · <a href={draft.jump_url} target="_blank" rel="noopener noreferrer">Open in Discord</a></>}
@@ -249,29 +273,19 @@ function DraftDetail({ instanceId, draftId, onChanged }) {
         <span style={staffTagStyle}>Staff replied in Discord at {when(draft.staff_replied_at)}: check it isn’t already answered</span>
       )}
 
-      <h4 style={{ ...T.sectionTitle, marginTop: 16 }}>Conversation</h4>
-      {pending && (
-        <p style={T.sectionSub}>
-          The highlighted message is the one this draft answers. Use <strong>Answer this</strong> on another member message to
-          draft a reply to it instead: the conversation is re-read from Discord first.
-        </p>
-      )}
-      {draft.excluded_count > 0 && (
-        <p style={T.sectionSub}>{draft.excluded_count} unrelated message{draft.excluded_count === 1 ? "" : "s"} in the channel left out.</p>
-      )}
-      <ol style={{ display: "grid", gap: 8, padding: 0, listStyle: "none", maxHeight: "40vh", overflowY: "auto" }}>
+      <ChatPanel count={(draft.conversation || []).length} kinds={["member", "staff", "bot"]} maxHeight="50vh" testId="discord-conversation"
+        note={[pending && "The highlighted message is the one this draft answers. Use Answer this on another member message to draft a reply to it instead: the conversation is re-read from Discord first.",
+          draft.excluded_count > 0 && `${draft.excluded_count} unrelated message${draft.excluded_count === 1 ? "" : "s"} in the channel left out.`]
+          .filter(Boolean).join(" ") || null}>
         {(draft.conversation || []).map((message) => (
-          <li key={message.id} style={{ ...T.card, padding: 10, borderColor: message.is_trigger ? "#7eb8ff" : undefined }}>
-            <p style={T.sectionSub}>
-              {message.author_name} · {ROLE_LABELS[message.role] || message.role}
-              {message.created_at && ` · ${when(message.created_at)}`}
-              {message.is_trigger && " · question to answer"}
-            </p>
-            <p style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{message.content}</p>
-            <AnswerButton message={message} />
-          </li>
+          <ChatMessage key={message.id} kind={CHAT_KIND[message.role] || "member"} highlight={message.is_trigger}
+            label={message.is_trigger ? `${ROLE_LABELS[message.role] || "Member"} · question to answer` : ROLE_LABELS[message.role]}
+            who={message.author_name} when={message.created_at ? when(message.created_at) : null}
+            footer={<AnswerButton message={message} />}>
+            {message.content}
+          </ChatMessage>
         ))}
-      </ol>
+      </ChatPanel>
 
       {pending && (
         <section aria-label="New messages since this draft" style={{ marginTop: 12 }}>
@@ -286,17 +300,15 @@ function DraftDetail({ instanceId, draftId, onChanged }) {
                 The conversation has moved on: {newer.length} new message{newer.length === 1 ? "" : "s"} in {channel} since this
                 draft. Check the draft still fits, regenerate it, or answer a newer message.
               </p>
-              <ol style={{ display: "grid", gap: 8, padding: 0, listStyle: "none", maxHeight: "30vh", overflowY: "auto" }}>
+              <ChatPanel title="New since this draft" count={newer.length} maxHeight="30vh" testId="discord-newer">
                 {newer.map((message) => (
-                  <li key={message.id} style={{ ...T.card, padding: 10, borderStyle: "dashed" }}>
-                    <p style={T.sectionSub}>
-                      {message.author_name} · {ROLE_LABELS[message.role] || message.role} · {when(message.created_at)} · new
-                    </p>
-                    <p style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{message.content || "(no text)"}</p>
-                    <AnswerButton message={message} />
-                  </li>
+                  <ChatMessage key={message.id} kind={CHAT_KIND[message.role] || "member"} dashed
+                    label={`${ROLE_LABELS[message.role] || "Member"} · new`} who={message.author_name} when={when(message.created_at)}
+                    footer={<AnswerButton message={message} />}>
+                    {message.content || "(no text)"}
+                  </ChatMessage>
                 ))}
-              </ol>
+              </ChatPanel>
             </>
           )}
         </section>
@@ -375,18 +387,100 @@ function DraftDetail({ instanceId, draftId, onChanged }) {
   );
 }
 
+// The watched channel live from Discord, newest at the bottom (spec 037).
+function LiveFeed({ instanceId, selected, onOpen }) {
+  const [channels, setChannels] = useState(null);
+  const [channelId, setChannelId] = useState("");
+  const [feed, setFeed] = useState(null);
+  const [error, setError] = useState("");
+  const [opening, setOpening] = useState("");
+  const [tick, setTick] = useState(0);
+
+  useEffect(() => {
+    api.get("/discord/feed/channels").then(({ data }) => {
+      setChannels(data.channels || []);
+      setChannelId((current) => current || data.channels?.[0]?.id || "");
+    }).catch((e) => setError(detail(e, "Couldn’t load the channels.")));
+  }, [instanceId]);
+
+  useEffect(() => {
+    if (!channelId) return undefined;
+    const controller = new AbortController();
+    api.get("/discord/feed", { params: { channel_id: channelId }, signal: controller.signal })
+      .then(({ data }) => { setFeed(data); setError(""); })
+      .catch((e) => { if (!controller.signal.aborted) setError(detail(e, "Couldn’t read the channel from Discord.")); });
+    return () => controller.abort();
+  }, [channelId, tick]);
+
+  useEffect(() => {
+    const timer = setInterval(() => setTick((n) => n + 1), FEED_REFRESH_MS);
+    return () => clearInterval(timer);
+  }, []);
+
+  async function open(message) {
+    if (message.draft) { onOpen(message.draft.id, !message.draft.has_draft && OPEN_STATES.includes(message.draft.state)); return; }
+    setOpening(message.id);
+    try {
+      const { data } = await api.post("/discord/feed/open", { channel_id: channelId, message_id: message.id });
+      onOpen(data.id, !data.agent_status);
+      setTick((n) => n + 1);
+    } catch (e) { setError(detail(e, "Couldn’t open that message.")); }
+    finally { setOpening(""); }
+  }
+
+  const messages = feed?.messages || [];
+  const picker = (
+    <select value={channelId} onChange={(e) => { setFeed(null); setChannelId(e.target.value); }} aria-label="Channel"
+      style={{ ...T.input, width: "auto", padding: "4px 10px", fontSize: "13px" }} data-testid="feed-channel">
+      {(channels || []).map((c) => <option key={c.id} value={c.id}>#{c.name}{c.open ? ` (${c.open} open)` : ""}</option>)}
+    </select>
+  );
+  return (
+    <ChatPanel flush title="Live feed" header={channels?.length ? picker : null} kinds={["member", "staff", "bot"]} maxHeight="70vh"
+      testId="discord-live-feed" scrollKey={messages.length ? messages[messages.length - 1].id : undefined}
+      note={error || (!channels ? "Loading channels…" : !channels.length ? "No channels to show." : !feed ? "Reading the channel…"
+        : "Newest at the bottom, updated every few seconds.")}>
+      {messages.map((m) => {
+        const d = m.draft;
+        const answered = d && !OPEN_STATES.includes(d.state) && d.state !== "posting";
+        const tags = [m.mentions_bot && "@mention", m.replies_to_bot && "reply to the bot"].filter(Boolean).join(" · ");
+        const footer = m.role !== "user" ? null : answered ? (
+          <span style={{ fontSize: 12, color: REPLY_KINDS[d.reply_kind]?.color || colors.text.secondary }}>
+            ✓ {REPLY_KINDS[d.reply_kind]?.label || "Answered"}
+          </span>
+        ) : (
+          <button type="button" style={answerButtonStyle} disabled={opening === m.id} onClick={() => open(m)}
+            data-testid={`feed-answer-${m.id}`}>
+            {opening === m.id ? "Opening…" : d?.has_draft ? "Open draft" : "Answer this"}
+          </button>
+        );
+        return (
+          <ChatMessage key={m.id} kind={CHAT_KIND[m.role] || "member"} highlight={!!d && d.id === selected}
+            label={`${ROLE_LABELS[m.role] || "Member"}${tags ? ` · ${tags}` : ""}`} who={m.author_name} when={when(m.created_at)}
+            attachments={m.attachments} footer={footer}
+            quote={m.replied_to ? `↩ ${m.replied_to.author_name}: ${m.replied_to.content || "(no text)"}` : null}>
+            {m.content || "(no text)"}
+          </ChatMessage>
+        );
+      })}
+    </ChatPanel>
+  );
+}
+
 function DraftQueue({ instanceId }) {
-  const [listState, setListState] = useState("new");
+  const [listState, setListState] = useState("feed");
   const [data, setData] = useState(null);
   const [error, setError] = useState("");
   const [refresh, setRefresh] = useState(0);
   const [selected, setSelected] = useState("");
+  const [autoAnswer, setAutoAnswer] = useState(false);
 
+  // New and Replies lists, and the counts for the tabs (also while the feed is showing).
   useEffect(() => {
     const controller = new AbortController();
     setError("");
     api.get("/discord/drafts", {
-      headers: { "X-Instance-ID": instanceId }, params: { state: listState }, signal: controller.signal,
+      headers: { "X-Instance-ID": instanceId }, params: { state: listState === "feed" ? "new" : listState }, signal: controller.signal,
     }).then(({ data: result }) => setData(result)).catch((requestError) => {
       if (!controller.signal.aborted) setError(detail(requestError, "Couldn’t load drafts."));
     });
@@ -394,10 +488,9 @@ function DraftQueue({ instanceId }) {
   }, [instanceId, listState, refresh]);
 
   useEffect(() => {
-    if (listState !== "new") return undefined;
     const timer = setInterval(() => setRefresh((value) => value + 1), REFRESH_MS);
     return () => clearInterval(timer);
-  }, [listState]);
+  }, []);
 
   function changeList(state) {
     if (state === listState) return;
@@ -406,67 +499,70 @@ function DraftQueue({ instanceId }) {
   }
 
   function changed() {
-    setRefresh((value) => value + 1);  // the draft may have left this list
+    setRefresh((value) => value + 1);  // the message may have left this list
   }
 
-  const drafts = data?.drafts || [];
+  function openDraft(id, answerNow) {
+    setAutoAnswer(Boolean(answerNow));
+    setSelected(id);
+  }
+
+  const drafts = listState === "feed" ? [] : data?.drafts || [];
   return (
     <>
       {data && !data.enabled && (
-        <p style={{ ...T.card, marginBottom: 16 }}>
-          Draft mode is off for this workspace. Turn on <strong>Draft Mode</strong> in <Link to="/admin/discord">Discord Settings</Link>.
+        <p style={{ ...S.card, padding: "16px 22px", marginTop: 24, marginBottom: 0, fontFamily: fonts.body, fontSize: 15, color: colors.text.secondary }}>
+          Draft mode is off for this workspace. Turn on <strong>Draft mode</strong> in <Link to="/admin/discord">Discord Settings</Link>.
         </p>
       )}
-      <div className="grid items-start gap-5 min-[950px]:grid-cols-[minmax(0,5fr)_minmax(0,7fr)]">
-        <section style={{ ...T.card, minWidth: 0 }}>
-          <h2 style={T.sectionTitle}>Discord messages</h2>
-          <div role="group" aria-label="Draft list" style={{ display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 12 }}>
-            {LISTS.map(({ state, label }) => (
-              <button key={state} type="button" aria-pressed={listState === state}
-                style={listState === state ? T.btnPrimary : T.btnSecondary} onClick={() => changeList(state)}>
-                {label}{data?.counts?.[state] ? ` (${data.counts[state]})` : ""}
-              </button>
-            ))}
-            <button type="button" style={T.btnSecondary} onClick={changed}>Refresh</button>
+      <TabBar label="Discord Drafts" testPrefix="discord-drafts-list" value={listState} onChange={changeList}
+        tabs={LISTS.map(({ state, label, icon, count }) => ({ id: state, icon,
+          label: `${label}${count && data?.counts?.[count] ? ` (${data.counts[count]})` : ""}` }))} />
+      <div className="grid items-start gap-5 min-[950px]:grid-cols-[minmax(0,6fr)_minmax(0,6fr)]" style={{ marginTop: 30, ...TAB_SCALE }}>
+        {listState === "feed" ? (
+          <div style={{ minWidth: 0 }}>
+            <LiveFeed instanceId={instanceId} selected={selected} onOpen={openDraft} />
+          </div>
+        ) : (
+        <section style={{ ...S.card, padding: "22px", minWidth: 0 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 12 }}>
+            <h2 style={{ ...T.sectionTitle, margin: 0 }}>{listState === "new" ? "Messages that @mention the bot" : "Replies to the bot"}</h2>
+            <button type="button" style={{ ...T.btnGhost, marginLeft: "auto" }} onClick={changed} data-testid="discord-drafts-refresh">
+              <RefreshCw size={11} /> Refresh
+            </button>
           </div>
           {error && <p role="alert">{error}</p>}
-          {data?.counts?.follow_ups > 0 && listState === "new" && (
-            <p style={{ ...followUpTagStyle, display: "block", padding: "6px 10px", fontSize: 13 }}>
-              {data.counts.follow_ups} member{data.counts.follow_ups === 1 ? "" : "s"} replied to the bot’s answer.
-            </p>
-          )}
           {!data && !error && <p role="status">Loading messages…</p>}
           {data && drafts.length === 0 && (
-            <p style={T.sectionSub}>{listState === "new" ? "No new messages." : "Nothing replied yet."}</p>
+            <p style={T.sectionSub}>{listState === "new" ? "No open messages @mention the bot." : "No open replies to the bot."}</p>
           )}
           <ul style={{ display: "grid", gap: 8, paddingLeft: 0, listStyle: "none" }}>
             {drafts.map((item) => {
-              const style = listState === "new" ? statusStyles[item.agent_status] : REPLY_KINDS[item.reply_kind];
+              const style = statusStyles[item.agent_status];
               return (
                 <li key={item.id}>
                   <button type="button" aria-current={selected === item.id}
-                    style={{ ...T.btnSecondary, width: "100%", textAlign: "left", color: style?.color, borderColor: selected === item.id ? "#7eb8ff" : style?.borderColor }}
-                    onClick={() => setSelected(item.id)}>
+                    style={messageRow(selected === item.id, style)}
+                    onClick={() => openDraft(item.id, false)}>
                     <span style={{ display: "block", fontSize: 11 }}>
                       {item.channel_name ? `#${item.channel_name}` : ""} · {item.author_name} · {when(item.created_at)}
                     </span>
                     <span style={{ display: "block", overflowWrap: "anywhere" }}>{item.trigger_preview || "(no text)"}</span>
-                    {item.follow_up && listState === "new" && <span style={followUpTagStyle}>Replied to the bot’s answer</span>}
-                    {style && <span style={{ display: "block", fontSize: 11 }}>{style.label}{item.replied_by && listState === "replied" ? ` · ${item.replied_by}` : ""}</span>}
-                    {listState === "new" && !item.has_draft && <span style={{ display: "block", fontSize: 11, color: "#9ca3af" }}>Not drafted yet</span>}
-                    {item.staff_replied_at && listState === "new" && <span style={staffTagStyle}>Staff spoke in the channel</span>}
-                    {listState === "replied" && item.reply_preview && (
-                      <span style={{ display: "block", fontSize: 11, color: "#d1d5db", overflowWrap: "anywhere" }}>↳ {item.reply_preview}</span>
-                    )}
+                    {style && <span style={{ display: "block", fontSize: 11 }}>{style.label}</span>}
+                    {!item.has_draft && <span style={{ display: "block", fontSize: 11, color: "#9ca3af" }}>Not drafted yet</span>}
+                    {item.staff_replied_at && <span style={staffTagStyle}>Staff spoke in the channel</span>}
                   </button>
                 </li>
               );
             })}
           </ul>
         </section>
-        <section aria-label="Selected draft" style={{ ...T.card, minWidth: 0 }}>
-          {!selected && <p style={T.sectionSub}>Select a message to answer it, or to see how it was answered.</p>}
-          {selected && <DraftDetail key={selected} instanceId={instanceId} draftId={selected} onChanged={changed} />}
+        )}
+        <section aria-label="Selected draft" style={{ ...S.card, padding: "22px", minWidth: 0 }}>
+          {!selected && <p style={T.sectionSub}>{listState === "feed"
+            ? "Choose Answer this on a member’s message in the feed to see the bot’s reply here."
+            : "Select a message to answer it."}</p>}
+          {selected && <DraftDetail key={selected} instanceId={instanceId} draftId={selected} autoAnswer={autoAnswer} onChanged={changed} />}
         </section>
       </div>
     </>
@@ -475,15 +571,41 @@ function DraftQueue({ instanceId }) {
 
 export default function DiscordDrafts() {
   const { selectedInstance } = useAuth();
+  const navigate = useNavigate();
+  const [bot, setBot] = useState(null);
+  const [mode, setMode] = useState(null);
+  const id = selectedInstance?.id;
+
+  useEffect(() => {
+    if (!id) return;
+    api.get("/discord/status").then(({ data }) => setBot(data)).catch(() => setBot(null));
+    api.get("/discord/draft-agent/status").then(({ data }) => setMode(data)).catch(() => setMode(null));
+  }, [id]);
+
+  const online = bot?.status === "online";
+  const failedLast = mode?.last_failure && (!mode.last_success || mode.last_failure.timestamp > mode.last_success.timestamp);
+  const modePill = !mode ? <Pill tone="off" testId="draft-mode-pill">Checking…</Pill>
+    : !mode.enabled ? <Pill tone="off" testId="draft-mode-pill">Off</Pill>
+    : !mode.bot_online ? <Pill tone="bad" testId="draft-mode-pill">Bot offline</Pill>
+    : failedLast ? <Pill tone="warn" testId="draft-mode-pill">Recent failure</Pill>
+    : <Pill tone="ok" testId="draft-mode-pill">{mode.hold_replies ? "Working · replies held" : "Working"}</Pill>;
+
   return (
-    <div>
-      <h1 style={T.h1}>Discord Drafts</h1>
-      <p style={{ ...T.sectionSub, marginBottom: 20 }}>
-        Every member message in the watched Discord channels, greetings included. Choose Answer this to see the reply the bot
-        would give, written exactly as it writes live replies; nothing is sent until you post it. A member replying to the
-        bot’s answer comes back here as a follow-up.
-      </p>
-      {selectedInstance && <DraftQueue key={selectedInstance.id} instanceId={selectedInstance.id} />}
+    <div style={{ ...T.page, padding: "32px 40px" }}>
+      <div style={PAGE_COLUMN}>
+        <PageHeader icon={<MessagesSquare size={40} color={colors.brand.lighter} />} title="Discord Drafts"
+          subtitle="Every member message in the watched channels. Answer this shows the bot's reply; nothing is sent until you post it." />
+        <SummaryBar testId="discord-drafts-summary">
+          <SummaryItem icon={<Sparkles size={24} color={colors.brand.lighter} />} value={bot?.bot_name || "Discord bot"}
+            extra={bot ? <Pill tone={online ? "ok" : "off"} testId="bot-online-pill">{online ? "Online" : "Offline"}</Pill> : null} />
+          <SummaryDivider />
+          <div style={{ flex: 1, minWidth: 0 }}>
+            <SummaryItem icon={<MessagesSquare size={24} color={colors.text.primary} />} label="Draft mode" value={modePill} />
+          </div>
+          <OutlineButton icon={Settings} onClick={() => navigate("/admin/discord")} testId="open-discord-settings-btn">Discord settings</OutlineButton>
+        </SummaryBar>
+        {id && <DraftQueue key={id} instanceId={id} />}
+      </div>
     </div>
   );
 }
