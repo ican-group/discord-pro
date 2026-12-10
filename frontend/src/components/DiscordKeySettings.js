@@ -5,7 +5,7 @@ import { Eye, EyeOff, Key, Save, Trash2 } from "lucide-react";
 import { colors, fonts, T, onFocus, onBlur } from "@/theme";
 import KeyActivity from "@/components/KeyActivity";
 
-// Discord's own Anthropic key: when set, it pays for Discord replies and drafts (Answer this),
+// Discord's own Anthropic key: when set, it pays for Discord replies and the Discord Drafts agent,
 // instead of the workspace key (Bot Settings) or the server-wide key. Never shown after saving.
 export default function DiscordKeySettings({ instanceId }) {
   const [status, setStatus] = useState(null);
@@ -23,7 +23,7 @@ export default function DiscordKeySettings({ instanceId }) {
   useEffect(() => { load(); }, [instanceId]); // eslint-disable-line react-hooks/exhaustive-deps
 
   async function save(remove = false) {
-    if (remove && !window.confirm("Remove the Discord key? Discord replies and drafts go back to the workspace or server key.")) return;
+    if (remove && !window.confirm("Remove the Discord key? Discord replies go back to the workspace or server key, and drafts to the Drafts agent's own key.")) return;
     setBusy(true);
     try {
       const payload = { discord_api_key_label: label.trim() };
@@ -43,7 +43,7 @@ export default function DiscordKeySettings({ instanceId }) {
       <div style={{ ...T.card, marginBottom: "20px" }} data-testid="discord-key-settings">
         <p style={T.sectionTitle}>Anthropic API Key for Discord</p>
         <p style={T.sectionSub}>
-          When set, this key pays for all Discord work: the bot's replies and drafts made with Answer this. It overrides the
+          When set, this key pays for all Discord work: the bot's replies and the Discord Drafts agent. It overrides the
           workspace key on Bot Settings and the server-wide key, for Discord only.
         </p>
         {status && (
