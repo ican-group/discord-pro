@@ -1,8 +1,8 @@
 import { useState } from "react";
 import { Link, useNavigate, useLocation } from "react-router-dom";
 import axios from "axios";
-import { Bot, ArrowLeft } from "lucide-react";
-import { colors, fonts, radius, T, onFocus, onBlur } from "../theme";
+import { ArrowLeft, Hash, KeyRound, Mail, ShieldCheck } from "lucide-react";
+import { AuthAlert, AuthCard, Field, authButton, authLink, codeInputStyle } from "@/components/AuthLayout";
 
 export default function ResetPassword() {
   const location = useLocation();
@@ -26,28 +26,28 @@ export default function ResetPassword() {
   };
 
   return (
-    <div style={{ minHeight: "100vh", backgroundColor: colors.bg.base, display: "flex", alignItems: "center", justifyContent: "center", fontFamily: fonts.body, padding: "20px" }}>
-      <div style={{ width: "100%", maxWidth: "400px", backgroundColor: colors.bg.surface, border: `1px solid ${colors.border.default}`, borderRadius: radius.xl, padding: "40px 36px", boxShadow: "0 20px 60px rgba(0,0,0,0.3)" }}>
-        <div style={{ display: "flex", alignItems: "center", gap: "10px", marginBottom: "28px", justifyContent: "center" }}>
-          <div style={{ width: "40px", height: "40px", background: `linear-gradient(135deg, ${colors.brand.primary}, ${colors.brand.light})`, borderRadius: radius.md, display: "flex", alignItems: "center", justifyContent: "center", boxShadow: "0 4px 15px rgba(59,130,246,0.35)" }}><Bot size={22} color="#FFFFFF" /></div>
-          <span style={{ fontFamily: fonts.heading, fontSize: "22px", fontWeight: "700", color: colors.text.primary }}>Bridge<span style={{ color: colors.brand.light }}>Bot</span></span>
-        </div>
-        <h1 style={{ fontFamily: fonts.heading, fontSize: "22px", fontWeight: "700", color: colors.text.primary, textAlign: "center", margin: "0 0 8px" }}>Reset password</h1>
-        <p style={{ fontSize: "13px", color: colors.text.secondary, textAlign: "center", marginBottom: "24px" }}>Enter the code from your email and choose a new password.</p>
-        {error && <div style={T.err} data-testid="reset-error">{error}</div>}
-        {success && <div style={T.success} data-testid="reset-success">{success}</div>}
-        {!success && (<form onSubmit={handleSubmit}>
-          {!location.state?.email && (<><label style={T.label}>Email</label><input data-testid="reset-email" type="email" value={email} onChange={e => setEmail(e.target.value)} placeholder="you@example.com" style={{ ...T.input, marginBottom: "14px" }} onFocus={onFocus} onBlur={onBlur} required /></>)}
-          <label style={T.label}>Reset Code</label>
-          <input data-testid="reset-code" type="text" value={code} onChange={e => setCode(e.target.value.replace(/\D/g, "").slice(0, 6))} placeholder="000000" maxLength={6} style={{ ...T.input, fontFamily: fonts.mono, fontSize: "22px", letterSpacing: "0.3em", textAlign: "center", marginBottom: "14px" }} onFocus={onFocus} onBlur={onBlur} required />
-          <label style={T.label}>New Password</label>
-          <input data-testid="reset-new-password" type="password" value={newPassword} onChange={e => setNewPassword(e.target.value)} placeholder="At least 6 characters" style={{ ...T.input, marginBottom: "14px" }} onFocus={onFocus} onBlur={onBlur} required />
-          <label style={T.label}>Confirm Password</label>
-          <input data-testid="reset-confirm-password" type="password" value={confirm} onChange={e => setConfirm(e.target.value)} placeholder="Repeat new password" style={{ ...T.input, marginBottom: "20px" }} onFocus={onFocus} onBlur={onBlur} required />
-          <button data-testid="reset-submit" type="submit" style={{ ...T.btnPrimary, width: "100%", justifyContent: "center", padding: "12px", opacity: loading ? 0.7 : 1 }} disabled={loading}>{loading ? "Resetting..." : "Reset Password"}</button>
-        </form>)}
-        <p style={{ textAlign: "center", marginTop: "20px", fontSize: "13px", color: colors.text.secondary }}><Link to="/forgot-password" style={{ color: colors.brand.light, textDecoration: "none", display: "inline-flex", alignItems: "center", gap: "4px" }}><ArrowLeft size={12} /> Resend code</Link></p>
-      </div>
-    </div>
+    <AuthCard icon={KeyRound} title="Reset password" subtitle="Enter your emailed code and a new password."
+      footer={<Link to="/forgot-password" style={{ ...authLink, display: "inline-flex", alignItems: "center", gap: "6px" }}><ArrowLeft size={16} /> Send a new code</Link>}>
+      {error && <AuthAlert testId="reset-error">{error}</AuthAlert>}
+      {success && <AuthAlert tone="success" testId="reset-success">{success} Taking you to sign in…</AuthAlert>}
+      {!success && (
+        <form onSubmit={handleSubmit}>
+          {!location.state?.email && (
+            <Field icon={Mail} label="Email" type="email" value={email} onChange={setEmail} testId="reset-email"
+              placeholder="you@example.com" autoComplete="email" gap="16px" />
+          )}
+          <Field icon={Hash} label="Reset code" value={code} onChange={(v) => setCode(v.replace(/\D/g, "").slice(0, 6))} testId="reset-code"
+            placeholder="000000" autoComplete="one-time-code" gap="16px" inputStyle={codeInputStyle}
+            inputProps={{ maxLength: 6, inputMode: "numeric" }} />
+          <Field icon={KeyRound} label="New password" type="password" value={newPassword} onChange={setNewPassword} testId="reset-new-password"
+            placeholder="At least 6 characters" autoComplete="new-password" gap="16px" />
+          <Field icon={ShieldCheck} label="Confirm password" type="password" value={confirm} onChange={setConfirm} testId="reset-confirm-password"
+            placeholder="Repeat your new password" autoComplete="new-password" />
+          <button data-testid="reset-submit" type="submit" disabled={loading} style={{ ...authButton, opacity: loading ? 0.7 : 1 }}>
+            {loading ? "Resetting…" : "Reset password"}
+          </button>
+        </form>
+      )}
+    </AuthCard>
   );
 }

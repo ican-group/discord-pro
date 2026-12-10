@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { AlertCircle, Bot, CheckCircle, Eye, EyeOff } from "lucide-react";
+import { AlertCircle, Bot, Check, CheckCircle, Eye, EyeOff } from "lucide-react";
 import { colors, fonts, T, onFocus, onBlur } from "@/theme";
 import { ACCENT, S } from "@/components/SettingsUI";
 
@@ -15,8 +15,11 @@ export const authButton = { ...T.btnPrimary, background: ACCENT, boxShadow: "non
 
 export const authLink = { color: colors.brand.light, textDecoration: "none", fontWeight: 600 };
 
+// The 6-digit code input: large, spaced digits.
+export const codeInputStyle = { fontFamily: fonts.mono, fontSize: "24px", letterSpacing: "0.4em", padding: "11px 16px 11px 46px" };
+
 // An input with an icon at the left (and, for passwords, Show / Hide at the right).
-export function Field({ icon: Icon, label, type = "text", value, onChange, placeholder, testId, autoComplete, children, gap = "20px" }) {
+export function Field({ icon: Icon, label, type = "text", value, onChange, placeholder, testId, autoComplete, children, gap = "20px", inputStyle: extraStyle, inputProps }) {
   const [show, setShow] = useState(false);
   const secret = type === "password";
   return (
@@ -27,7 +30,7 @@ export function Field({ icon: Icon, label, type = "text", value, onChange, place
           <Icon size={18} color={colors.text.muted} style={{ position: "absolute", left: "16px", top: "50%", transform: "translateY(-50%)", pointerEvents: "none" }} />
           <input data-testid={testId} type={secret && !show ? "password" : secret ? "text" : type} value={value} onChange={(e) => onChange(e.target.value)}
             placeholder={placeholder} autoComplete={autoComplete} required onFocus={onFocus} onBlur={onBlur}
-            style={{ ...inputStyle, paddingRight: secret ? "48px" : "16px" }} />
+            style={{ ...inputStyle, paddingRight: secret ? "48px" : "16px", ...extraStyle }} {...inputProps} />
           {secret && (
             <button type="button" onClick={() => setShow(!show)} aria-label={show ? "Hide password" : "Show password"}
               style={{ position: "absolute", right: "12px", top: "50%", transform: "translateY(-50%)", background: "none", border: "none",
@@ -51,6 +54,34 @@ export function AuthAlert({ tone = "error", testId, children }) {
       style={{ display: "flex", alignItems: "flex-start", gap: "10px", padding: "12px 16px", marginBottom: "20px", borderRadius: "10px",
         backgroundColor: `${c}14`, border: `1px solid ${c}55`, color: c, fontSize: "15px", lineHeight: 1.5 }}>
       <Icon size={18} style={{ flexShrink: 0, marginTop: "2px" }} /> <span>{children}</span>
+    </div>
+  );
+}
+
+// Numbered steps (1 Email, 2 Reset...): done steps show a tick, the current one is filled.
+export function AuthSteps({ steps, current }) {
+  return (
+    <div style={{ display: "flex", alignItems: "center", gap: "12px", marginBottom: "28px" }} data-testid="auth-steps">
+      {steps.map((label, i) => {
+        const done = i < current;
+        const active = i === current;
+        return (
+          <div key={label} style={{ display: "flex", alignItems: "center", gap: "12px" }}>
+            {i > 0 && <span style={{ width: "40px", height: "2px", backgroundColor: done || active ? ACCENT : colors.border.default }} />}
+            <span style={{ display: "flex", alignItems: "center", gap: "8px" }}>
+              <span style={{ width: "30px", height: "30px", borderRadius: "50%", display: "inline-flex", alignItems: "center", justifyContent: "center",
+                fontFamily: fonts.heading, fontSize: "14px", fontWeight: 700,
+                backgroundColor: active ? ACCENT : done ? `${colors.brand.success}22` : colors.bg.panel,
+                color: active ? "#FFFFFF" : done ? colors.brand.success : colors.text.muted,
+                border: `1px solid ${active ? ACCENT : done ? `${colors.brand.success}66` : colors.border.default}` }}>
+                {done ? <Check size={16} /> : i + 1}
+              </span>
+              <span style={{ fontFamily: fonts.body, fontSize: "15px", fontWeight: active ? 600 : 400,
+                color: active ? colors.text.primary : done ? colors.text.secondary : colors.text.muted }}>{label}</span>
+            </span>
+          </div>
+        );
+      })}
     </div>
   );
 }
