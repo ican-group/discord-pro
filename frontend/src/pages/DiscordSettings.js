@@ -604,16 +604,16 @@ export default function DiscordSettings() {
             )}
           </div>
 
-          {/* Is the Discord Drafts agent connected and working */}
+          {/* Is draft mode working */}
           {instanceId && <DraftAgentStatus key={`status-${instanceId}`} instanceId={instanceId} />}
 
-          {/* Draft Agent (Discord Draft Agent service): drafts reviewed on the Discord Drafts page */}
+          {/* Draft mode: replies written by the bot, reviewed and posted on the Discord Drafts page */}
           <div style={{ ...T.card, marginBottom: "20px", borderColor: draftAgentEnabled ? "rgba(96,165,250,0.3)" : colors.border.default }}>
             <div style={{ display: "flex", alignItems: "flex-start", gap: "12px" }}>
               <div style={{ flex: 1 }}>
                 <div style={{ display: "flex", alignItems: "center", gap: "8px", marginBottom: "8px" }}>
                   <MessageSquare size={15} color={draftAgentEnabled ? colors.brand.light : colors.text.muted} />
-                  <p style={{ fontFamily: fonts.heading, fontSize: "15px", fontWeight: "600", color: colors.text.primary, margin: 0 }}>Draft Agent</p>
+                  <p style={{ fontFamily: fonts.heading, fontSize: "15px", fontWeight: "600", color: colors.text.primary, margin: 0 }}>Draft Mode</p>
                   {draftAgentEnabled && (
                     <span style={{ fontFamily: fonts.mono, fontSize: "9px", color: colors.brand.light, backgroundColor: "rgba(96,165,250,0.1)", padding: "2px 8px", borderRadius: "6px", textTransform: "uppercase", letterSpacing: "0.05em" }}>
                       Active
@@ -623,8 +623,9 @@ export default function DiscordSettings() {
                 <p style={{ fontFamily: fonts.body, fontSize: "12px", color: colors.text.secondary, margin: 0, lineHeight: "1.6" }}>
                   Every member message in the monitored channels (every channel when none are selected) appears on the{" "}
                   <a href="/admin/discord-drafts" style={{ color: colors.brand.light }}>Discord Drafts</a> page as New. Staff
-                  choose Answer this to have the Draft Agent prepare a reply checked against your knowledge base and live chain
-                  data, then edit and post it. Nothing is drafted or posted until staff choose to.
+                  choose Answer this to see the reply the bot would give, written exactly as it writes live replies (same
+                  greetings, persona, tone, knowledge base, lookups, model and API key), then edit and post it. Nothing is
+                  written or posted until staff choose to.
                 </p>
                 {draftAgentEnabled && (
                   <label style={{ display: "flex", alignItems: "flex-start", gap: "8px", marginTop: "12px", cursor: "pointer" }}>
@@ -648,7 +649,7 @@ export default function DiscordSettings() {
                 data-testid="draft-agent-toggle"
                 role="switch"
                 aria-checked={draftAgentEnabled}
-                aria-label="Draft Agent"
+                aria-label="Draft Mode"
                 style={{
                   flexShrink: 0,
                   width: "42px", height: "24px",

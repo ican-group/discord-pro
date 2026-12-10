@@ -1,5 +1,6 @@
 """Discord Drafts feed (spec 034): every member message is New, Answer this drafts on demand,
-answered messages are Replied, and a reply to the bot's answer is a flagged follow-up with its context."""
+answered messages are Replied, and a reply to the bot's answer is a flagged follow-up with its context.
+Spec 035: Answer this writes the reply with the live bot's own pipeline, greetings included."""
 import asyncio
 import copy
 import os
@@ -115,7 +116,7 @@ class Channel:
 
 def msg(channel, mid, author_id, text, minutes, reply_to=None, bot=False):
     author = SimpleNamespace(id=author_id, display_name=f"user{author_id}", name=f"user{author_id}", bot=bot, roles=[])
-    m = SimpleNamespace(id=mid, channel=channel, guild=SimpleNamespace(id=1), author=author, content=text,
+    m = SimpleNamespace(id=mid, channel=channel, guild=SimpleNamespace(id=1), author=author, content=text, mentions=[],
                         created_at=T0 + timedelta(minutes=minutes), jump_url=f"https://discord/{mid}",
                         reference=SimpleNamespace(message_id=reply_to, resolved=None) if reply_to else None)
     channel.messages[mid] = m
@@ -162,7 +163,7 @@ def test_answer_keeps_the_message_and_stores_the_draft():
     doc = run(store.replace_result("i", da.draft_key("i", "1"), result))
     assert doc["draft_reply"] == "Do X." and doc["trigger"]["content"] == "How do I redeem?" and doc["state"] == "new"
     skipped = run(store.replace_result("i", da.draft_key("i", "1"), {"status": "skipped", "draft": {"reason": "Small talk."}}))
-    assert "nothing to draft" in skipped["regenerate_note"] and "No reply needed" in skipped["regenerate_note"]
+    assert "wouldn't reply" in skipped["regenerate_note"] and "No reply needed" in skipped["regenerate_note"]
 
 
 def test_reply_chain_gives_a_follow_up_its_earlier_question_and_answer():
@@ -197,3 +198,65 @@ def test_feed_ingest_flags_a_follow_up_to_the_bots_answer(monkeypatch):
     doc = run(store.get("i", da.draft_key("i", "101")))
     assert doc["follow_up_of"] == da.draft_key("i", "1") and doc["reference_id"] == "100"
     assert run(store.counts("i"))["follow_ups"] == 1
+
+
+def test_answer_this_uses_the_live_bots_pipeline(monkeypatch):
+    """A greeting, a question and a follow-up all get the reply the live bot would give, written by
+    _discord_reply (same persona, tone, model and key), kept out of the bot's memory until posted."""
+    import server
+    calls = []
+
+    async def live_reply(instance_id, cfg, text, session_id, **kw):
+        calls.append({"text": text, "session": session_id, **kw})
+        return None if text == "lol" else f"live answer to {text}"
+
+    async def bot_config(*a, **k):
+        return {"model": "claude-sonnet-5-5"}
+    monkeypatch.setattr(server, "_discord_reply", live_reply)
+    monkeypatch.setattr(server, "db", SimpleNamespace(bot_config=SimpleNamespace(find_one=bot_config)))
+    monkeypatch.setattr(server, "_shared_discord_client", SimpleNamespace(user=SimpleNamespace(id=999)))
+    ch, run = Channel(), asyncio.run
+    hello = msg(ch, 1, 7, "hello", 0)
+    result = run(server._bot_draft("i", {}, hello, ""))
+    assert result["status"] == "draft" and result["draft"]["reply"] == "live answer to hello"
+    assert calls[-1]["task"] == "discord_draft" and calls[-1]["remember"] is False and calls[-1]["seed"] is None
+    assert calls[-1]["session"] == "discord_7" and calls[-1]["is_dm"] is False
+    assert result["conversation"]["included"][-1]["is_trigger"] and result["model"] == "claude-sonnet-5-5"
+
+    msg(ch, 2, 7, "<@999> how do I redeem?", 1)
+    msg(ch, 100, 999, "Use the redemption page.", 2, reply_to=2, bot=True)
+    follow = msg(ch, 101, 7, "It says no thaws?", 3, reply_to=100)
+    run(server._bot_draft("i", {}, follow, ""))
+    assert calls[-1]["seed"] == [{"role": "user", "content": "how do I redeem?"},
+                                 {"role": "assistant", "content": "Use the redemption page."}]
+
+    silent = run(server._bot_draft("i", {}, msg(ch, 3, 8, "lol", 4), ""))       # passive mode: the bot stays silent
+    assert silent["status"] == "skipped" and "passive mode" in silent["draft"]["reason"]
+
+
+def test_draft_isnt_remembered_until_posted(monkeypatch):
+    import server
+
+    class Session:
+        def __init__(self, api_key, model, system_message):
+            self.messages = [{"role": "system", "content": system_message}]
+
+        async def send_message(self, text, effort=None):
+            self.messages += [{"role": "user", "content": text}, {"role": "assistant", "content": "hi!"}]
+            return "hi!", 10, 5
+
+    async def no_log(*a, **k):
+        pass
+    monkeypatch.setattr(server, "_ChatSession", Session)
+    monkeypatch.setattr(server, "_log_llm_usage", no_log)
+    monkeypatch.setattr(server, "llm_sessions", {})
+    run = asyncio.run
+    seed = [{"role": "user", "content": "q"}, {"role": "assistant", "content": "a"}]
+    assert run(server.call_claude("discord_7", "hello", "sys", instance_id="i", instance_api_key="k",
+                                  remember=False, seed=seed)) == "hi!"
+    (key, session), = server.llm_sessions.items()
+    assert [m["content"] for m in session.messages[1:]] == ["q", "a"]          # seeded, the draft not kept
+    run(server.call_claude("discord_7", "again", "sys", instance_id="i", instance_api_key="k", remember=False, seed=seed))
+    assert [m["content"] for m in session.messages[1:]] == ["q", "a"]          # the seed isn't added twice
+    run(server._remember_discord_exchange("i", "7", "hello", "Hi there!"))
+    assert [m["content"] for m in session.messages[-2:]] == ["hello", "Hi there!"]

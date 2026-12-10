@@ -295,13 +295,13 @@ class DiscordConfigUpdate(BaseModel):
     handoff_cooldown_minutes: Optional[int] = None  # minutes before bot re-engages after staff reply
     handoff_followup_message: Optional[str] = None  # message bot sends when re-engaging
     passive_mode: Optional[bool] = None        # if True, only reply when bot can answer from KB (skip small-talk)
-    # Discord Draft Agent (DISCORD_DRAFT_AGENT_URL): drafts reviewed on the Discord Drafts page.
+    # Draft mode (Discord Drafts page): member messages wait for staff to choose Answer this.
     draft_agent_enabled: Optional[bool] = None
     draft_agent_channel_ids: Optional[List[str]] = None  # empty = monitored_channel_ids
-    draft_agent_model: Optional[str] = None
+    draft_agent_model: Optional[str] = None          # unused since spec 035: drafts use the bot's model
     draft_agent_hold_replies: Optional[bool] = None  # no auto-reply to drafted messages: staff review first
-    # Discord's own Anthropic key: used for Discord replies and sent to the Discord Drafts agent,
-    # instead of the workspace or server key. "" removes it. Never returned.
+    # Discord's own Anthropic key: used for Discord replies and drafts, instead of the workspace or
+    # server key. "" removes it. Never returned.
     discord_api_key: Optional[str] = None
     discord_api_key_label: Optional[str] = None
 
@@ -1578,7 +1578,11 @@ async def call_claude(session_id: str, user_message: str, system_prompt: str,
                       instance_id: str = "default", platform: str = "web",
                       model: str = None, instance_api_key: str = None,
                       effort: Optional[str] = None, task: Optional[str] = None,
-                      ref: Optional[str] = None, key_source: Optional[str] = None) -> str:
+                      ref: Optional[str] = None, key_source: Optional[str] = None,
+                      remember: bool = True, seed: Optional[List[Dict[str, str]]] = None) -> str:
+    """remember=False: the exchange isn't kept in the session's memory (a Discord draft, kept only if
+    staff post it). seed: an earlier [user, assistant] exchange added to the memory first unless it's
+    already there (a member replying to the bot's answer)."""
     api_key = instance_api_key or os.environ.get("ANTHROPIC_API_KEY") or os.environ.get("CLAUDE_API_KEY", "")
     # Which key paid and what the call was for, for API key activity (key_usage); never the key itself.
     usage_extra = {**key_usage.key_fields(instance_api_key, key_source), "task": task, "ref": ref}
@@ -1613,7 +1617,14 @@ async def call_claude(session_id: str, user_message: str, system_prompt: str,
                         messages.insert(0, {"role": "system", "content": system_prompt})
             except Exception as _e:
                 logger.warning(f"[session-refresh] non-fatal: {_e}")
-        return await llm_sessions[key].send_message(user_message, effort=effort)
+        session = llm_sessions[key]
+        if seed and not any(m.get("role") == "assistant" and m.get("content") == seed[-1]["content"]
+                            for m in session.messages):
+            session.messages.extend(seed)
+        result = await session.send_message(user_message, effort=effort)
+        if not remember:
+            del session.messages[-2:]
+        return result
 
     # Try primary model with retries
     for attempt in range(max_retries + 1):
@@ -1721,27 +1732,7 @@ _shared_discord_client = None
 _shared_discord_task = None
 _handoff_channels: Dict[str, datetime] = {}  # {channel_id: last_staff_timestamp}
 # Discord Drafts feed (spec 034): member messages in watched channels are stored as New; staff click
-# Answer this to have the Discord Draft Agent draft a reply (see discord_draft_agent_connection.py).
-
-
-async def _log_draft_agent_usage(instance_id: str, cfg: dict, trigger, result: Optional[dict] = None,
-                                 error: Optional[str] = None) -> None:
-    """One llm_usage row per Discord Drafts agent run (API key activity, spec 031): the Discord key
-    when set, else the agent's own key (not known here)."""
-    key = key_usage.discord_key(cfg)
-    model = (result or {}).get("model") or cfg.get(draftagent.MODEL_FIELD) or ""
-    in_tok, out_tok = draftagent.usage(result or {})
-    channel = getattr(getattr(trigger, "channel", None), "name", "") or ""
-    await _log_llm_usage(
-        instance_id, f"discord-draft-{(result or {}).get('run_id') or uuid.uuid4()}", "discord", model, model,
-        error is None, 0, False, None if error is None else "draft_agent", in_tok, out_tok,
-        **key_usage.key_fields(key, "discord" if key else "agent_own"), task="discord_draft",
-        ref=f"#{channel}" if channel else None)
-    if error:
-        _draft_agent_errors[instance_id] = {"at": datetime.now(timezone.utc).isoformat(), "error": error[:300]}
-
-
-_draft_agent_errors: dict = {}  # instance_id -> the latest failed draft run (also in llm_usage)
+# Answer this and the reply is written exactly as the live bot would write it (spec 035).
 
 
 async def _feed_ingest(message, instance_id: str, cfg: dict) -> None:
@@ -1766,38 +1757,76 @@ async def _feed_ingest(message, instance_id: str, cfg: dict) -> None:
     except Exception as e:
         logger.warning(f"[discord-feed] couldn't store message {getattr(message, 'id', '?')}: {type(e).__name__}: {e}")
 _draft_store = draftagent.DraftStore(db[draftagent.DRAFTS_COLLECTION])
-_draft_greeted: Dict[str, datetime] = {}         # "instance:channel:member" -> their last greeting
-_draft_greet_replied: Dict[str, datetime] = {}   # "instance:channel:member" -> the bot's last greeting reply
 
 
-async def _draft_greeting(message, instance_id: str) -> None:
-    """Hold replies is on and a member only said hello: react 👋, or for another greeting soon after,
-    greet back and ask how to help. Greetings aren't sent to the Draft Agent."""
-    key = f"{instance_id}:{message.channel.id}:{message.author.id}"
-    now = datetime.now(timezone.utc)
-    if len(_draft_greeted) > 2000:  # forget greetings older than an hour
-        cutoff = now - timedelta(hours=1)
-        for seen in (_draft_greeted, _draft_greet_replied):
-            for k in [k for k, v in seen.items() if v < cutoff]:
-                seen.pop(k, None)
+def _without_bot_mention(text: str) -> str:
+    """A member's message as the live bot reads it: without the @mention of the bot."""
+    text = (text or "").strip()
+    me = getattr(_shared_discord_client, "user", None)
+    if me:
+        text = text.replace(f"<@{me.id}>", "").replace(f"<@!{me.id}>", "").strip()
+    return text
+
+
+async def _follow_up_seed(trigger) -> Optional[List[Dict[str, str]]]:
+    """A member replied to the bot's answer: that question and answer, so the reply follows on from
+    them even when the bot's memory of the member was lost (a restart)."""
+    me = getattr(_shared_discord_client, "user", None)
+    answer = await draftagent.referenced_message(trigger)
+    if me is None or answer is None or answer.author.id != me.id or not (answer.content or "").strip():
+        return None
+    question = await draftagent.referenced_message(answer)
+    if question is None or not _without_bot_mention(question.content):
+        return None
+    return [{"role": "user", "content": _without_bot_mention(question.content)},
+            {"role": "assistant", "content": answer.content}]
+
+
+async def _bot_draft(instance_id: str, cfg: dict, trigger, staff_role: str) -> dict:
+    """Answer this (spec 035): the reply the live bot would give to this message, from the same
+    pipeline (_discord_reply: knowledge base, live lookups, persona, tone, model, key and memory of the
+    member). It isn't kept in the bot's memory unless staff post it."""
+    bot_config = await db.bot_config.find_one({"instance_id": instance_id}, {"_id": 0}) or {}
+    payload = await draftagent.build_payload(instance_id, trigger, staff_role)
+    user_text = _without_bot_mention(trigger.content)
+    me = getattr(_shared_discord_client, "user", None)
+    extras: dict = {}
+    reply = await _discord_reply(
+        instance_id, cfg, user_text, f"discord_{trigger.author.id}",
+        is_mentioned=bool(me and me in (trigger.mentions or [])), is_dm=False, channel_id=str(trigger.channel.id),
+        guild_id=str(trigger.guild.id) if trigger.guild else None, author_id=str(trigger.author.id),
+        author_name=str(trigger.author.name), extras=extras, task="discord_draft", remember=False,
+        seed=await _follow_up_seed(trigger)) if user_text else None
+    reason = ""
+    if reply is None:
+        reason = ("In passive mode the bot stays silent when the knowledge base has no confident answer."
+                  if user_text else "The message has no text to answer.")
+    elif extras.get("files"):
+        reason = (f"The bot would also attach {len(extras['files'])} file(s) with the full lookup result; "
+                  "posting from here sends the text only.")
+    return draftagent.bot_result(payload, reply, model=_current_model_id(bot_config.get("model")), reason=reason)
+
+
+async def _remember_discord_exchange(instance_id: str, author_id: str, question: str, reply: str) -> None:
+    """A reply posted from Discord Drafts enters the bot's memory of the member, as a live reply does."""
     try:
-        pending = await _draft_store.has_pending(instance_id, str(message.channel.id), str(message.author.id))
-    except Exception:
-        pending = False
-    action = draftagent.greeting_response(now, _draft_greeted.get(key), _draft_greet_replied.get(key), pending)
-    _draft_greeted[key] = now
-    logger.info(f"[draft-agent] greeting from {message.author.name} in channel {message.channel.id}: {action}")
-    try:
-        if action == "reply":
-            _draft_greet_replied[key] = now
-            name = getattr(message.author, "display_name", None) or message.author.name
-            await message.reply(draftagent.greeting_reply(name), mention_author=False)
-        else:
-            await message.add_reaction(draftagent.REACT_GREETING)
+        prefix = f"discord_{author_id}_{instance_id}_"
+        sessions = [s for k, s in llm_sessions.items() if k.startswith(prefix)]
+        if not sessions:
+            cfg = await db.discord_config.find_one({"instance_id": instance_id}, {"_id": 0}) or {}
+            bot_config = await db.bot_config.find_one({"instance_id": instance_id}, {"_id": 0}) or {}
+            model = _current_model_id(bot_config.get("model"))
+            model = model if model in ALLOWED_MODELS else DEFAULT_MODEL
+            api_key = (key_usage.discord_key(cfg) or bot_config.get("api_key") or os.environ.get("ANTHROPIC_API_KEY")
+                       or os.environ.get("CLAUDE_API_KEY", ""))
+            if not api_key:
+                return
+            llm_sessions[f"{prefix}{model}"] = _ChatSession(api_key=api_key, model=model, system_message="")
+            sessions = [llm_sessions[f"{prefix}{model}"]]
+        for session in sessions:
+            session.messages.extend([{"role": "user", "content": question}, {"role": "assistant", "content": reply}])
     except Exception as e:
-        logger.warning(f"[draft-agent] couldn't answer greeting {message.id}: {type(e).__name__}: {e}")
-
-
+        logger.warning(f"[discord-feed] couldn't add the posted reply to the bot's memory: {e}")
 async def _resolve_instance_for_guild(guild_id: str) -> Optional[str]:
     """Find which instance owns this guild."""
     if guild_id in guild_instance_map:
@@ -1833,7 +1862,8 @@ async def _sync_guild_nickname(token: str, guild_id: str, name: str):
 
 async def _discord_reply(instance_id: str, live_cfg: dict, user_text: str, session_id: str, *,
                          is_mentioned: bool, is_dm: bool, channel_id: str, guild_id: Optional[str], author_id: str,
-                         author_name: str, typing=None, extras: Optional[dict] = None) -> Optional[str]:
+                         author_name: str, typing=None, extras: Optional[dict] = None, task: str = "discord_reply",
+                         remember: bool = True, seed: Optional[List[Dict[str, str]]] = None) -> Optional[str]:
     """The Discord bot's answer to one message, or None to stay silent (passive mode). Moved out of
     on_message unchanged (spec 018), except that a direct lookup reply — one short question or an
     input problem — is sent as is. Passive messages (not mentioned, not a DM) never trigger lookups."""
@@ -1866,7 +1896,7 @@ async def _discord_reply(instance_id: str, live_cfg: dict, user_text: str, sessi
     allow_skip = passive_mode and not is_mentioned and not is_dm
     system_prompt = build_system_prompt(bot_config, knowledge, tone, passive_mode=passive_mode, allow_skip=allow_skip, lookup_context=lookup, lookup_hint=looked.get("hint", ""))
     async with (typing() if typing else contextlib.nullcontext()):
-        response = await call_claude(session_id, user_text, system_prompt, instance_id=instance_id, platform="discord", model=bot_config.get("model"), instance_api_key=key_usage.discord_key(live_cfg) or bot_config.get("api_key"), effort=bot_config.get("effort"), task="discord_reply", ref="DM" if is_dm else None, key_source="discord" if key_usage.discord_key(live_cfg) else None)
+        response = await call_claude(session_id, user_text, system_prompt, instance_id=instance_id, platform="discord", model=bot_config.get("model"), instance_api_key=key_usage.discord_key(live_cfg) or bot_config.get("api_key"), effort=bot_config.get("effort"), task=task, ref="DM" if is_dm else None, key_source="discord" if key_usage.discord_key(live_cfg) else None, remember=remember, seed=seed)
     # Passive mode: detect [SKIP] sentinel and stay silent
     if allow_skip and response and response.strip().upper().startswith("[SKIP]"):
         logger.info(f"[PASSIVE] instance={instance_id[:12]} channel={channel_id} — skipped (no confident answer)")
@@ -2015,9 +2045,6 @@ async def start_shared_discord_bot(token: str):
                 except Exception as e:
                     logger.warning(f"[ROLE CHECK] Exception: {e}")
             if draftagent.should_draft(message, live_cfg, is_staff):
-                if draftagent.hold_replies(live_cfg) and draftagent.is_greeting(message.content):
-                    await _draft_greeting(message, instance_id)
-                    return
                 await _feed_ingest(message, instance_id, live_cfg)
                 if draftagent.hold_replies(live_cfg):
                     logger.info(f"[discord-feed] holding bot reply for staff: message {message.id} in channel {channel_id}")
@@ -6196,7 +6223,7 @@ async def list_discord_drafts(state: str = "new", instance_id: str = Depends(get
         raise HTTPException(422, "Unknown list")
     config = await db.discord_config.find_one({"instance_id": instance_id}, {"_id": 0}) or {}
     return {"drafts": await _draft_store.list(instance_id, feed), "counts": await _draft_store.counts(instance_id),
-            "enabled": bool(config.get(draftagent.ENABLED_FIELD)), "agent_configured": draftagent.available()}
+            "enabled": bool(config.get(draftagent.ENABLED_FIELD))}
 
 
 @api_router.get("/discord/drafts-counts")
@@ -6205,35 +6232,27 @@ async def discord_feed_counts(instance_id: str = Depends(get_instance_access)):
     return await _draft_store.counts(instance_id)
 
 
-@api_router.get("/discord/draft-agent/health")
-async def discord_draft_agent_health(instance_id: str = Depends(get_instance_access)):
-    return await draftagent.health()
-
-
 @api_router.get("/discord/draft-agent/status")
 async def discord_draft_agent_status(instance_id: str = Depends(get_instance_access)):
-    """Is the Discord Drafts agent connected and working for this workspace: configured, reachable
-    and healthy now, drafting turned on, the key it uses, and its latest successful and failed runs."""
+    """Is draft mode working for this workspace: the bot online, drafting and holding turned on, the
+    key drafts use (the same as replies), and the latest successful and failed drafts."""
     config = await db.discord_config.find_one({"instance_id": instance_id}, {"_id": 0}) or {}
     bot_config = await db.bot_config.find_one({"instance_id": instance_id}, {"_id": 0}) or {}
-    health = await draftagent.health() if draftagent.available() else {"ok": False, "error": "not configured"}
     runs = {"instance_id": instance_id, "task": "discord_draft"}
-    last_ok = await db.llm_usage.find_one({**runs, "success": True}, {"_id": 0, "timestamp": 1, "ref": 1},
+    last_ok = await db.llm_usage.find_one({**runs, "success": True}, {"_id": 0, "timestamp": 1, "model_used": 1},
                                           sort=[("timestamp", -1)])
-    last_fail = await db.llm_usage.find_one({**runs, "success": False}, {"_id": 0, "timestamp": 1, "ref": 1},
+    last_fail = await db.llm_usage.find_one({**runs, "success": False}, {"_id": 0, "timestamp": 1, "error_type": 1},
                                             sort=[("timestamp", -1)])
     day = key_usage.since(1)
     counts = await _draft_store.counts(instance_id)
-    fail_detail = _draft_agent_errors.get(instance_id)
     return {
-        "configured": draftagent.available(),
-        "health": health,
         "enabled": bool(config.get(draftagent.ENABLED_FIELD)),
+        "hold_replies": draftagent.hold_replies(config),
         "bot_online": bool(_shared_discord_client and _shared_discord_client.is_ready()),
+        "model": _current_model_id(bot_config.get("model")),
         "key": key_usage.discord_keys_in_use(config, bot_config)["drafts"],
         "last_success": last_ok,
-        "last_failure": {**(last_fail or {}), **({"error": fail_detail["error"]} if fail_detail and last_fail
-                                                 and fail_detail["at"] >= last_fail["timestamp"] else {})} or None,
+        "last_failure": last_fail,
         "runs_24h": await db.llm_usage.count_documents({**runs, "timestamp": {"$gte": day}}),
         "failures_24h": await db.llm_usage.count_documents({**runs, "success": False, "timestamp": {"$gte": day}}),
         "pending_drafts": (counts or {}).get("new", 0),
@@ -6274,6 +6293,8 @@ async def post_discord_draft(draft_id: str, body: DiscordDraftPost, instance_id:
         logger.warning(f"[draft-agent] post failed for {draft_id}: {type(e).__name__}: {e}")
         raise HTTPException(502, f"Couldn't post to Discord: {type(e).__name__}. Check the bot can send messages in that channel.")
     saved = await _draft_store.mark_posted(instance_id, draft_id, reviewer, text, str(first.id))
+    await _remember_discord_exchange(instance_id, str(doc["trigger"].get("author_id")),
+                                     _without_bot_mention(doc["trigger"].get("content") or ""), text)
     try:  # also list it under Conversations, like the bot's own Discord replies (already posted either way)
         await save_conversation(session_id=f"discord_{doc['trigger'].get('author_id')}",
                                 user_message=doc["trigger"].get("content") or "", bot_response=text, platform="discord",
@@ -6287,15 +6308,15 @@ async def post_discord_draft(draft_id: str, body: DiscordDraftPost, instance_id:
 
 @api_router.post("/discord/drafts/{draft_id}/answer")
 async def answer_discord_message(draft_id: str, instance_id: str = Depends(get_instance_access)):
-    """Answer this (spec 034): the Draft Agent drafts a reply to this message from the conversation as it
-    is now in Discord, including the messages it replies to (a follow-up keeps the earlier answer)."""
+    """Answer this (spec 034, 035): the reply the live bot would give to this message, for staff to
+    review and post (a follow-up keeps the earlier question and answer)."""
     return await regenerate_discord_draft(draft_id, None, instance_id=instance_id)
 
 
 @api_router.post("/discord/drafts/{draft_id}/regenerate")
 async def regenerate_discord_draft(draft_id: str, body: Optional[DiscordDraftRegenerate] = None,
                                    instance_id: str = Depends(get_instance_access)):
-    """Run the agent again on the conversation as it is now in Discord. With message_id, the item
+    """Write the reply again from the conversation as it is now in Discord. With message_id, the item
     moves to that message: staff picked which question to answer."""
     import discord
     doc = await _discord_draft_or_404(instance_id, draft_id)
@@ -6319,15 +6340,13 @@ async def regenerate_discord_draft(draft_id: str, body: Optional[DiscordDraftReg
         trigger = await _discord_draft_trigger(channel, doc)
         if not trigger:
             raise HTTPException(409, "The member's message was deleted, so the conversation can't be read again")
-    payload = await draftagent.build_payload(instance_id, trigger, staff_role,
-                                             model=config.get(draftagent.MODEL_FIELD) or None,
-                                             api_key=draftagent.discord_api_key(config) or None)
     try:
-        result = await draftagent.draft(payload)
-    except draftagent.DraftAgentError as e:
-        await _log_draft_agent_usage(instance_id, config, trigger, error=str(e))
-        raise HTTPException(502, str(e))
-    await _log_draft_agent_usage(instance_id, config, trigger, result=result)
+        result = await _bot_draft(instance_id, config, trigger, staff_role)
+    except HTTPException as e:
+        raise HTTPException(502, f"The bot couldn't write a reply: {e.detail}")
+    except Exception as e:
+        logger.warning(f"[discord-feed] draft failed for {draft_id}: {type(e).__name__}: {e}")
+        raise HTTPException(502, f"The bot couldn't write a reply: {type(e).__name__}")
     saved = await _draft_store.replace_result(instance_id, draft_id, result, retarget=retarget,
                                               jump_url=(getattr(trigger, "jump_url", "") or "") if retarget else None)
     return draftagent.detail_view(saved)

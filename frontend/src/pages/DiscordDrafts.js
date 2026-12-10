@@ -5,7 +5,7 @@ import api from "@/utils/api";
 import { T } from "@/theme";
 
 // The Discord feed (spec 034): every member message in the watched channels arrives as New. Answer this
-// has the Draft Agent draft a reply; nothing reaches Discord until a reviewer posts it. Answered messages
+// shows the reply the live bot would give (spec 035); nothing reaches Discord until a reviewer posts it. Answered messages
 // (posted here, answered with a staff Reply in Discord, or No reply needed) are under Replied.
 const LISTS = [
   { state: "new", label: "New" },
@@ -23,7 +23,7 @@ const followUpTagStyle = { display: "inline-block", marginTop: 4, marginRight: 6
 const statusStyles = {
   draft: { color: "#bbf7d0", borderColor: "#22c55e", label: "Draft ready" },
   needs_review: { color: "#fecaca", borderColor: "#ef4444", label: "Needs agent review" },
-  skipped: { color: "#e5e7eb", borderColor: "#9ca3af", label: "Nothing to draft" },
+  skipped: { color: "#e5e7eb", borderColor: "#9ca3af", label: "Bot would stay silent" },
 };
 const ROLE_LABELS = { user: "Member", staff: "Staff", bot: "Bot" };
 const KB_KIND_LABELS = { faq: "FAQ", tech_note: "Tech Note", url: "Web page", document: "Document" };
@@ -218,14 +218,14 @@ function DraftDetail({ instanceId, draftId, onChanged }) {
         </blockquote>
         {draft.follow_up && (
           <p style={T.sectionSub}>
-            This member replied to an answer the bot posted. Answer this reads the conversation again, including the earlier
-            question and answer it replies to, so the new reply follows on from them.
+            This member replied to an answer the bot posted. Answer this gives the bot the earlier question and answer, so
+            the new reply follows on from them.
           </p>
         )}
         <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginTop: 12 }}>
           <button type="button" style={T.btnPrimary} disabled={!!busy} data-testid="answer-this"
-            onClick={() => act("answer", "answer", null, "Draft ready: review it, edit if needed, then post.")}>
-            {busy === "answer" ? "Drafting… (up to a minute)" : "Answer this"}
+            onClick={() => act("answer", "answer", null, "Reply ready: review it, edit if needed, then post.")}>
+            {busy === "answer" ? "Writing the reply…" : "Answer this"}
           </button>
           {noReplyButton}
         </div>
@@ -302,18 +302,18 @@ function DraftDetail({ instanceId, draftId, onChanged }) {
         </section>
       )}
 
-      <section aria-label="AI summary" style={{
+      {(draft.summary || draft.unresolved_question || draft.reason || draft.regenerate_note) && <section aria-label="AI summary" style={{
         ...T.card, marginTop: 16, marginBottom: 16, background: "#14263d",
         borderColor: "#365b86", borderLeft: "4px solid #7eb8ff", color: "#e4efff",
       }}>
-        <h4 style={{ ...T.sectionTitle, color: "#a9d0ff" }}>AI summary</h4>
-        <p style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{draft.summary || "No summary."}</p>
+        <h4 style={{ ...T.sectionTitle, color: "#a9d0ff" }}>{draft.summary ? "AI summary" : "Note"}</h4>
+        {draft.summary && <p style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{draft.summary}</p>}
         {draft.unresolved_question && <p><strong>Open question:</strong> {draft.unresolved_question}</p>}
         {draft.reason && <p style={T.sectionSub}>{draft.reason}</p>}
         {draft.regenerate_note && <p style={T.sectionSub}>{draft.regenerate_note}</p>}
-      </section>
+      </section>}
 
-      <Sources draft={draft} />
+      {(draft.kb_sources?.length > 0 || draft.live_sources?.length > 0) && <Sources draft={draft} />}
 
       {pending && (
         <form onSubmit={(event) => { event.preventDefault(); act("post", "post", { text: reply }, `Reply posted in ${channel}.`); }}
@@ -332,7 +332,7 @@ function DraftDetail({ instanceId, draftId, onChanged }) {
             </button>
             <button type="button" style={T.btnSecondary} disabled={!!busy}
               onClick={() => act("regenerate", "regenerate", null, "Draft regenerated from the latest conversation.")}>
-              {busy === "regenerate" ? "Regenerating… (up to a minute)" : "Regenerate with latest context"}
+              {busy === "regenerate" ? "Regenerating…" : "Regenerate with latest context"}
             </button>
           </div>
           <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
@@ -412,14 +412,9 @@ function DraftQueue({ instanceId }) {
   const drafts = data?.drafts || [];
   return (
     <>
-      {data && !data.agent_configured && (
-        <p role="alert" style={{ ...T.card, marginBottom: 16 }}>
-          The Discord Draft Agent isn’t configured on this server (DISCORD_DRAFT_AGENT_URL).
-        </p>
-      )}
-      {data && data.agent_configured && !data.enabled && (
+      {data && !data.enabled && (
         <p style={{ ...T.card, marginBottom: 16 }}>
-          Drafting is off for this workspace. Turn on <strong>Draft Agent</strong> in <Link to="/admin/discord">Discord Settings</Link>.
+          Draft mode is off for this workspace. Turn on <strong>Draft Mode</strong> in <Link to="/admin/discord">Discord Settings</Link>.
         </p>
       )}
       <div className="grid items-start gap-5 min-[950px]:grid-cols-[minmax(0,5fr)_minmax(0,7fr)]">
@@ -484,8 +479,8 @@ export default function DiscordDrafts() {
     <div>
       <h1 style={T.h1}>Discord Drafts</h1>
       <p style={{ ...T.sectionSub, marginBottom: 20 }}>
-        Every member message in the watched Discord channels. Choose Answer this to have the Draft Agent draft a reply,
-        checked against the Knowledge Base and live chain data; nothing is sent until you post it. A member replying to the
+        Every member message in the watched Discord channels, greetings included. Choose Answer this to see the reply the bot
+        would give, written exactly as it writes live replies; nothing is sent until you post it. A member replying to the
         bot’s answer comes back here as a follow-up.
       </p>
       {selectedInstance && <DraftQueue key={selectedInstance.id} instanceId={selectedInstance.id} />}

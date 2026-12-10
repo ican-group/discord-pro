@@ -22,7 +22,7 @@ export function keyText(k) {
   return k.last4 ? `${label} …${k.last4}` : label;
 }
 
-const SOURCE_LABELS = { server: "Server key", workspace: "Workspace key", discord: "Discord key", agent_own: "Drafts agent's own key" };
+const SOURCE_LABELS = { server: "Server key", workspace: "Workspace key", discord: "Discord key", agent_own: "Drafts agent's own key (before draft mode used the bot's key)" };
 
 export function rowKey(r) {
   if (!r.key_source) return "Not recorded";
@@ -91,7 +91,7 @@ export function ActivityTable({ rows, showWorkspace = false }) {
 }
 
 // This workspace's Claude calls in the last 30 days, and which Anthropic key paid for each.
-// scope="discord": Discord work only (replies and Drafts agent runs), with the keys Discord uses.
+// scope="discord": Discord work only (replies and drafts), with the keys Discord uses.
 export default function KeyActivity({ instanceId, scope = "", style }) {
   const [data, setData] = useState(null);
   const [error, setError] = useState("");
@@ -116,7 +116,7 @@ export default function KeyActivity({ instanceId, scope = "", style }) {
         <div>
           <p style={T.sectionTitle}>{discord ? "Discord API Key Activity" : "API Key Activity"}</p>
           <p style={T.sectionSub}>
-            {discord ? "Every Discord reply and Discord Drafts agent run in the last 30 days, and the key that paid for it."
+            {discord ? "Every Discord reply and draft (Answer this) in the last 30 days, and the key that paid for it."
               : "Every Claude call this workspace made in the last 30 days, and the key that paid for it."}
             {!discord && data?.key && <> Calls now use <strong style={{ color: colors.text.primary }}>{keyText(data.key)}</strong>
               {data.key.source === "server" ? " (the server-wide key, because this workspace has no key of its own)." : " (this workspace's own key)."}</>}
@@ -145,7 +145,7 @@ export default function KeyActivity({ instanceId, scope = "", style }) {
         <p style={T.hint}>
           Costs are estimates from token counts and each model's price; the Anthropic Console has the actual bill.
           Calls made before key tracking was added show the key as "Not recorded".{" "}
-          {discord ? "Without a Discord key, the Drafts agent uses the key in its own .env, so its runs show as \"Drafts agent's own key\"." : data.own_key_agents_note}
+          {discord ? "Drafts use the same key as the bot's live replies." : data.own_key_agents_note}
         </p>
       </>}
     </div>
