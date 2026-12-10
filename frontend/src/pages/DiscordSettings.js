@@ -6,7 +6,7 @@ import { toast } from "sonner";
 import { Zap, CheckCircle, AlertCircle, ExternalLink, RefreshCw, Radio, Hash, MessageSquare, AtSign, Link2, Server, Shield, Settings, Save, Eye, EyeOff, UserCheck } from "lucide-react";
 import { colors, fonts, T, onFocus, onBlur } from "../theme";
 import ChatPersonaSettings from "../components/ChatPersonaSettings";
-import DiscordKeySettings from "../components/DiscordKeySettings";
+import IntegrationKeySettings from "../components/IntegrationKeySettings";
 import DraftAgentStatus from "../components/DraftAgentStatus";
 
 const LISTEN_MODES = [
@@ -786,7 +786,7 @@ export default function DiscordSettings() {
           </div>
 
           {/* Discord's own Anthropic key and what it was spent on */}
-          {instanceId && <div style={{ marginTop: "20px" }}><DiscordKeySettings key={`key-${instanceId}`} instanceId={instanceId} /></div>}
+          {instanceId && <div style={{ marginTop: "20px" }}><IntegrationKeySettings key={`key-${instanceId}`} instanceId={instanceId} integration="discord" /></div>}
         </div>
       </div>
     </div>

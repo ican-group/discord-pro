@@ -22,7 +22,7 @@ export function keyText(k) {
   return k.last4 ? `${label} …${k.last4}` : label;
 }
 
-const SOURCE_LABELS = { server: "Server key", workspace: "Workspace key", discord: "Discord key", agent_own: "Drafts agent's own key" };
+const SOURCE_LABELS = { server: "Server key", workspace: "Workspace key", discord: "Discord key", zendesk: "Zendesk key", agent_own: "Drafts agent's own key" };
 
 export function rowKey(r) {
   if (!r.key_source) return "Not recorded";
@@ -109,16 +109,19 @@ export default function KeyActivity({ instanceId, scope = "", style }) {
       .catch(() => setError("Couldn’t load the API key activity."));
   }, [instanceId, task, model, reload, scope]);
   const discord = scope === "discord";
+  const zendesk = scope === "zendesk";
 
   return (
-    <div style={{ ...T.card, ...style }} data-testid={discord ? "discord-key-activity" : "key-activity"}>
+    <div style={{ ...T.card, ...style }} data-testid={scope ? `${scope}-key-activity` : "key-activity"}>
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: "12px" }}>
         <div>
-          <p style={T.sectionTitle}>{discord ? "Discord API Key Activity" : "API Key Activity"}</p>
+          <p style={T.sectionTitle}>{discord ? "Discord API Key Activity" : zendesk ? "Zendesk API Key Activity" : "API Key Activity"}</p>
           <p style={T.sectionSub}>
             {discord ? "Every Discord reply and Discord Drafts agent run in the last 30 days, and the key that paid for it."
+              : zendesk ? "Every ZD agent analysis and Zendesk spam check in the last 30 days, and the key that paid for it."
               : "Every Claude call this workspace made in the last 30 days, and the key that paid for it."}
-            {!discord && data?.key && <> Calls now use <strong style={{ color: colors.text.primary }}>{keyText(data.key)}</strong>
+            {zendesk && data?.zendesk_keys && <> Zendesk now uses <strong style={{ color: colors.text.primary }}>{keyText(data.zendesk_keys.key)}</strong>.</>}
+            {!scope && data?.key && <> Calls now use <strong style={{ color: colors.text.primary }}>{keyText(data.key)}</strong>
               {data.key.source === "server" ? " (the server-wide key, because this workspace has no key of its own)." : " (this workspace's own key)."}</>}
             {discord && data?.discord_keys && <> Replies now use <strong style={{ color: colors.text.primary }}>{keyText(data.discord_keys.replies)}</strong>;
               drafts use <strong style={{ color: colors.text.primary }}>{keyText(data.discord_keys.drafts)}</strong>.</>}
@@ -145,7 +148,9 @@ export default function KeyActivity({ instanceId, scope = "", style }) {
         <p style={T.hint}>
           Costs are estimates from token counts and each model's price; the Anthropic Console has the actual bill.
           Calls made before key tracking was added show the key as "Not recorded".{" "}
-          {discord ? "Without a Discord key, the Drafts agent uses the key in its own .env, so its runs show as \"Drafts agent's own key\"." : data.own_key_agents_note}
+          {discord ? "Without a Discord key, the Drafts agent uses the key in its own .env, so its runs show as \"Drafts agent's own key\"."
+            : zendesk ? "A ZD agent result is reused for a few minutes when the same ticket is opened again; reused results aren't charged and don't appear here."
+            : data.own_key_agents_note}
         </p>
       </>}
     </div>

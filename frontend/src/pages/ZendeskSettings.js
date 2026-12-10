@@ -4,7 +4,9 @@ import { useAuth } from "@/context/AuthContext";
 import api from "@/utils/api";
 import { toast } from "sonner";
 import { Save } from "lucide-react";
-import { colors, fonts, T, onFocus, onBlur } from "@/theme";
+import { T, onFocus, onBlur } from "@/theme";
+import ZdAgentStatus from "@/components/ZdAgentStatus";
+import IntegrationKeySettings from "@/components/IntegrationKeySettings";
 
 const outcomes = {
   connected: "Zendesk authorized successfully.",
@@ -52,7 +54,7 @@ function ZendeskConnection({ instanceId }) {
   }
 
   return (
-    <div style={{ ...T.card, maxWidth: 640 }}>
+    <div style={T.card}>
       <h2 style={{ ...T.sectionTitle, margin: 0 }}>Zendesk connection</h2>
       <p style={T.sectionSub}>{!status ? "Loading…" : status.expired ? "Token expired"
         : status.connected ? `Connected to ${status.subdomain}.zendesk.com` : "Not connected"}</p>
@@ -84,19 +86,13 @@ function ZendeskConnection({ instanceId }) {
   );
 }
 
-const ENGINES = [
-  { value: "builtin", label: "Built-in", sub: "BridgeBot" },
-  { value: "external", label: "External agent", sub: "Ticket Analysis Agent" },
-];
-
-// Zendesk Ticket Analysis and Summary Instructions: bot settings used only for Zendesk tickets.
+// Zendesk persona, instructions and Summary Instructions: bot settings used only for Zendesk tickets.
+// Zendesk always uses the ZD agent (spec 032), so there's no Built-in / External choice any more.
 // Saved on their own, so Bot Settings and this page don't overwrite each other.
 function ZendeskAnalysisSettings({ instanceId }) {
   const [summaryInstructions, setSummaryInstructions] = useState("");
   const [persona, setPersona] = useState("");
   const [customInstructions, setCustomInstructions] = useState("");
-  const [engine, setEngine] = useState("builtin");
-  const [agentAvailable, setAgentAvailable] = useState(false);
   const [loaded, setLoaded] = useState(false);
   const [saving, setSaving] = useState(false);
 
@@ -107,7 +103,6 @@ function ZendeskAnalysisSettings({ instanceId }) {
       // Until saved here, Zendesk uses the chat bot's persona and instructions (Discord Settings).
       setPersona(data?.zendesk_persona ?? data?.persona ?? "");
       setCustomInstructions(data?.zendesk_custom_instructions ?? data?.custom_instructions ?? "");
-      setEngine(data?.zendesk_ticket_engine === "external" ? "external" : "builtin");
       setAgentAvailable(Boolean(data?.ticket_agent_available));
       setLoaded(true);
     }).catch(() => toast.error("Couldn’t load the Zendesk ticket settings"));
@@ -119,7 +114,6 @@ function ZendeskAnalysisSettings({ instanceId }) {
       const payload = { zendesk_summary_instructions: summaryInstructions, zendesk_persona: persona,
         zendesk_custom_instructions: customInstructions };
       // Spec 027: only send the choice when this server offers the agent.
-      if (agentAvailable) payload.zendesk_ticket_engine = engine;
       await api.put("/admin/bot-config", payload);
       toast.success("Zendesk settings saved");
     } catch (requestError) {
@@ -131,32 +125,7 @@ function ZendeskAnalysisSettings({ instanceId }) {
   if (!loaded) return null;
   return (
     <>
-      {agentAvailable && (
-      <div style={{ ...T.card, maxWidth: 640, marginTop: 20 }}>
-        <p style={T.sectionTitle}>Zendesk Ticket Analysis</p>
-        <p style={T.sectionSub}>What writes the ticket summaries and suggested solutions on the Zendesk Drafts page.</p>
-        <div role="group" aria-label="Zendesk ticket analysis" style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "8px" }}>
-          {ENGINES.map(({ value, label, sub }) => {
-            const active = engine === value;
-            return (
-              <button key={value} type="button" aria-pressed={active} data-testid={`zendesk-engine-${value}`}
-                onClick={() => setEngine(value)}
-                style={{
-                  padding: "10px 8px", borderRadius: "8px", border: `1px solid ${active ? colors.brand.light : colors.border.default}`,
-                  backgroundColor: active ? "rgba(59,130,246,0.1)" : colors.bg.panel,
-                  cursor: "pointer", textAlign: "center", transition: "all 0.2s",
-                }}>
-                <p style={{ fontFamily: fonts.body, fontSize: "12px", fontWeight: "600", color: active ? colors.brand.light : colors.text.primary, margin: 0 }}>{label}</p>
-                <p style={{ fontFamily: fonts.mono, fontSize: "9px", color: colors.text.muted, margin: "2px 0 0", textTransform: "uppercase", letterSpacing: "0.08em" }}>{sub}</p>
-              </button>
-            );
-          })}
-        </div>
-        <p style={T.hint}>The external agent reads the whole ticket thread once and writes both the summary and the suggested solution from it. It returns "Needs agent review" instead of follow-up questions when the Knowledge Base doesn't support a fix. It doesn't fill in the solution to save on solved tickets. It uses this bot's model, API key, persona and instructions.</p>
-      </div>
-      )}
-
-      <div style={{ ...T.card, maxWidth: 640, marginTop: 20 }}>
+      <div style={{ ...T.card, marginTop: 20 }}>
         <p style={T.sectionTitle}>Zendesk Persona</p>
         <p style={T.sectionSub}>Who the bot is when it writes Zendesk summaries and suggested replies.</p>
         <textarea style={{ ...T.textarea, minHeight: "110px" }} value={persona}
@@ -166,7 +135,7 @@ function ZendeskAnalysisSettings({ instanceId }) {
         <p style={T.hint}>Domain knowledge, terminology and the voice of anything written for the customer. Starts as the Discord persona until you save it here.</p>
       </div>
 
-      <div style={{ ...T.card, maxWidth: 640, marginTop: 20 }}>
+      <div style={{ ...T.card, marginTop: 20 }}>
         <p style={T.sectionTitle}>Zendesk Custom Instructions</p>
         <p style={T.sectionSub}>Guardrails and rules for Zendesk suggested replies.</p>
         <textarea style={{ ...T.textarea, minHeight: "100px" }} value={customInstructions}
@@ -176,7 +145,7 @@ function ZendeskAnalysisSettings({ instanceId }) {
         <p style={T.hint}>Apply to suggested replies and solutions, not to ticket summaries (those follow the Summary Instructions below). Starts as the Discord custom instructions until you save them here.</p>
       </div>
 
-      <div style={{ ...T.card, maxWidth: 640, marginTop: 20 }}>
+      <div style={{ ...T.card, marginTop: 20 }}>
         <p style={T.sectionTitle}>Zendesk Summary Instructions</p>
         <p style={T.sectionSub}>Format and rules for AI ticket summaries on the Zendesk Drafts page.</p>
         <textarea style={{ ...T.textarea, minHeight: "100px" }} value={summaryInstructions}
@@ -196,11 +165,22 @@ function ZendeskAnalysisSettings({ instanceId }) {
 
 export default function ZendeskSettings() {
   const { selectedInstance } = useAuth();
+  const id = selectedInstance?.id;
   return (
     <div>
       <h1 style={T.h1}>Zendesk Settings</h1>
-      {selectedInstance && <ZendeskConnection key={selectedInstance.id} instanceId={selectedInstance.id} />}
-      {selectedInstance && <ZendeskAnalysisSettings key={`analysis-${selectedInstance.id}`} instanceId={selectedInstance.id} />}
+      {id && (
+        <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr) minmax(0, 1fr)", gap: "24px", alignItems: "start" }}>
+          <div>
+            <ZendeskConnection key={id} instanceId={id} />
+            <ZendeskAnalysisSettings key={`analysis-${id}`} instanceId={id} />
+          </div>
+          <div>
+            <ZdAgentStatus key={`agent-${id}`} instanceId={id} />
+            <IntegrationKeySettings key={`key-${id}`} instanceId={id} integration="zendesk" />
+          </div>
+        </div>
+      )}
     </div>
   );
 }
