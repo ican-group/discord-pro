@@ -3057,7 +3057,7 @@ async def key_activity(instance_id: str = Depends(get_instance_access), task: Op
                        model: Optional[str] = None, limit: int = 200, scope: Optional[str] = None):
     """This workspace's Claude calls in the last 30 days: when, what for, model, tokens, estimated
     cost and which key paid, plus the key its calls use now. scope=discord: Discord work only
-    (replies and Drafts agent runs), with the keys Discord uses."""
+    (replies and drafts), with the keys Discord uses."""
     config = await db.bot_config.find_one({"instance_id": instance_id}, {"_id": 0}) or {}
     rows = await db.llm_usage.find(
         {"instance_id": instance_id, "timestamp": {"$gte": key_usage.since(KEY_ACTIVITY_DAYS)}}, _USAGE_FIELDS,

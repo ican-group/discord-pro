@@ -10,8 +10,8 @@ import KeyActivity from "@/components/KeyActivity";
 const INTEGRATIONS = {
   discord: {
     url: "/discord/config", field: "discord_api_key", name: "Discord",
-    covers: "all Discord work: the bot's replies and the Discord Drafts agent",
-    fallback: "Discord replies go back to the workspace or server key, and drafts to the Drafts agent's own key.",
+    covers: "all Discord work: the bot's replies and drafts made with Answer this",
+    fallback: "Discord replies and drafts go back to the workspace or server key.",
   },
   zendesk: {
     url: "/admin/bot-config", field: "zendesk_api_key", name: "Zendesk",
