@@ -2,8 +2,32 @@ import { useState, useEffect, useRef, useCallback, useMemo } from "react";
 import api from "../utils/api";
 import { useAuth } from "../context/AuthContext";
 import { toast } from "sonner";
-import { Plus, Trash2, Globe, FileText, HelpCircle, ToggleLeft, ToggleRight, Loader2, ChevronUp, ChevronDown, ArrowUpCircle, Pencil, X, Save, Lock, Wrench, Download, Upload } from "lucide-react";
+import { Plus, Trash2, Globe, FileText, HelpCircle, ToggleLeft, ToggleRight, Loader2, ChevronUp, ChevronDown, ArrowUpCircle, Pencil, X, Save, Lock, Wrench, Download, Upload, BookOpen, Library, Type, AlignLeft, Flag, Link2, KeyRound, Paperclip } from "lucide-react";
 import { colors, fonts, T, onFocus, onBlur, rowEnter, rowLeave } from "../theme";
+import { TAB_SCALE, PAGE_COLUMN, S, RadioCard, Row, PageHeader, TabBar, SummaryItem, SummaryDivider, SummaryBar, OutlineButton,
+  textareaStyle, noteStyle } from "../components/SettingsUI";
+
+const formInput = { ...T.input, height: "46px", fontSize: "15px", padding: "0 16px" };
+const PRIORITY_DESCS = { 0: "Searched as usual", 1: "Preferred over Normal", 2: "Checked first" };
+const MANUAL_DESCS = { faq: "A question and its answer", tech_note: "Symptoms, cause and fix of a technical issue" };
+
+// Priority as option cards on the add forms (the edit dialog keeps the compact selector).
+function PriorityCards({ value, onChange }) {
+  return (
+    <div role="radiogroup" aria-label="Priority" style={{ display: "grid", gridTemplateColumns: "repeat(3, minmax(0, 1fr))", gap: "14px" }}>
+      {PRIORITY_LEVELS.map(({ value: v, label }) => (
+        <RadioCard key={v} active={value === v} label={label} desc={PRIORITY_DESCS[v]} onClick={() => onChange(v)}
+          testId={`priority-${label.toLowerCase()}`} />
+      ))}
+    </div>
+  );
+}
+
+// The button under an add form.
+function FormActions({ children }) {
+  return <div style={{ display: "flex", justifyContent: "flex-end", padding: "18px 0 22px", borderTop: `1px solid ${colors.border.subtle}` }}>{children}</div>;
+}
+const actionButton = { ...T.btnPrimary, background: "#0A6CF5", boxShadow: "none", padding: "12px 22px", fontSize: "15px", borderRadius: "10px" };
 
 const typeIcon = { faq: HelpCircle, tech_note: Wrench, url: Globe, document: FileText };
 const typeColor = { faq: colors.brand.blue, tech_note: colors.brand.warning, url: colors.brand.success, document: colors.text.secondary };
@@ -196,7 +220,7 @@ function EditModal({ source, categories, onClose, onSaved }) {
 export default function KnowledgeBase() {
   const { selectedInstance } = useAuth();
   const instanceId = selectedInstance?.id;
-  const [activeTab, setActiveTab] = useState("faq");
+  const [activeTab, setActiveTab] = useState("sources");
   const [sources, setSources] = useState([]);
   const [loading, setLoading] = useState(false);
   const [faq, setFaq] = useState({ type: "faq", title: "", content: "", priority: 0 });
@@ -360,166 +384,133 @@ export default function KnowledgeBase() {
   };
 
   const tabs = [
-    { id: "faq", label: "FAQ / Tech Note", icon: HelpCircle },
-    { id: "url", label: "URL Scraper", icon: Globe },
-    { id: "document", label: "Upload Document", icon: FileText },
+    { id: "sources", label: `Sources (${sources.length})`, icon: Library },
+    { id: "faq", label: "Add FAQ / Tech Note", icon: HelpCircle },
+    { id: "url", label: "Scrape URL", icon: Globe },
+    { id: "document", label: "Upload document", icon: FileText },
   ];
+  const typeCounts = sources.reduce((acc, src) => { acc[src.type] = (acc[src.type] || 0) + 1; return acc; }, {});
+  const activeCount = sources.filter(src => src.is_active).length;
 
   return (
-    <div style={T.page}>
-      <p style={T.overline}>Knowledge Management</p>
-      <h1 style={T.h1}>Knowledge Base</h1>
+    <div style={{ ...T.page, padding: "32px 40px" }}>
+     <div style={PAGE_COLUMN}>
+      <PageHeader icon={<BookOpen size={40} color={colors.brand.lighter} />} title="Knowledge Base"
+        subtitle="FAQs, Tech Notes, web pages and documents the bot answers from." />
 
-      {/* Tabs */}
-      <div style={{ display: "flex", gap: "4px", marginBottom: "24px", borderBottom: `1px solid ${colors.border.default}`, paddingBottom: "0" }}>
-        {tabs.map(({ id, label, icon: Icon }) => (
-          <button key={id} onClick={() => setActiveTab(id)} data-testid={`tab-${id}`} style={{
-            padding: "10px 20px", backgroundColor: "transparent", border: "none",
-            borderBottom: activeTab === id ? `2px solid ${colors.brand.cyan}` : "2px solid transparent",
-            color: activeTab === id ? colors.text.primary : colors.text.secondary, cursor: "pointer",
-            fontFamily: fonts.body, fontSize: "13px", fontWeight: "500",
-            display: "flex", alignItems: "center", gap: "7px", marginBottom: "-1px",
-            transition: "color 0.2s ease, border-color 0.2s ease",
-          }}>
-            <Icon size={14} />{label}
-          </button>
-        ))}
-      </div>
+      <SummaryBar testId="kb-summary">
+        <SummaryItem icon={<Library size={24} color={colors.brand.lighter} />} label="Sources" value={`${sources.length}`}
+          extra={<span style={{ fontFamily: fonts.body, fontSize: "14px", fontWeight: 500, color: colors.text.secondary }}>{activeCount} active</span>} />
+        <SummaryDivider />
+        <div style={{ flex: 1, minWidth: 0 }}>
+          <SummaryItem icon={<BookOpen size={24} color={colors.text.primary} />} label="By type"
+            value={<span style={{ fontSize: "16px" }}>
+              {[["faq", "FAQ"], ["tech_note", "Tech Note"], ["url", "Web page"], ["document", "Document"]]
+                .map(([t, l]) => `${typeCounts[t] || 0} ${l}${typeCounts[t] === 1 ? "" : "s"}`).join(" · ")}
+            </span>} />
+        </div>
+        <input ref={importRef} type="file" accept="application/json,.json" onChange={handleImportFile}
+          style={{ display: "none" }} data-testid="kb-import-input" />
+        <OutlineButton icon={importing ? Loader2 : Upload} onClick={() => importRef.current?.click()} testId="kb-import-btn">
+          {importing ? "Importing…" : "Import"}
+        </OutlineButton>
+        <OutlineButton icon={exporting ? Loader2 : Download} onClick={() => { if (!exporting && sources.length) handleExport(); }} testId="kb-export-btn">
+          Export
+        </OutlineButton>
+      </SummaryBar>
 
-      {/* FAQ Tab */}
+      <TabBar label="Knowledge Base" tabs={tabs} value={activeTab} onChange={setActiveTab} testPrefix="tab" />
+
+      {/* FAQ / Tech Note */}
       {activeTab === "faq" && (
-        <div style={T.card}>
-          <p style={T.sectionTitle}>Add {MANUAL_TYPES[faq.type].label} Entry</p>
-          <div style={{ display: "grid", gap: "14px", marginTop: "16px" }}>
-            <div>
-              <label style={T.label}>Entry type</label>
-              <div role="radiogroup" aria-label="Entry type" style={{ display: "flex", gap: "8px", flexWrap: "wrap" }}>
-                {Object.entries(MANUAL_TYPES).map(([value, { label }]) => {
-                  const Icon = typeIcon[value];
-                  const selected = faq.type === value;
-                  return (
-                    <button key={value} type="button" role="radio" aria-checked={selected}
-                      data-testid={`entry-type-${value}`} onClick={() => setFaq(p => ({ ...p, type: value }))}
-                      style={{ ...(selected ? T.btnPrimary : T.btnSecondary), display: "inline-flex", alignItems: "center", gap: "6px" }}>
-                      <Icon size={14} />{label}
-                    </button>
-                  );
-                })}
-              </div>
+        <div style={{ ...S.card, padding: "6px 28px", marginTop: "30px" }}>
+          <Row first icon={typeIcon[faq.type]} title="Entry type" desc="Stored, searched and edited the same way; only the label differs." testId="kb-entry-type">
+            <div role="radiogroup" aria-label="Entry type" style={{ display: "grid", gridTemplateColumns: "repeat(2, minmax(0, 1fr))", gap: "18px" }}>
+              {Object.entries(MANUAL_TYPES).map(([value, { label }]) => (
+                <RadioCard key={value} active={faq.type === value} label={label} desc={MANUAL_DESCS[value]}
+                  onClick={() => setFaq(p => ({ ...p, type: value }))} testId={`entry-type-${value}`} />
+              ))}
             </div>
-            <div>
-              <label style={T.label}>{MANUAL_TYPES[faq.type].titleLabel}</label>
-              <input style={T.input} value={faq.title} onChange={e => setFaq(p => ({ ...p, title: e.target.value }))}
-                placeholder={MANUAL_TYPES[faq.type].titlePlaceholder} data-testid="faq-title-input"
-                onFocus={onFocus} onBlur={onBlur} />
-            </div>
-            <div>
-              <label style={T.label}>{MANUAL_TYPES[faq.type].contentLabel}</label>
-              <textarea style={{ ...T.textarea, minHeight: faq.type === "tech_note" ? "180px" : "100px" }} value={faq.content} onChange={e => setFaq(p => ({ ...p, content: e.target.value }))}
-                placeholder={MANUAL_TYPES[faq.type].contentPlaceholder} data-testid="faq-content-input"
-                onFocus={onFocus} onBlur={onBlur} />
-            </div>
-            <div>
-              <label style={T.label}>Priority</label>
-              <PrioritySelector value={faq.priority} onChange={v => setFaq(p => ({ ...p, priority: v }))} />
-              <p style={T.hint}>High priority sources are checked first when answering questions.</p>
-            </div>
-            <div>
-              <button onClick={addFaq} disabled={loading} data-testid="faq-add-btn" style={{ ...T.btnPrimary, opacity: loading ? 0.6 : 1 }}>
-                {loading ? <Loader2 size={14} className="animate-spin" /> : <Plus size={14} />}
-                Add {MANUAL_TYPES[faq.type].label}
-              </button>
-            </div>
-          </div>
+          </Row>
+          <Row icon={Type} title={MANUAL_TYPES[faq.type].titleLabel.replace(" *", "")} desc="Required.">
+            <input style={formInput} value={faq.title} onChange={e => setFaq(p => ({ ...p, title: e.target.value }))}
+              placeholder={MANUAL_TYPES[faq.type].titlePlaceholder} data-testid="faq-title-input" onFocus={onFocus} onBlur={onBlur} />
+          </Row>
+          <Row icon={AlignLeft} title={MANUAL_TYPES[faq.type].contentLabel.replace(" *", "")} desc="Required.">
+            <textarea style={{ ...textareaStyle, minHeight: faq.type === "tech_note" ? "200px" : "130px" }} value={faq.content}
+              onChange={e => setFaq(p => ({ ...p, content: e.target.value }))}
+              placeholder={MANUAL_TYPES[faq.type].contentPlaceholder} data-testid="faq-content-input" onFocus={onFocus} onBlur={onBlur} />
+          </Row>
+          <Row icon={Flag} title="Priority" desc="High priority sources are checked first when answering questions.">
+            <PriorityCards value={faq.priority} onChange={v => setFaq(p => ({ ...p, priority: v }))} />
+          </Row>
+          <FormActions>
+            <button onClick={addFaq} disabled={loading} data-testid="faq-add-btn" style={{ ...actionButton, opacity: loading ? 0.6 : 1 }}>
+              {loading ? <Loader2 size={15} className="animate-spin" /> : <Plus size={15} />}
+              Add {MANUAL_TYPES[faq.type].label}
+            </button>
+          </FormActions>
         </div>
       )}
 
-      {/* URL Tab */}
+      {/* URL scraper */}
       {activeTab === "url" && (
-        <div style={T.card}>
-          <p style={T.sectionTitle}>Scrape URL</p>
-          <p style={{ ...T.sectionSub, marginTop: "4px" }}>
-            Enter a URL and we'll automatically extract and index its content for your bot to learn from.
-          </p>
-          <div style={{ display: "grid", gap: "14px" }}>
-            <div>
-              <label style={T.label}>URL *</label>
-              <input style={T.input} value={urlEntry.url} onChange={e => setUrlEntry(p => ({ ...p, url: e.target.value }))}
-                placeholder="https://docs.yoursite.com/faq" data-testid="url-input" onFocus={onFocus} onBlur={onBlur} />
+        <div style={{ ...S.card, padding: "6px 28px", marginTop: "30px" }}>
+          <Row first icon={Link2} title="URL" desc="The page's content is extracted and indexed for the bot to learn from.">
+            <input style={formInput} value={urlEntry.url} onChange={e => setUrlEntry(p => ({ ...p, url: e.target.value }))}
+              placeholder="https://docs.yoursite.com/faq" data-testid="url-input" onFocus={onFocus} onBlur={onBlur} />
+          </Row>
+          <Row icon={Type} title="Title" desc="Optional: detected from the page when blank.">
+            <input style={formInput} value={urlEntry.title} onChange={e => setUrlEntry(p => ({ ...p, title: e.target.value }))}
+              placeholder="Auto-detected from page title" data-testid="url-title-input" onFocus={onFocus} onBlur={onBlur} />
+          </Row>
+          <Row icon={Flag} title="Priority" desc="High priority sources are checked first when answering questions.">
+            <PriorityCards value={urlEntry.priority} onChange={v => setUrlEntry(p => ({ ...p, priority: v }))} />
+          </Row>
+          <Row icon={KeyRound} title="Authentication" desc="Optional: for pages behind a login (HTTP Basic Auth).">
+            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "14px" }}>
+              <input style={formInput} value={urlEntry.auth_username} onChange={e => setUrlEntry(p => ({ ...p, auth_username: e.target.value }))}
+                placeholder="Username / email" aria-label="Username / email" data-testid="url-auth-username" onFocus={onFocus} onBlur={onBlur} />
+              <input style={formInput} type="password" value={urlEntry.auth_password} onChange={e => setUrlEntry(p => ({ ...p, auth_password: e.target.value }))}
+                placeholder="Password" aria-label="Password" data-testid="url-auth-password" onFocus={onFocus} onBlur={onBlur} />
             </div>
-            <div>
-              <label style={T.label}>Custom Title (optional)</label>
-              <input style={T.input} value={urlEntry.title} onChange={e => setUrlEntry(p => ({ ...p, title: e.target.value }))}
-                placeholder="Auto-detected from page title" data-testid="url-title-input" onFocus={onFocus} onBlur={onBlur} />
-            </div>
-            <div>
-              <label style={T.label}>Priority</label>
-              <PrioritySelector value={urlEntry.priority} onChange={v => setUrlEntry(p => ({ ...p, priority: v }))} />
-              <p style={T.hint}>High priority sources are checked first when answering questions.</p>
-            </div>
-            {/* Auth credentials for protected URLs */}
-            <div style={{ padding: "14px", backgroundColor: colors.bg.base, borderRadius: "10px", border: `1px solid ${colors.border.subtle}` }}>
-              <div style={{ display: "flex", alignItems: "center", gap: "6px", marginBottom: "12px" }}>
-                <Lock size={12} color={colors.text.muted} />
-                <label style={{ ...T.label, margin: 0, fontSize: "12px" }}>Authentication (optional)</label>
-              </div>
-              <p style={{ ...T.hint, marginTop: 0, marginBottom: "10px" }}>If the URL requires login, enter credentials below. Uses HTTP Basic Auth.</p>
-              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "10px" }}>
-                <div>
-                  <label style={{ ...T.label, fontSize: "11px" }}>Username / Email</label>
-                  <input style={T.input} value={urlEntry.auth_username} onChange={e => setUrlEntry(p => ({ ...p, auth_username: e.target.value }))}
-                    placeholder="username" data-testid="url-auth-username" onFocus={onFocus} onBlur={onBlur} />
-                </div>
-                <div>
-                  <label style={{ ...T.label, fontSize: "11px" }}>Password</label>
-                  <input style={T.input} type="password" value={urlEntry.auth_password} onChange={e => setUrlEntry(p => ({ ...p, auth_password: e.target.value }))}
-                    placeholder="password" data-testid="url-auth-password" onFocus={onFocus} onBlur={onBlur} />
-                </div>
-              </div>
-            </div>
-            <div>
-              <button onClick={scrapeUrl} disabled={scraping} data-testid="url-scrape-btn" style={{ ...T.btnPrimary, opacity: scraping ? 0.6 : 1 }}>
-                {scraping ? <Loader2 size={14} className="animate-spin" /> : <Globe size={14} />}
-                {scraping ? "Scraping..." : "Scrape & Save"}
-              </button>
-            </div>
-          </div>
+            <p style={noteStyle}><Lock size={12} style={{ verticalAlign: "-1px" }} /> Used only to read the page.</p>
+          </Row>
+          <FormActions>
+            <button onClick={scrapeUrl} disabled={scraping} data-testid="url-scrape-btn" style={{ ...actionButton, opacity: scraping ? 0.6 : 1 }}>
+              {scraping ? <Loader2 size={15} className="animate-spin" /> : <Globe size={15} />}
+              {scraping ? "Scraping..." : "Scrape & Save"}
+            </button>
+          </FormActions>
         </div>
       )}
 
-      {/* Document Tab */}
+      {/* Document upload */}
       {activeTab === "document" && (
-        <div style={T.card}>
-          <p style={T.sectionTitle}>Upload Document</p>
-          <p style={{ ...T.sectionSub, marginTop: "4px" }}>Upload .txt or .pdf files. Content will be extracted and indexed for your bot.</p>
-          <div style={{ display: "grid", gap: "14px" }}>
-            <div>
-              <label style={T.label}>Title *</label>
-              <input style={T.input} value={docTitle} onChange={e => setDocTitle(e.target.value)}
-                placeholder="e.g. Product Documentation v2" data-testid="doc-title-input" onFocus={onFocus} onBlur={onBlur} />
-            </div>
-            <div>
-              <label style={T.label}>File (.txt or .pdf) *</label>
-              <input ref={fileRef} type="file" accept=".txt,.pdf" data-testid="doc-file-input"
-                style={{ ...T.input, padding: "8px 14px", cursor: "pointer" }} />
-            </div>
-            <div>
-              <label style={T.label}>Priority</label>
-              <PrioritySelector value={docPriority} onChange={setDocPriority} />
-              <p style={T.hint}>High priority sources are checked first when answering questions.</p>
-            </div>
-            <div>
-              <button onClick={uploadFile} disabled={uploading} data-testid="doc-upload-btn" style={{ ...T.btnPrimary, opacity: uploading ? 0.6 : 1 }}>
-                {uploading ? <Loader2 size={14} className="animate-spin" /> : <FileText size={14} />}
-                {uploading ? "Uploading..." : "Upload Document"}
-              </button>
-            </div>
-          </div>
+        <div style={{ ...S.card, padding: "6px 28px", marginTop: "30px" }}>
+          <Row first icon={Type} title="Title" desc="Required.">
+            <input style={formInput} value={docTitle} onChange={e => setDocTitle(e.target.value)}
+              placeholder="e.g. Product Documentation v2" data-testid="doc-title-input" onFocus={onFocus} onBlur={onBlur} />
+          </Row>
+          <Row icon={Paperclip} title="File" desc="A .txt or .pdf file. Its content is extracted and indexed for the bot.">
+            <input ref={fileRef} type="file" accept=".txt,.pdf" data-testid="doc-file-input"
+              style={{ ...T.input, padding: "11px 14px", fontSize: "14px", cursor: "pointer" }} />
+          </Row>
+          <Row icon={Flag} title="Priority" desc="High priority sources are checked first when answering questions.">
+            <PriorityCards value={docPriority} onChange={setDocPriority} />
+          </Row>
+          <FormActions>
+            <button onClick={uploadFile} disabled={uploading} data-testid="doc-upload-btn" style={{ ...actionButton, opacity: uploading ? 0.6 : 1 }}>
+              {uploading ? <Loader2 size={15} className="animate-spin" /> : <FileText size={15} />}
+              {uploading ? "Uploading..." : "Upload Document"}
+            </button>
+          </FormActions>
         </div>
       )}
 
-      {/* Sources List */}
-      <div style={{ backgroundColor: colors.bg.surface, border: `1px solid ${colors.border.default}`, borderRadius: "10px", overflow: "hidden", marginTop: "24px" }}>
+      {/* Sources */}
+      {activeTab === "sources" && (
+      <div style={{ ...S.card, overflow: "hidden", marginTop: "30px", ...TAB_SCALE }} data-testid="kb-sources">
         <div style={{ padding: "16px 20px", borderBottom: `1px solid ${colors.border.default}`, display: "flex", justifyContent: "space-between", alignItems: "center" }}>
           <p style={{ fontFamily: fonts.heading, fontSize: "15px", fontWeight: "600", color: colors.text.primary, margin: 0 }}>
             All Sources
@@ -529,19 +520,6 @@ export default function KnowledgeBase() {
             <p style={{ fontFamily: fonts.body, fontSize: "11px", color: colors.text.muted, margin: 0 }}>
               Sorted by priority (highest first)
             </p>
-            <input ref={importRef} type="file" accept="application/json,.json" onChange={handleImportFile}
-              style={{ display: "none" }} data-testid="kb-import-input" />
-            <button onClick={() => importRef.current?.click()} disabled={importing} data-testid="kb-import-btn"
-              title={`Import a knowledge base export into ${selectedInstance?.name || "this workspace"}`}
-              style={{ ...T.btnGhost, padding: "6px 12px", fontSize: "12px", opacity: importing ? 0.6 : 1 }}>
-              {importing ? <Loader2 size={13} className="animate-spin" /> : <Upload size={13} />}
-              {importing ? "Importing…" : `Import into ${selectedInstance?.name || "workspace"}`}
-            </button>
-            <button onClick={handleExport} disabled={exporting || sources.length === 0} data-testid="kb-export-btn"
-              style={{ ...T.btnGhost, padding: "6px 12px", fontSize: "12px", opacity: exporting || sources.length === 0 ? 0.6 : 1 }}>
-              {exporting ? <Loader2 size={13} className="animate-spin" /> : <Download size={13} />}
-              Export
-            </button>
           </div>
         </div>
         {sources.length > 0 && (
@@ -562,7 +540,7 @@ export default function KnowledgeBase() {
         )}
         {sources.length === 0 ? (
           <div style={{ padding: "48px", textAlign: "center" }}>
-            <p style={{ fontFamily: fonts.body, color: colors.text.secondary, fontSize: "14px" }}>No knowledge sources yet. Add your first source above.</p>
+            <p style={{ fontFamily: fonts.body, color: colors.text.secondary, fontSize: "14px" }}>No knowledge sources yet. Add your first one with the Add FAQ / Tech Note, Scrape URL or Upload document tab.</p>
           </div>
         ) : (
           <table style={{ width: "100%", borderCollapse: "collapse" }}>
@@ -654,11 +632,13 @@ export default function KnowledgeBase() {
           </table>
         )}
       </div>
+      )}
 
       {/* Edit Modal */}
       {editing && (
         <EditModal source={editing} categories={namedCategories} onClose={() => setEditing(null)} onSaved={handleEditSaved} />
       )}
+     </div>
     </div>
   );
 }
