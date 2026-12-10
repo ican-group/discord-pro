@@ -1,12 +1,43 @@
 import { useState } from "react";
 import { useNavigate, Link } from "react-router-dom";
-import { useAuth } from "../context/AuthContext";
+import { useAuth } from "@/context/AuthContext";
 import axios from "axios";
-import { Bot, ArrowRight, BookOpen } from "lucide-react";
-import { colors, fonts, radius, T, onFocus, onBlur } from "../theme";
+import { AlertCircle, ArrowRight, Bot, Eye, EyeOff, KeyRound, LogIn, UserRound } from "lucide-react";
+import { colors, fonts, T, onFocus, onBlur } from "@/theme";
+import { ACCENT, S } from "@/components/SettingsUI";
 
 const BASE = `/api`;
-const SPACE_ART = "/assets/robot-hero.png";
+const HERO_ART = "/assets/robot-hero.png";
+
+const inputStyle = { ...T.input, fontSize: "16px", padding: "13px 16px 13px 46px" };
+const fieldLabel = { display: "block", fontFamily: fonts.heading, fontSize: "16px", fontWeight: 600, color: colors.text.primary, margin: "0 0 8px" };
+
+// An input with an icon at the left (and, for passwords, Show / Hide at the right).
+function Field({ icon: Icon, label, type = "text", value, onChange, placeholder, testId, autoComplete, children }) {
+  const [show, setShow] = useState(false);
+  const secret = type === "password";
+  return (
+    <div style={{ marginBottom: "20px" }}>
+      <label style={fieldLabel}>
+        {label}
+        <span style={{ position: "relative", display: "block", marginTop: "8px", fontWeight: 400 }}>
+          <Icon size={18} color={colors.text.muted} style={{ position: "absolute", left: "16px", top: "50%", transform: "translateY(-50%)", pointerEvents: "none" }} />
+          <input data-testid={testId} type={secret && !show ? "password" : secret ? "text" : type} value={value} onChange={(e) => onChange(e.target.value)}
+            placeholder={placeholder} autoComplete={autoComplete} required onFocus={onFocus} onBlur={onBlur}
+            style={{ ...inputStyle, paddingRight: secret ? "48px" : "16px" }} />
+          {secret && (
+            <button type="button" onClick={() => setShow(!show)} aria-label={show ? "Hide password" : "Show password"}
+              style={{ position: "absolute", right: "12px", top: "50%", transform: "translateY(-50%)", background: "none", border: "none",
+                cursor: "pointer", color: colors.text.muted, padding: "4px", display: "flex" }}>
+              {show ? <EyeOff size={18} /> : <Eye size={18} />}
+            </button>
+          )}
+        </span>
+      </label>
+      {children}
+    </div>
+  );
+}
 
 export default function Login() {
   const [email, setEmail] = useState("");
@@ -30,95 +61,67 @@ export default function Login() {
   };
 
   return (
-    <div style={{ minHeight: "100vh", display: "flex", backgroundColor: colors.bg.base }}>
-      {/* Left: Form */}
-      <div style={{
-        width: "50%", display: "flex", alignItems: "center", justifyContent: "center",
-        padding: "40px", fontFamily: fonts.body, position: "relative", zIndex: 2,
-      }}>
-        <div style={{ width: "100%", maxWidth: "400px" }}>
-          {/* Logo */}
-          <div style={{ display: "flex", alignItems: "center", gap: "10px", marginBottom: "48px" }}>
-            <div style={{
-              width: "40px", height: "40px",
-              background: `linear-gradient(135deg, ${colors.brand.primary}, ${colors.brand.light})`,
-              borderRadius: radius.md, display: "flex", alignItems: "center", justifyContent: "center",
-              boxShadow: "0 4px 15px rgba(59, 130, 246, 0.35)",
-            }}>
-              <Bot size={22} color="#FFFFFF" />
+    <div style={{ minHeight: "100vh", backgroundColor: colors.bg.base, display: "flex", alignItems: "center", justifyContent: "center",
+      padding: "32px 24px", fontFamily: fonts.body }}>
+      <div style={{ ...S.card, width: "100%", maxWidth: "1100px", overflow: "hidden" }} className="grid min-[900px]:grid-cols-[minmax(0,1fr)_minmax(0,1fr)]">
+        {/* Form */}
+        <div style={{ padding: "48px 52px" }}>
+          <div style={{ display: "flex", alignItems: "center", gap: "12px", marginBottom: "40px" }}>
+            <div style={{ width: "44px", height: "44px", borderRadius: "12px", background: ACCENT, display: "flex", alignItems: "center", justifyContent: "center" }}>
+              <Bot size={24} color="#FFFFFF" />
             </div>
-            <span style={{ fontFamily: fonts.heading, fontSize: "22px", fontWeight: "700", color: colors.text.primary }}>
+            <span style={{ fontFamily: fonts.heading, fontSize: "24px", fontWeight: 700, color: colors.text.primary }}>
               Bridge<span style={{ color: colors.brand.light }}>Bot</span>
             </span>
           </div>
 
-          <h1 style={{ fontFamily: fonts.heading, fontSize: "30px", fontWeight: "700", color: colors.text.primary, margin: "0 0 8px", letterSpacing: "-0.3px" }}>
-            Welcome back
-          </h1>
-          <p style={{ fontSize: "15px", color: colors.text.secondary, marginBottom: "32px", lineHeight: "1.5" }}>
-            Sign in to your AI workspace
-          </p>
+          <div style={{ display: "flex", alignItems: "center", gap: "18px", marginBottom: "32px" }}>
+            <div style={{ ...S.tile, width: "60px", height: "60px", borderRadius: "14px" }}><LogIn size={30} color={colors.brand.lighter} /></div>
+            <div>
+              <h1 style={{ ...T.h1, fontSize: "34px", margin: 0, lineHeight: 1.1 }}>Welcome back</h1>
+              <p style={{ fontFamily: fonts.body, fontSize: "17px", color: colors.text.secondary, margin: "6px 0 0" }}>Sign in to your AI workspace.</p>
+            </div>
+          </div>
 
-          {error && <div style={T.err} data-testid="login-error">{error}</div>}
+          {error && (
+            <div role="alert" data-testid="login-error" style={{ display: "flex", alignItems: "flex-start", gap: "10px", padding: "12px 16px", marginBottom: "20px",
+              borderRadius: "10px", backgroundColor: `${colors.brand.error}14`, border: `1px solid ${colors.brand.error}55`,
+              color: colors.brand.error, fontSize: "15px", lineHeight: 1.5 }}>
+              <AlertCircle size={18} style={{ flexShrink: 0, marginTop: "2px" }} /> {error}
+            </div>
+          )}
 
           <form onSubmit={handleSubmit}>
-            <label style={T.label}>Email or Username</label>
-            <input data-testid="login-email" type="text" value={email} onChange={e => setEmail(e.target.value)}
-              placeholder="you@example.com or username" style={{ ...T.input, marginBottom: "16px" }} onFocus={onFocus} onBlur={onBlur} required />
+            <Field icon={UserRound} label="Email or username" value={email} onChange={setEmail} testId="login-email"
+              placeholder="you@example.com or username" autoComplete="username" />
+            <Field icon={KeyRound} label="Password" type="password" value={password} onChange={setPassword} testId="login-password"
+              placeholder="Enter your password" autoComplete="current-password">
+              <div style={{ textAlign: "right", marginTop: "10px" }}>
+                <Link to="/forgot-password" data-testid="forgot-password-link"
+                  style={{ fontSize: "15px", color: colors.brand.light, textDecoration: "none" }}>Forgot password?</Link>
+              </div>
+            </Field>
 
-            <label style={T.label}>Password</label>
-            <input data-testid="login-password" type="password" value={password} onChange={e => setPassword(e.target.value)}
-              placeholder="Enter your password" style={{ ...T.input, marginBottom: "6px" }} onFocus={onFocus} onBlur={onBlur} required />
-
-            <div style={{ textAlign: "right", marginBottom: "24px" }}>
-              <Link to="/forgot-password" data-testid="forgot-password-link"
-                style={{ fontSize: "13px", color: colors.text.muted, textDecoration: "none" }}>
-                Forgot password?
-              </Link>
-            </div>
-
-            <button data-testid="login-submit" type="submit"
-              style={{
-                ...T.btnPrimary, width: "100%", justifyContent: "center",
-                padding: "13px", fontSize: "14px",
-                opacity: loading ? 0.7 : 1,
-              }} disabled={loading}>
-              {loading ? "Signing in..." : <>Sign In <ArrowRight size={16} /></>}
+            <button data-testid="login-submit" type="submit" disabled={loading}
+              style={{ ...T.btnPrimary, background: ACCENT, boxShadow: "none", width: "100%", justifyContent: "center", padding: "15px",
+                fontSize: "17px", fontWeight: 600, borderRadius: "10px", opacity: loading ? 0.7 : 1, marginTop: "6px" }}>
+              {loading ? "Signing in…" : <>Sign in <ArrowRight size={18} /></>}
             </button>
           </form>
 
-          <p style={{ textAlign: "center", marginTop: "28px", fontSize: "14px", color: colors.text.secondary }}>
+          <p style={{ textAlign: "center", marginTop: "28px", paddingTop: "24px", borderTop: `1px solid ${colors.border.subtle}`,
+            fontSize: "16px", color: colors.text.secondary }}>
             Don't have an account?{" "}
-            <Link to="/register" style={{ color: colors.brand.light, textDecoration: "none", fontWeight: "600" }}>Create one</Link>
-          </p>
-          <p style={{ textAlign: "center", marginTop: "12px", fontSize: "13px" }}>
-            <Link to="/docs" data-testid="login-docs-link" style={{ color: colors.text.muted, textDecoration: "none", display: "inline-flex", alignItems: "center", gap: "5px" }}>
-              <BookOpen size={13} /> Documentation
-            </Link>
+            <Link to="/register" style={{ color: colors.brand.light, textDecoration: "none", fontWeight: 600 }}>Create one</Link>
           </p>
         </div>
-      </div>
 
-      {/* Right: Space Cartoon - takes up full half */}
-      <div style={{
-        width: "50%", position: "relative", overflow: "hidden",
-        display: "flex", alignItems: "center", justifyContent: "center",
-      }}>
-        <img
-          src={SPACE_ART}
-          alt="AI Space Bot"
-          style={{
-            width: "100%", height: "100%",
-            objectFit: "cover",
-            position: "absolute", inset: 0,
-          }}
-        />
-        {/* Soft left-edge blend into the form side */}
-        <div style={{
-          position: "absolute", inset: 0,
-          background: `linear-gradient(to right, ${colors.bg.base} 0%, transparent 25%)`,
-          pointerEvents: "none",
-        }} />
+        {/* Artwork (hidden on narrow screens) */}
+        <div className="hidden min-[900px]:block" style={{ position: "relative", minHeight: "640px", backgroundColor: colors.bg.panel }}>
+          <img src={HERO_ART} alt="" style={{ position: "absolute", inset: 0, width: "100%", height: "100%", objectFit: "cover" }} />
+          <div style={{ position: "absolute", inset: 0, pointerEvents: "none",
+            background: `linear-gradient(to right, ${colors.bg.surface} 0%, transparent 18%)` }} />
+        </div>
       </div>
     </div>
   );
