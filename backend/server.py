@@ -29,12 +29,10 @@ from pathlib import Path
 from urllib.parse import urlparse, urlencode, parse_qsl
 import httpx
 import embed_loader
-import api_integrations as apiint
 import agent_connection as agentconn
 import ticket_agent_connection as ticketagent
 import key_usage
 import discord_draft_agent_connection as draftagent
-import api_routing as apiroute
 from collections import deque
 
 import anthropic
@@ -252,6 +250,9 @@ class BotConfigUpdate(BaseModel):
     # Zendesk's own Anthropic key (Zendesk Settings): all Zendesk work, the ZD agent included. "" removes it.
     zendesk_api_key: Optional[str] = None
     zendesk_api_key_label: Optional[str] = None
+    # API Integrations' own Anthropic key: sent to the GridScan Agent with each lookup. "" removes it.
+    gridscan_api_key: Optional[str] = None
+    gridscan_api_key_label: Optional[str] = None
     # Zendesk's own persona and custom instructions (Zendesk Settings); unset = the chat bot's.
     zendesk_persona: Optional[str] = None
     zendesk_custom_instructions: Optional[str] = None
@@ -2561,143 +2562,13 @@ async def unassign_user(instance_id: str, user_id: str, current_user: dict = Dep
 
 
 
-# ==================== API INTEGRATIONS: READ-ONLY LOOKUPS (spec 015) ====================
-# Configuration lives here; requests, formatting and the outbound guard are in
-# api_integrations.py. The admin tester and the bot both call apiint.run_lookup.
+# ==================== API INTEGRATIONS: GRIDSCAN AGENT ONLY (specs 024, 033) ====================
+# The bot's live Cardano lookups go only through the GridScan Agent (GRIDSCAN_AGENT_URL, agent_connection.py).
+# The direct API integrations of specs 015, 017 and 018 (imported OpenAPI endpoints, saved lookups, the
+# deterministic router) were removed in spec 033; their old documents are left in the database, unused.
 
-_apiint_cipher = Fernet(base64.urlsafe_b64encode(
-    hmac.digest(JWT_SECRET.encode(), b"bridgebot/api-integrations/v1", "sha256")
-))
 API_LOOKUPS_PER_MINUTE = 30
 _api_lookup_calls: Dict[str, deque] = {}
-
-
-def _apiint_secret(doc: dict) -> Optional[str]:
-    token = doc.get("secret_enc")
-    if not token:
-        return None
-    try:
-        return _apiint_cipher.decrypt(token.encode()).decode()
-    except InvalidToken:
-        logger.warning(f"API integration {doc.get('id')}: stored secret can't be decrypted")
-        return None
-
-
-def _apiint_view(doc: dict, *, lookups: Optional[List[dict]] = None, tested: int = 0) -> dict:
-    """Integration as shown to admins: never the secret, endpoints only as counts."""
-    eps = doc.get("endpoints") or []
-    ids = {e["id"] for e in eps}
-    used = {l.get("endpoint_id") for l in (lookups or []) if l.get("integration_id") == doc["id"]} & ids
-    return {
-        "id": doc["id"], "name": doc["name"], "base_url": doc["base_url"], "kind": doc.get("kind") or "openapi",
-        "auth_type": doc.get("auth_type") or "none", "auth_name": doc.get("auth_name") or "",
-        "has_secret": bool(doc.get("secret_enc")), "import": doc.get("import"), "doc_url": doc.get("doc_url") or "",
-        "endpoint_count": len(eps), "get_endpoint_count": sum(e["method"] == "GET" for e in eps),
-        "used_endpoint_count": len(used), "tested_endpoint_count": tested,
-        "path_warning": apiint.base_path_warning(doc.get("base_url"), eps),
-        "connection": doc.get("connection") or {}, "connection_check": doc.get("connection_check"),
-        "bot_enabled": bool(doc.get("bot_enabled")), "network": doc.get("network") or "any",
-        "network_hint": (doc.get("import") or {}).get("network"),
-        **_apiint_bot_counts(doc, eps),
-        "disabled_endpoint_count": len(_apiint_disabled(doc) & ids),
-        "formatted_endpoint_count": sum(1 for x in doc.get("endpoint_settings") or [] if x.get("fields") and x["endpoint_id"] in ids),
-        "created_at": doc.get("created_at"), "updated_at": doc.get("updated_at"),
-    }
-
-
-def _apiint_bot_counts(doc: dict, eps: List[dict]) -> dict:
-    """Imported GET endpoints vs the ones the bot can actually use (spec 018), and why the rest can't."""
-    disabled = _apiint_disabled(doc)
-    usable, reasons = 0, {}
-    for e in eps:
-        if e["method"] != "GET":
-            continue
-        u = apiroute.bot_usability(e)
-        if u["usable"]:
-            usable += 1
-            continue
-        r = reasons.setdefault(u["reason"]["category"], {"category": u["reason"]["category"], "labels": [], "count": 0})
-        r["count"] += 1
-        if u["reason"]["label"] not in r["labels"]:
-            r["labels"].append(u["reason"]["label"])
-    for r in reasons.values():   # "a number (epoch number, slot number)" rather than one "a number (…)" per parameter
-        nums = [l[len("a number ("):-1] for l in r["labels"] if l.startswith("a number (")]
-        r["summary"] = f"a number ({', '.join(nums)})" if r["category"] == "number" and nums else ", ".join(r["labels"])
-    return {
-        "bot_usable_count": usable,
-        "bot_endpoint_count": usable - sum(1 for e in eps if e["id"] in disabled and apiroute.bot_usability(e)["usable"]),
-        "bot_unusable": sorted(reasons.values(), key=lambda r: -r["count"]),
-    }
-
-
-def _apiint_disabled(doc: dict) -> set:
-    return {x["endpoint_id"] for x in doc.get("endpoint_settings") or [] if x.get("disabled")}
-
-
-def _apiint_format_fields(doc: dict, endpoint_id: str) -> Optional[List[dict]]:
-    return next((x.get("fields") or None for x in doc.get("endpoint_settings") or [] if x["endpoint_id"] == endpoint_id), None)
-
-
-def _apiint_lookup_view(doc: dict, endpoint_ids: Optional[set] = None) -> dict:
-    view = {**{k: doc.get(k) for k in ("id", "integration_id", "name", "kind", "endpoint_id", "method", "path",
-                                        "inputs", "fields", "enabled", "created_at", "updated_at")},
-            "not_found_on": doc.get("not_found_on") or "empty"}
-    if endpoint_ids is not None:
-        view["endpoint_missing"] = doc.get("endpoint_id") not in endpoint_ids
-    return view
-
-
-async def _apiint_record_status(instance_id: str, integration_id: str, endpoint_id: str, source: str,
-                                result: dict) -> None:
-    """Latest observed result for an endpoint, from a tester or bot call (spec 017)."""
-    observed = apiint.observed_outcome(result)
-    if not observed or not endpoint_id:
-        return
-    try:
-        await db.api_endpoint_status.update_one(
-            {"instance_id": instance_id, "integration_id": integration_id, "endpoint_id": endpoint_id},
-            {"$set": {**observed, "source": source, "at": datetime.now(timezone.utc).isoformat()}}, upsert=True)
-    except Exception as e:
-        logger.warning(f"API endpoint status update failed: {type(e).__name__}")
-
-
-async def _apiint_get(instance_id: str, integration_id: str) -> dict:
-    doc = await db.api_integrations.find_one({"instance_id": instance_id, "id": integration_id}, {"_id": 0})
-    if not doc:
-        raise HTTPException(404, "Integration not found")
-    return doc
-
-
-def _apiint_http_error(exc: Exception) -> HTTPException:
-    return HTTPException(422, str(exc))
-
-
-async def _apiint_log(instance_id: str, lookup: dict, source: str, result: dict) -> None:
-    try:
-        await db.api_lookup_log.insert_one({
-            "instance_id": instance_id, "lookup_id": lookup.get("id"), "integration_id": lookup.get("integration_id"),
-            "endpoint_id": lookup.get("endpoint_id"),
-            "source": source, "status": result.get("status"), "reason": result.get("reason") or None,
-            "http_status": result.get("http_status"),
-            "duration_ms": result.get("duration_ms"), "tx_hash_prefix": (result.get("tx_hash") or "")[:8],
-            "at": datetime.now(timezone.utc).isoformat(),
-        })
-    except Exception as e:
-        logger.warning(f"API lookup log failed: {e}")
-
-
-class ApiIntegrationBody(BaseModel):
-    name: str = Field(..., min_length=1, max_length=80)
-    base_url: str = Field(..., max_length=500)
-    auth_type: Literal["none", "header", "bearer", "query"] = "none"
-    auth_name: str = Field("", max_length=128)
-    secret: Optional[str] = Field(None, max_length=4000)   # None: keep; "": remove
-
-
-class ApiIntegrationImport(BaseModel):
-    document: Any = None
-    url: Optional[str] = Field(None, max_length=2000)
-    filename: Optional[str] = Field(None, max_length=200)
 
 
 class ApiBotSettings(BaseModel):
@@ -2705,86 +2576,45 @@ class ApiBotSettings(BaseModel):
     network: Literal["mainnet", "testnet", "any"] = "any"
 
 
-class ApiEndpointSettings(BaseModel):
-    endpoint_id: str = Field(..., max_length=600)
-    disabled: bool = False
-    fields: Optional[List[Dict[str, Any]]] = None     # None or []: automatic formatting
-
-
-class ApiAskBody(BaseModel):
-    question: str = Field(..., min_length=1, max_length=4000)
-    channel: Literal["web", "discord", "api"] = "web"
-    integration_id: Optional[str] = None
-
-
-class ApiConnectionSettings(BaseModel):
-    health_endpoint_id: str = Field("", max_length=600)
-    credential_endpoint_id: str = Field("", max_length=600)
-    credential_params: Dict[str, str] = {}
-
-
-class ApiLookupBody(BaseModel):
-    name: str = ""
-    endpoint_id: str = ""
-    inputs: List[Dict[str, Any]] = []
-    fields: List[Dict[str, Any]] = []
-    not_found_on: Literal["empty", "empty_or_404"] = "empty"
-    enabled: bool = True
-
-
-class ApiLookupTest(BaseModel):
-    lookup: ApiLookupBody
-    input: str = Field("", max_length=20000)
-
-
 class ApiLookupSettings(BaseModel):
     bot_access: bool
 
 
-def _apiint_fields(body: ApiIntegrationBody) -> dict:
-    try:
-        base = apiint.parse_base_url(body.base_url)
-        auth_type, auth_name = apiint.validate_auth(body.auth_type, body.auth_name)
-    except (apiint.ConfigError, apiint.OutboundBlocked) as exc:
-        raise _apiint_http_error(exc)
-    return {"name": body.name.strip(), "base_url": base["origin"] + base["base_path"],
-            "auth_type": auth_type, "auth_name": auth_name}
+def _agent_view(doc: dict) -> dict:
+    return {k: doc.get(k) for k in ("id", "kind", "name", "base_url", "bot_enabled", "network", "connection_check",
+                                    "created_at", "updated_at")}
+
+
+async def _agent_doc(instance_id: str) -> Optional[dict]:
+    return await db.api_integrations.find_one({"instance_id": instance_id, "kind": agentconn.KIND}, {"_id": 0})
 
 
 @api_router.get("/api-integrations")
 async def list_api_integrations(instance_id: str = Depends(get_instance_access)):
     config = await db.bot_config.find_one({"instance_id": instance_id}, {"api_lookups_enabled": 1}) or {}
-    integrations = await db.api_integrations.find({"instance_id": instance_id}, {"_id": 0}).sort("created_at", 1).to_list(50)
-    lookups = await db.api_lookups.find({"instance_id": instance_id}, {"_id": 0}).sort("created_at", 1).to_list(100)
-    tested: Dict[str, int] = {}
-    async for row in db.api_endpoint_status.aggregate([
-            {"$match": {"instance_id": instance_id}}, {"$group": {"_id": "$integration_id", "n": {"$sum": 1}}}]):
-        tested[row["_id"]] = row["n"]
-    ids_by_integration = {d["id"]: {e["id"] for e in d.get("endpoints") or []} for d in integrations}
+    agent = await _agent_doc(instance_id)
     return {"bot_access": bool(config.get("api_lookups_enabled")),
             "agent_available": bool(agentconn.agent_url()),
-            "agent_active": any(d.get("kind") == agentconn.KIND and d.get("bot_enabled") for d in integrations),
-            "integrations": [_apiint_view(d, lookups=lookups, tested=tested.get(d["id"], 0)) for d in integrations],
-            "lookups": [_apiint_lookup_view(d, ids_by_integration.get(d["integration_id"], set())) for d in lookups]}
+            "agent": _agent_view(agent) if agent else None,
+            "direct_removed": await db.api_integrations.count_documents(
+                {"instance_id": instance_id, "kind": {"$ne": agentconn.KIND}})}
 
 
 @api_router.put("/api-integrations/settings")
 async def update_api_lookup_settings(body: ApiLookupSettings, instance_id: str = Depends(get_instance_access)):
+    """Bot access to live lookups. Turning it on connects the GridScan Agent for the bot (spec 033)."""
+    if body.bot_access:
+        if not agentconn.agent_url():
+            raise HTTPException(422, "GridScan Agent isn't set up on this server (GRIDSCAN_AGENT_URL).")
+        agent = await _agent_doc(instance_id)
+        if agent:
+            await db.api_integrations.update_one({"instance_id": instance_id, "id": agent["id"]},
+                                                 {"$set": {"bot_enabled": True}})
+        else:
+            await create_api_agent_connection(ApiAgentBody(), instance_id=instance_id, bot_enabled=True)
     await db.bot_config.update_one({"instance_id": instance_id},
                                    {"$set": {"api_lookups_enabled": body.bot_access}}, upsert=True)
     return {"bot_access": body.bot_access}
-
-
-@api_router.post("/api-integrations", status_code=201)
-async def create_api_integration(body: ApiIntegrationBody, instance_id: str = Depends(get_instance_access)):
-    if await db.api_integrations.count_documents({"instance_id": instance_id}) >= 20:
-        raise HTTPException(422, "A workspace can have up to 20 API integrations")
-    now = datetime.now(timezone.utc).isoformat()
-    doc = {"id": str(uuid.uuid4()), "instance_id": instance_id, **_apiint_fields(body),
-           "secret_enc": _apiint_cipher.encrypt(body.secret.encode()).decode() if body.secret else None,
-           "endpoints": [], "import": None, "created_at": now, "updated_at": now}
-    await db.api_integrations.insert_one(doc)
-    return _apiint_view(doc)
 
 
 class ApiAgentBody(BaseModel):
@@ -2792,7 +2622,8 @@ class ApiAgentBody(BaseModel):
 
 
 @api_router.post("/api-integrations/agent", status_code=201)
-async def create_api_agent_connection(body: ApiAgentBody, instance_id: str = Depends(get_instance_access)):
+async def create_api_agent_connection(body: ApiAgentBody, instance_id: str = Depends(get_instance_access),
+                                      bot_enabled: bool = False):
     """Spec 024: a GridScan Agent connection. Its address is the server's GRIDSCAN_AGENT_URL, never
     one a workspace enters. Bot use starts off; existing integrations are not changed."""
     url = agentconn.agent_url()
@@ -2800,241 +2631,42 @@ async def create_api_agent_connection(body: ApiAgentBody, instance_id: str = Dep
         raise HTTPException(422, "GridScan Agent isn't set up on this server (GRIDSCAN_AGENT_URL).")
     if await db.api_integrations.find_one({"instance_id": instance_id, "kind": agentconn.KIND}, {"_id": 1}):
         raise HTTPException(409, "This workspace already has a GridScan Agent connection.")
-    if await db.api_integrations.count_documents({"instance_id": instance_id}) >= 20:
-        raise HTTPException(422, "A workspace can have up to 20 API integrations")
     now = datetime.now(timezone.utc).isoformat()
     doc = {"id": str(uuid.uuid4()), "instance_id": instance_id, "kind": agentconn.KIND, "name": body.name.strip(),
            "base_url": url, "auth_type": "none", "auth_name": "", "secret_enc": None, "endpoints": [], "import": None,
-           "bot_enabled": False, "network": "mainnet", "created_at": now, "updated_at": now}
+           "bot_enabled": bot_enabled, "network": "mainnet", "created_at": now, "updated_at": now}
     await db.api_integrations.insert_one(doc)
     doc.pop("_id", None)
-    return _apiint_view(doc)
-
-
-@api_router.put("/api-integrations/{integration_id}")
-async def update_api_integration(integration_id: str, body: ApiIntegrationBody,
-                                 instance_id: str = Depends(get_instance_access)):
-    if (await _apiint_get(instance_id, integration_id)).get("kind") == agentconn.KIND:
-        raise HTTPException(422, "GridScan Agent's address is set on the server; there's nothing to edit here.")
-    fields = {**_apiint_fields(body), "updated_at": datetime.now(timezone.utc).isoformat()}
-    if body.secret is not None:
-        fields["secret_enc"] = _apiint_cipher.encrypt(body.secret.encode()).decode() if body.secret else None
-    doc = await db.api_integrations.find_one_and_update(
-        {"instance_id": instance_id, "id": integration_id}, {"$set": fields},
-        projection={"_id": 0}, return_document=ReturnDocument.AFTER)
-    return _apiint_view(doc)
+    return _agent_view(doc)
 
 
 @api_router.delete("/api-integrations/{integration_id}")
 async def delete_api_integration(integration_id: str, instance_id: str = Depends(get_instance_access)):
-    await _apiint_get(instance_id, integration_id)
-    await db.api_lookups.delete_many({"instance_id": instance_id, "integration_id": integration_id})
-    await db.api_endpoint_status.delete_many({"instance_id": instance_id, "integration_id": integration_id})
-    await db.api_integrations.delete_one({"instance_id": instance_id, "id": integration_id})
+    result = await db.api_integrations.delete_one({"instance_id": instance_id, "id": integration_id})
+    if not result.deleted_count:
+        raise HTTPException(404, "Integration not found")
     return {"success": True}
-
-
-@api_router.post("/api-integrations/{integration_id}/import")
-async def import_api_document(integration_id: str, body: ApiIntegrationImport,
-                              instance_id: str = Depends(get_instance_access)):
-    """Import from a documentation URL or an uploaded document (spec 017). Re-importing merges:
-    endpoints are matched by method + path; lookups, their formatters and the saved key are never
-    changed; a lookup whose endpoint disappeared is reported (it keeps its saved path)."""
-    doc = await _apiint_get(instance_id, integration_id)
-    if doc.get("kind") == agentconn.KIND:
-        raise HTTPException(422, "GridScan Agent loads the API documentation itself; there's nothing to import.")
-    has_url, has_doc = bool((body.url or "").strip()), body.document is not None
-    if has_url == has_doc:
-        raise HTTPException(422, "Provide either a documentation URL or a file.")
-    if has_url:
-        try:
-            target = apiint.parse_doc_url(body.url)
-            document = await apiint.fetch_document(doc, target, _apiint_secret(doc))
-        except (apiint.ConfigError, apiint.OutboundBlocked, apiint.OutboundError) as exc:
-            raise _apiint_http_error(exc)
-        source = {"source": "url", "url": target["url"]}
-    else:
-        if len(json.dumps(body.document, default=str)) > apiint.MAX_DOC_SIZE:
-            raise HTTPException(413, "The file is larger than 2 MB.")
-        document = body.document
-        source = {"source": "file", "filename": (body.filename or "").strip()[:200]}
-    try:
-        kind, endpoints = apiint.parse_document(document)
-    except apiint.ConfigError as exc:
-        raise _apiint_http_error(exc)
-    changes = apiint.diff_endpoints(doc.get("endpoints") or [], endpoints)
-    ids = {e["id"] for e in endpoints}
-    lookups = await db.api_lookups.find({"instance_id": instance_id, "integration_id": integration_id},
-                                        {"_id": 0, "id": 1, "name": 1, "endpoint_id": 1}).to_list(100)
-    now = datetime.now(timezone.utc).isoformat()
-    info = {"kind": kind, **source, "endpoints": len(endpoints),
-            "get_endpoints": sum(e["method"] == "GET" for e in endpoints), "imported_at": now,
-            "first_import": not doc.get("import"),
-            "changes": {"new": len(changes["new"]), "updated": len(changes["updated"]),
-                        "removed": len(changes["removed"]), "unchanged": changes["unchanged"],
-                        "new_ids": changes["new"][:50], "updated_ids": changes["updated"][:50],
-                        "removed_ids": changes["removed"][:50]},
-            "coverage": apiint.doc_coverage(endpoints),
-            "network": apiint.infer_network(document),
-            "path_warning": apiint.base_path_warning(doc.get("base_url"), endpoints),
-            "lookups_missing_endpoint": [l for l in lookups if l.get("endpoint_id") not in ids]}
-    fields = {"endpoints": endpoints, "import": info, "updated_at": now}
-    if not doc.get("network") and info["network"]:
-        fields["network"] = info["network"]          # spec 018: inferred once; the admin can change it
-    if has_url:
-        fields["doc_url"] = source["url"]
-    await db.api_integrations.update_one({"instance_id": instance_id, "id": integration_id}, {"$set": fields})
-    if changes["removed"]:
-        await db.api_endpoint_status.delete_many({"instance_id": instance_id, "integration_id": integration_id,
-                                                  "endpoint_id": {"$in": changes["removed"]}})
-    return info
-
-
-@api_router.get("/api-integrations/{integration_id}/endpoints")
-async def list_api_endpoints(integration_id: str, instance_id: str = Depends(get_instance_access)):
-    """Imported endpoints with what is documented and what was actually observed. The response
-    schema itself stays on the server (the tester uses it); only its field count is returned."""
-    doc = await _apiint_get(instance_id, integration_id)
-    status = {s["endpoint_id"]: s async for s in db.api_endpoint_status.find(
-        {"instance_id": instance_id, "integration_id": integration_id}, {"_id": 0, "instance_id": 0, "integration_id": 0})}
-    used: Dict[str, List[str]] = {}
-    async for l in db.api_lookups.find({"instance_id": instance_id, "integration_id": integration_id}, {"_id": 0, "endpoint_id": 1, "name": 1}):
-        used.setdefault(l.get("endpoint_id"), []).append(l.get("name") or "")
-    out = []
-    disabled = _apiint_disabled(doc)
-    for e in doc.get("endpoints") or []:
-        view = {k: v for k, v in e.items() if k != "response_schema"}
-        usability = apiroute.bot_usability(e)
-        view.update(has_response_schema=bool(e.get("response_schema")),
-                    response_field_count=apiint.schema_field_count(e.get("response_schema")),
-                    used_by=used.get(e["id"], []), last_result=status.get(e["id"]),
-                    bot_disabled=e["id"] in disabled, has_format=bool(_apiint_format_fields(doc, e["id"])),
-                    routable=usability["usable"], accepts=usability["accepts"], needs=usability.get("needs", []),
-                    bot_reason=(usability["reason"] or {}).get("label"))
-        out.append(view)
-    return {"endpoints": out}
 
 
 @api_router.put("/api-integrations/{integration_id}/bot")
 async def update_api_bot_settings(integration_id: str, body: ApiBotSettings, instance_id: str = Depends(get_instance_access)):
     """Spec 018: let the bot use this integration's imported GET endpoints (all by default), and
     which Cardano network it serves."""
-    await _apiint_get(instance_id, integration_id)
+    if not await db.api_integrations.find_one({"instance_id": instance_id, "id": integration_id, "kind": agentconn.KIND}, {"_id": 1}):
+        raise HTTPException(404, "Integration not found")
     await db.api_integrations.update_one({"instance_id": instance_id, "id": integration_id},
                                          {"$set": {"bot_enabled": body.enabled, "network": body.network}})
     return {"bot_enabled": body.enabled, "network": body.network}
 
 
-@api_router.put("/api-integrations/{integration_id}/endpoint-settings")
-async def update_api_endpoint_settings(integration_id: str, body: ApiEndpointSettings,
-                                       instance_id: str = Depends(get_instance_access)):
-    """Turn one endpoint off for the bot, or override its formatting (labels, order, units, precision)."""
-    doc = await _apiint_get(instance_id, integration_id)
-    if body.endpoint_id not in {e["id"] for e in doc.get("endpoints") or []}:
-        raise HTTPException(404, "Endpoint not found")
-    try:
-        fields = apiint.validate_fields(body.fields or [])
-    except apiint.ConfigError as exc:
-        raise _apiint_http_error(exc)
-    settings = [x for x in doc.get("endpoint_settings") or [] if x["endpoint_id"] != body.endpoint_id]
-    if body.disabled or fields:
-        settings.append({"endpoint_id": body.endpoint_id, "disabled": body.disabled, "fields": fields or []})
-    await db.api_integrations.update_one({"instance_id": instance_id, "id": integration_id},
-                                         {"$set": {"endpoint_settings": settings}})
-    return {"endpoint_id": body.endpoint_id, "disabled": body.disabled, "fields": fields or []}
-
-
-@api_router.get("/api-integrations/{integration_id}/endpoint-fields")
-async def get_api_endpoint_fields(integration_id: str, endpoint_id: str, instance_id: str = Depends(get_instance_access)):
-    """Documented response fields (with inferred units) and the endpoint's saved settings."""
-    doc = await _apiint_get(instance_id, integration_id)
-    ep = next((e for e in doc.get("endpoints") or [] if e["id"] == endpoint_id), None)
-    if not ep:
-        raise HTTPException(404, "Endpoint not found")
-    return {"documented": apiroute.documented_fields(ep), "fields": _apiint_format_fields(doc, endpoint_id) or [],
-            "disabled": endpoint_id in _apiint_disabled(doc),
-            "is_list": "array" in ((ep.get("response_schema") or {}).get("types") or [])}
-
-
-@api_router.post("/api-integrations/ask")
-async def ask_api_router(body: ApiAskBody, instance_id: str = Depends(get_instance_access)):
-    """The routing tester: the same detection, routing, call and formatter as the bot, with the trace."""
-    if body.integration_id:
-        await _apiint_get(instance_id, body.integration_id)
-    providers = await _apiint_providers(instance_id, only=body.integration_id)
-    decision = apiroute.route(body.question, providers)
-    out = {"decision": _apiint_decision_view(decision), "providers": [p["integration"]["name"] for p in providers]}
-    if decision["action"] in ("ask", "reject"):
-        out["bot_reply"] = decision.get("question") or decision.get("message")
-        return out
-    if decision["action"] != "call":
-        return out
-    if not _api_lookup_allowed(instance_id):
-        raise HTTPException(429, "Too many API calls right now; try again in a minute.")
-    integ, ep = decision["integration"], decision["endpoint"]
-    result = await apiroute.call_endpoint(integ, ep, decision["values"], _apiint_secret(integ))
-    await _apiint_after_call(instance_id, integ, ep, "tester", result)
-    formatted = apiroute.format_result(result, provider=integ["name"], endpoint=ep, channel=body.channel,
-                                       fields=_apiint_format_fields(integ, ep["id"]), target=decision.get("input"),
-                                       question=body.question)
-    data = result.pop("data", None)
-    if data is not None:
-        raw = json.dumps(data, ensure_ascii=False, indent=2)
-        result.update(raw=raw[:apiint.RAW_PREVIEW_CHARS], raw_truncated=len(raw) > apiint.RAW_PREVIEW_CHARS,
-                      paths=apiint.leaf_paths(data[0] if isinstance(data, list) and data and isinstance(data[0], dict) else data))
-        if data not in ([], {}, None):
-            result["quality"] = apiint.compare_response(data, ep.get("response_schema"))
-    out.update(result=result, formatted=formatted, endpoint_result=apiint.observed_outcome(result),
-               bot_context=_apiint_routed_block(decision, integ, ep, formatted))
-    return out
-
-
-@api_router.put("/api-integrations/{integration_id}/connection")
-async def update_api_connection_settings(integration_id: str, body: ApiConnectionSettings,
-                                         instance_id: str = Depends(get_instance_access)):
-    """Which endpoints the connection check uses: a public health endpoint (no parameters, called
-    without the key) and a protected GET endpoint with a valid sample input for the key."""
-    doc = await _apiint_get(instance_id, integration_id)
-    eps = {e["id"]: e for e in doc.get("endpoints") or []}
-    health = eps.get(body.health_endpoint_id) if body.health_endpoint_id else None
-    if body.health_endpoint_id and not health:
-        raise HTTPException(422, "Choose an imported endpoint for the health check.")
-    if health and (health["method"] != "GET" or "{" in health["path"]
-                   or any(p.get("required") for p in health.get("parameters") or [])):
-        raise HTTPException(422, "The health check must be a GET endpoint without required parameters.")
-    cred = eps.get(body.credential_endpoint_id) if body.credential_endpoint_id else None
-    if body.credential_endpoint_id and not cred:
-        raise HTTPException(422, "Choose an imported endpoint for the credential check.")
-    if cred and cred["method"] != "GET":
-        raise HTTPException(422, "Only GET endpoints can be used to verify the key.")
-    if cred and cred.get("requires_auth") is False:
-        raise HTTPException(422, "The documentation marks this endpoint as public, so it can't verify a key. "
-                                 "Choose an endpoint that requires a key.")
-    names = {p["name"] for p in (cred or {}).get("parameters") or []}
-    params = {k[:80]: str(v).strip()[:500] for k, v in body.credential_params.items() if k in names and str(v).strip()}
-    if cred:
-        try:
-            apiint.build_endpoint_request(doc, cred, params, None)
-        except (apiint.ConfigError, apiint.OutboundBlocked) as exc:
-            raise _apiint_http_error(exc)
-    settings = {"health_endpoint_id": body.health_endpoint_id if health else "",
-                "credential_endpoint_id": body.credential_endpoint_id if cred else "",
-                "credential_params": params if cred else {}}
-    await db.api_integrations.update_one({"instance_id": instance_id, "id": integration_id},
-                                         {"$set": {"connection": settings}})
-    return settings
-
-
 @api_router.post("/api-integrations/{integration_id}/connection-test")
 async def test_api_connection(integration_id: str, instance_id: str = Depends(get_instance_access)):
-    """Host reachability and credential verification, reported separately; the last check is saved."""
-    doc = await _apiint_get(instance_id, integration_id)
+    """Is the GridScan Agent up, and does its chat endpoint answer. The last check is saved."""
+    if not await db.api_integrations.find_one({"instance_id": instance_id, "id": integration_id, "kind": agentconn.KIND}, {"_id": 1}):
+        raise HTTPException(404, "Integration not found")
     if not _api_lookup_allowed(instance_id):
         raise HTTPException(429, "Too many API calls right now; try again in a minute.")
-    if doc.get("kind") == agentconn.KIND:
-        result = await _agent_connection_check(instance_id)
-    else:
-        result = await apiint.connection_check(doc, {e["id"]: e for e in doc.get("endpoints") or []}, _apiint_secret(doc))
+    result = await _agent_connection_check(instance_id)
     result["checked_at"] = datetime.now(timezone.utc).isoformat()
     await db.api_integrations.update_one({"instance_id": instance_id, "id": integration_id},
                                          {"$set": {"connection_check": result}})
@@ -3070,68 +2702,43 @@ async def _agent_connection_check(instance_id: str) -> dict:
             "credentials": {"state": "not_required", "message": "The agent holds its own Gridscan key."}, "probes": probes}
 
 
-def _apiint_validated(doc: dict, body: ApiLookupBody, *, require_fields: bool = True) -> dict:
-    try:
-        return apiint.validate_lookup(body.dict(), {e["id"]: e for e in doc.get("endpoints") or []},
-                                      require_fields=require_fields)
-    except (apiint.ConfigError, apiint.OutboundBlocked) as exc:
-        raise _apiint_http_error(exc)
-
-
-@api_router.post("/api-integrations/{integration_id}/lookups/test")
-async def test_api_lookup(integration_id: str, body: ApiLookupTest, instance_id: str = Depends(get_instance_access)):
-    """Run a draft lookup exactly as the bot would, and also return the raw response."""
-    doc = await _apiint_get(instance_id, integration_id)
-    lookup = _apiint_validated(doc, body.lookup, require_fields=False)
-    try:
-        tx_hash = apiint.tester_input(body.input)
-    except apiint.ConfigError as exc:
-        raise _apiint_http_error(exc)
-    endpoint = next((e for e in doc.get("endpoints") or [] if e["id"] == lookup["endpoint_id"]), {})
-    result = await apiint.run_lookup(doc, lookup, tx_hash, _apiint_secret(doc), include_raw=True,
-                                     schema=endpoint.get("response_schema"))
-    await _apiint_log(instance_id, {"integration_id": integration_id}, "tester", result)
-    await _apiint_record_status(instance_id, integration_id, lookup["endpoint_id"], "tester", result)
-    result["endpoint_result"] = apiint.observed_outcome(result)
-    result["bot_text"] = apiint.bot_block(lookup["name"] or "Lookup", result)
-    return result
-
-
-@api_router.post("/api-integrations/{integration_id}/lookups", status_code=201)
-async def create_api_lookup(integration_id: str, body: ApiLookupBody, instance_id: str = Depends(get_instance_access)):
-    doc = await _apiint_get(instance_id, integration_id)
-    now = datetime.now(timezone.utc).isoformat()
-    lookup = {"id": str(uuid.uuid4()), "instance_id": instance_id, "integration_id": integration_id,
-              **_apiint_validated(doc, body), "created_at": now, "updated_at": now}
-    await db.api_lookups.insert_one(lookup)
-    return _apiint_lookup_view(lookup)
-
-
-@api_router.put("/api-integrations/{integration_id}/lookups/{lookup_id}")
-async def update_api_lookup(integration_id: str, lookup_id: str, body: ApiLookupBody,
-                            instance_id: str = Depends(get_instance_access)):
-    doc = await _apiint_get(instance_id, integration_id)
-    fields = {**_apiint_validated(doc, body), "updated_at": datetime.now(timezone.utc).isoformat()}
-    lookup = await db.api_lookups.find_one_and_update(
-        {"instance_id": instance_id, "integration_id": integration_id, "id": lookup_id}, {"$set": fields},
-        projection={"_id": 0}, return_document=ReturnDocument.AFTER)
-    if not lookup:
-        raise HTTPException(404, "Lookup not found")
-    return _apiint_lookup_view(lookup)
-
-
-@api_router.delete("/api-integrations/{integration_id}/lookups/{lookup_id}")
-async def delete_api_lookup(integration_id: str, lookup_id: str, instance_id: str = Depends(get_instance_access)):
-    r = await db.api_lookups.delete_one({"instance_id": instance_id, "integration_id": integration_id, "id": lookup_id})
-    if not r.deleted_count:
-        raise HTTPException(404, "Lookup not found")
-    return {"success": True}
-
-
 @api_router.get("/api-integrations/activity")
 async def api_lookup_activity(instance_id: str = Depends(get_instance_access)):
     docs = await db.api_lookup_log.find({"instance_id": instance_id}, {"_id": 0}).sort("at", -1).to_list(50)
     return {"activity": docs}
+
+
+_gridscan_agent_errors: dict = {}  # instance_id -> the latest failed lookup (also in llm_usage)
+
+
+@api_router.get("/api-integrations/agent/status")
+async def gridscan_agent_status(instance_id: str = Depends(get_instance_access)):
+    """How the bot's live lookups are wired to the GridScan Agent and whether it works (spec 033)."""
+    config = await db.bot_config.find_one({"instance_id": instance_id}, {"_id": 0}) or {}
+    agent = await _agent_doc(instance_id)
+    health = await agentconn.health() if agentconn.agent_url() else {"ok": False, "message": "not configured"}
+    runs = {"instance_id": instance_id, "task": "gridscan_lookup"}
+    last_ok = await db.llm_usage.find_one({**runs, "success": True}, {"_id": 0, "timestamp": 1, "ref": 1},
+                                          sort=[("timestamp", -1)])
+    last_fail = await db.llm_usage.find_one({**runs, "success": False}, {"_id": 0, "timestamp": 1, "ref": 1},
+                                            sort=[("timestamp", -1)])
+    detail = _gridscan_agent_errors.get(instance_id)
+    if last_fail and detail and detail["at"] >= last_fail["timestamp"]:
+        last_fail = {**last_fail, "error": detail["error"]}
+    day = key_usage.since(1)
+    return {
+        "configured": bool(agentconn.agent_url()),
+        "url": agentconn.agent_url(),
+        "token_configured": bool((os.environ.get("GRIDSCAN_AGENT_TOKEN") or "").strip()),
+        "health": health,
+        "bot_access": bool(config.get("api_lookups_enabled")),
+        "connected": bool(agent and agent.get("bot_enabled")),
+        "key": key_usage.gridscan_key_in_use(config)["key"],
+        "last_success": last_ok,
+        "last_failure": last_fail,
+        "runs_24h": await db.llm_usage.count_documents({**runs, "timestamp": {"$gte": day}}),
+        "failures_24h": await db.llm_usage.count_documents({**runs, "success": False, "timestamp": {"$gte": day}}),
+    }
 
 
 def _api_lookup_allowed(instance_id: str) -> bool:
@@ -3145,31 +2752,6 @@ def _api_lookup_allowed(instance_id: str) -> bool:
     return True
 
 
-async def _apiint_providers(instance_id: str, only: Optional[str] = None) -> List[dict]:
-    """Integrations the router may use: bot access on (or the one named, for the tester), with their
-    imported GET endpoints minus the ones turned off. Never crosses workspaces."""
-    flt = {"instance_id": instance_id, **({"id": only} if only else {"bot_enabled": True})}
-    out = []
-    async for doc in db.api_integrations.find(flt, {"_id": 0}).sort("created_at", 1):
-        off = _apiint_disabled(doc)
-        eps = [e for e in doc.get("endpoints") or [] if e["method"] == "GET" and e["id"] not in off]
-        if eps:
-            out.append({"integration": doc, "endpoints": eps})
-    return out
-
-
-def _apiint_decision_view(d: dict) -> dict:
-    view = {k: d.get(k) for k in ("action", "reason", "question", "message", "inputs", "invalid", "values", "alternatives", "expect")}
-    if d.get("score") is not None:
-        view["score"] = round(d["score"], 2)
-    if d.get("endpoint"):
-        view["endpoint"] = {k: d["endpoint"].get(k) for k in ("id", "summary", "path")}
-        view["provider"] = d["integration"]["name"]
-        view["integration_id"] = d["integration"]["id"]
-        view["input"] = d.get("input")
-    return view
-
-
 _REPLY_FORMAT = {
     "discord": "Discord: Markdown works (bold, short bullet lists, code blocks for tables). Keep it under ~15 lines.",
     "web": "Web chat widget: plain text only, no Markdown symbols. Short paragraphs; simple lines starting with '- ' for a list.",
@@ -3177,84 +2759,28 @@ _REPLY_FORMAT = {
 }
 
 
-def _apiint_routed_block(decision: dict, integ: dict, ep: dict, formatted: dict, *, related: Optional[dict] = None,
-                         channel: str = "web", records: Optional[dict] = None, looked_at: str = "") -> str:
-    """What the bot's prompt receives for a routed lookup: provider, endpoint, input, status and the
-    looked-up values as plain text (spec 021: the bot writes the answer). Never the raw response,
-    URL or key."""
-    inp = decision.get("input")
-    status = {"single": "ok", "list": "ok", "empty": "ok (empty list)", "not_found": "not found",
-              "unavailable": "lookup unavailable"}[formatted["kind"]]
-    lines = [f"Source: {integ['name']} — {ep.get('summary') or ep['path']}"]
-    if len(decision.get("values") or {}) > 1:
-        lines.append("Asked about: " + ", ".join(f"{k} {v}" for k, v in decision["values"].items()))
-    elif inp:
-        lines.append(f"Asked about: {apiroute.KIND_LABELS.get(inp['kind'], inp['kind'])} {inp['value']}")
-    reply_format = _REPLY_FORMAT.get(channel, _REPLY_FORMAT["web"])
-    lines += [f"Status: {status}" + (f" (fresh lookup at {looked_at})" if looked_at and status != "lookup unavailable" else ""),
-              f"Reply format: {reply_format}", "DATA (values with their units):", formatted["text"]]
-    if formatted.get("details"):
-        lines += [formatted["details"]]
-    if related:
-        lines += ["INPUTS AND OUTPUTS (same transaction):", related["text"]]
-        if related.get("details"):
-            lines += [related["details"]]
-    if records:
-        text = json.dumps(records, separators=(",", ":"))
-        if len(text) > 12000:
-            key = "utxos" if records["kind"] == "utxos" else "outputs"
-            keep = dict(records, **{key: records.get(key, [])[:20]}, truncated=f"first 20 of {len(records.get(key) or [])}")
-            text = json.dumps(keep, separators=(",", ":"))
-        lines += ["RECORDS (exact values from the API, as JSON: full addresses and hashes, lovelace as an exact "
-                  "integer string, each asset's policyId, assetNameHex and quantity; use these for exact figures, "
-                  "identifiers and any JSON the user asks for):", text]
-    return "\n".join(lines)
-
-
-async def _apiint_after_call(instance_id: str, integ: dict, ep: dict, source: str, result: dict) -> None:
-    await _apiint_log(instance_id, {"integration_id": integ["id"], "endpoint_id": ep["id"]}, source, result)
-    await _apiint_record_status(instance_id, integ["id"], ep["id"], source, result)
-
-
-async def _apiint_pending(instance_id: str, conversation: Optional[str]) -> Optional[dict]:
-    """The bot's unanswered lookup question in this conversation (spec 019), taken (deleted) on read."""
-    if not conversation:
-        return None
-    doc = await db.api_pending.find_one_and_delete({"instance_id": instance_id, "conversation": conversation})
-    if doc and doc.get("expires_at") and doc["expires_at"].replace(tzinfo=timezone.utc) > datetime.now(timezone.utc):
-        return doc
-    return None
-
-
-async def _apiint_subject(instance_id: str, conversation: Optional[str]) -> dict:
-    """What was last looked up in this conversation, if it's recent: ``{subject, context}`` (specs
-    020/021; ``context`` is the data the bot was given, so a later lookup can show it as still valid)."""
-    if not conversation:
-        return {}
-    doc = await db.api_subject.find_one({"instance_id": instance_id, "conversation": conversation}, {"_id": 0})
-    if doc and doc.get("expires_at") and doc["expires_at"].replace(tzinfo=timezone.utc) > datetime.now(timezone.utc):
-        return doc
-    return {}
-
-
-async def _apiint_remember_subject(instance_id: str, conversation: str, subject: str, context: str = "",
-                                   operation: str = "", earlier: Optional[dict] = None) -> None:
-    """Remember the subject and the data the bot was given. ``history`` keeps the latest lookup per
-    operation (up to 3), each with its own time, so earlier data is labelled with the right time."""
-    if not subject:
-        return
-    now = datetime.now(timezone.utc)
-    history = [h for h in (earlier or {}).get("history") or [] if h.get("operation") != operation][:2]
-    if context:
-        history = [{"operation": operation, "at": now, "context": context[:16000]}] + history
-    await db.api_subject.update_one({"instance_id": instance_id, "conversation": conversation},
-                                    {"$set": {"subject": subject[:600], "context": context[:6000], "created_at": now,
-                                              "history": history,
-                                              "expires_at": now + timedelta(seconds=apiroute.SUBJECT_SECONDS)}}, upsert=True)
+async def _agent_chat(instance_id: str, config: dict, message: str, session: str, source: str) -> dict:
+    """One GridScan Agent chat for a lookup, with the API Integrations key when set, logged in llm_usage."""
+    key = key_usage.gridscan_key(config)
+    result = await agentconn.chat(message, session, api_key=key or None)
+    tokens = result.get("tokens_used") or {}
+    in_tok, out_tok = int(tokens.get("input") or 0), int(tokens.get("output") or 0)
+    if not result.get("ok") or in_tok or out_tok:    # a "/tools" answer or a reply from memory costs nothing
+        calls = len(result.get("tool_calls") or [])
+        model = result.get("model") or ""
+        await _log_llm_usage(
+            instance_id, f"gridscan-agent-{session}", source, model, model, bool(result.get("ok")), 0, False,
+            None if result.get("ok") else "gridscan_agent", in_tok, out_tok,
+            **key_usage.key_fields(key, "gridscan" if key else "gridscan_own"), task="gridscan_lookup",
+            ref=f"{calls} API call{'s' if calls != 1 else ''}" if result.get("ok") else None)
+        if not result.get("ok"):
+            _gridscan_agent_errors[instance_id] = {"at": datetime.now(timezone.utc).isoformat(),
+                                                   "error": str(result.get("error") or "failed")[:300]}
+    return result
 
 
 async def _agent_lookup_context(instance_id: str, text: str, source: str, conversation: Optional[str],
-                                doc: dict, typing=None) -> dict:
+                                doc: dict, typing=None, config: Optional[dict] = None) -> dict:
     """Spec 024: the bot's lookups through GridScan Agent. The agent picks and chains the API calls
     and remembers this conversation's subjects (its session is per bot and conversation). A raw JSON
     request is answered with the API responses themselves, posted without the model; anything else
@@ -3270,12 +2796,12 @@ async def _agent_lookup_context(instance_id: str, text: str, source: str, conver
     else:
         session = agentconn.session_id(instance_id, conversation or f"{source}:anonymous")
         async with (typing() if typing else contextlib.nullcontext()):
-            result = await agentconn.chat(agentconn.agent_message(text, raw), session)
+            result = await _agent_chat(instance_id, config, agentconn.agent_message(text, raw), session, source)
             from_memory = result.get("ok") and not result.get("tool_calls")
             if from_memory and (raw or agentconn.wants_fresh(text)) and _api_lookup_allowed(instance_id):
                 # The agent answered from memory: for a raw request its model wrote the JSON, and an explicit
                 # "look up …" deserves a fresh call. Ask once more for the API itself.
-                result = await agentconn.chat(agentconn.agent_message(text, raw, refetch=True), session)
+                result = await _agent_chat(instance_id, config, agentconn.agent_message(text, raw, refetch=True), session, source)
     calls = agentconn.call_summary(result.get("tool_calls") or [])
     status = ("unavailable" if not result.get("ok") else "no_call" if not calls
               else "ok" if all(c["ok"] for c in calls) else "partial")
@@ -3314,147 +2840,17 @@ async def _agent_lookup_context(instance_id: str, text: str, source: str, conver
 
 async def _api_lookup_context(instance_id: str, text: str, bot_config: dict, source: str,
                               conversation: Optional[str] = None, typing=None) -> dict:
-    """Live API data for the bot (specs 015 + 018), or a direct reply. Only when the workspace opted in.
-
-    Returns ``{"context": str, "reply": Optional[str]}``:
-    - a saved transaction lookup handles a transaction hash (spec 015, unchanged);
-    - otherwise the router picks an imported GET endpoint of a bot-enabled integration; ``context``
-      is the formatted result for the prompt;
-    - ``reply`` is one short question (ambiguous or missing value) or an input problem (invalid
-      address, wrong network); it is sent as the bot's answer without calling the model.
-
-    ``conversation`` (``web:<session>``, ``api:<session>``, ``discord:<user>:<channel>``) lets a short
-    reply answer the bot's last question (spec 019): the question is remembered for 10 minutes."""
+    """Live API data for the bot, only through the GridScan Agent and only when the workspace opted in
+    (spec 033). Returns ``{"context", "reply", "hint"}`` as _agent_lookup_context does."""
     out = {"context": "", "reply": None, "hint": ""}
     try:
         if not bot_config.get("api_lookups_enabled"):
             return out
         agent = await db.api_integrations.find_one(
             {"instance_id": instance_id, "kind": agentconn.KIND, "bot_enabled": True}, {"_id": 0})
-        if agent:       # spec 024: when GridScan Agent is on, it is the bot's only lookup path
-            return await _agent_lookup_context(instance_id, text, source, conversation, agent, typing)
-        providers = await _apiint_providers(instance_id)
-        has_saved = bool(await db.api_lookups.find_one({"instance_id": instance_id, "kind": "transaction", "enabled": True}, {"_id": 1}))
-        out["hint"] = apiroute.capability_note(providers, saved_tx_lookup=has_saved)
-        found = apiroute.detect_inputs(text)
-        tx_hash = apiroute.saved_lookup_hash(found)   # an explicit block hash goes to the router
-        lookup = await db.api_lookups.find_one(
-            {"instance_id": instance_id, "kind": "transaction", "enabled": True}, {"_id": 0}, sort=[("created_at", 1)]) \
-            if tx_hash else None
-        if lookup:
-            integration = await db.api_integrations.find_one(
-                {"instance_id": instance_id, "id": lookup["integration_id"]}, {"_id": 0, "endpoints": 0})
-            if integration:
-                if not _api_lookup_allowed(instance_id):
-                    result = {"status": "unavailable", "reason": "rate_limited", "tx_hash": tx_hash,
-                              "message": "Too many lookups right now; try again in a minute."}
-                else:
-                    result = await apiint.run_lookup(integration, lookup, tx_hash, _apiint_secret(integration))
-                    await _apiint_log(instance_id, lookup, source, result)
-                    await _apiint_record_status(instance_id, lookup["integration_id"], lookup.get("endpoint_id"), source, result)
-                logger.info(f"[API_LOOKUP] instance={instance_id[:12]} source={source} saved status={result['status']} "
-                            f"reason={result.get('reason') or '-'} http={result.get('http_status')} ms={result.get('duration_ms')}")
-                out["context"] = apiint.bot_block(lookup["name"], result)
-                if conversation and result["status"] in ("ok", "not_found"):
-                    await _apiint_remember_subject(instance_id, conversation, f"transaction {tx_hash}")
-                return out
-        if not providers:
+        if not agent:
             return out
-        decision = apiroute.route(text, providers)
-        asked = text
-        pending = await _apiint_pending(instance_id, conversation)
-        if pending:
-            combined = apiroute.follow_up_text(pending["question"], text, pending.get("expect"))
-            if combined and (decision["action"] in ("none", "ask") or apiroute.answers_expected(text, pending.get("expect"))):
-                again = apiroute.route(combined, providers)
-                if again["action"] != "none":
-                    decision, asked = again, combined
-                    logger.info(f"[API_LOOKUP] instance={instance_id[:12]} source={source} follow-up answered")
-        earlier = await _apiint_subject(instance_id, conversation)
-        subject = earlier.get("subject")
-        if subject and decision["action"] in ("none", "ask") and apiroute.about_subject(text):
-            again = apiroute.route(f"{text} {subject}", providers)
-            if again["action"] == "call":
-                decision, asked = again, f"{text} {subject}"
-                logger.info(f"[API_LOOKUP] instance={instance_id[:12]} source={source} follow-up on the last subject")
-        action = decision["action"]
-        if action == "ask" and conversation:
-            now = datetime.now(timezone.utc)
-            await db.api_pending.update_one(
-                {"instance_id": instance_id, "conversation": conversation},
-                {"$set": {"question": asked[:2000], "expect": decision.get("expect"), "created_at": now,
-                          "expires_at": now + timedelta(seconds=apiroute.PENDING_SECONDS)}}, upsert=True)
-        if action in ("ask", "reject"):
-            out["reply"] = decision.get("question") or decision.get("message")
-            logger.info(f"[API_LOOKUP] instance={instance_id[:12]} source={source} {action} reason={decision.get('reason')}")
-            return out
-        if action != "call":
-            return out
-        async def run(d: dict) -> dict:
-            if not _api_lookup_allowed(instance_id):
-                return {"status": "unavailable", "reason": "rate_limited", "message": "Too many lookups right now; try again in a minute."}
-            res = await apiroute.call_endpoint(d["integration"], d["endpoint"], d["values"], _apiint_secret(d["integration"]))
-            await _apiint_after_call(instance_id, d["integration"], d["endpoint"], source, res)
-            return res
-        result = await run(decision)
-        if result["status"] == "not_found" and decision.get("fallback"):
-            decision = decision["fallback"]          # a bare hash that isn't a transaction: try it as a block
-            result = await run(decision)
-        integ, ep = decision["integration"], decision["endpoint"]
-        # The bot writes the answer itself from plain-text data (spec 021); the channel only changes its wording.
-        formatted = apiroute.format_result(result, provider=integ["name"], endpoint=ep, channel="web",
-                                           fields=_apiint_format_fields(integ, ep["id"]), target=decision.get("input"),
-                                           question=asked)
-        looked_at = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
-        records = apiroute.structured_result(result.get("data")) if result["status"] == "ok" else None
-        related = rel_records = None
-        if result["status"] == "ok" and apiroute.general_question(asked):
-            prov_eps = next((p["endpoints"] for p in providers if p["integration"]["id"] == integ["id"]), [])
-            rel = apiroute.related_endpoint(ep, prov_eps)
-            if rel:
-                rel_result = await run({**decision, "endpoint": rel})
-                if rel_result["status"] == "ok":
-                    related = apiroute.format_result(rel_result, provider=integ["name"], endpoint=rel, channel="web",
-                                                     target=decision.get("input"), question="inputs and outputs")
-                    rel_records = apiroute.structured_result(rel_result.get("data"))
-        if source == "discord" and result["status"] == "ok":
-            inp = decision.get("input") or {}
-            if inp.get("kind") == "payment_address" and result.get("data") == [] \
-                    and "utxos" in ep["path"].split("/"):
-                records = {"kind": "utxos", "count": 0, "utxos": []}
-            if inp.get("kind") == "payment_address" and records and records["kind"] == "utxos":
-                out["discord_messages"] = apiroute.discord_utxo_messages(
-                    records, provider=integ["name"], address=inp["value"], at=looked_at)
-        block = _apiint_routed_block(decision, integ, ep, formatted, related=related, channel=source,
-                                     records=records or rel_records, looked_at=looked_at)
-        if conversation and result["status"] in ("ok", "not_found"):
-            await _apiint_remember_subject(instance_id, conversation,
-                                           apiroute.subject_text(decision.get("inputs") or [], decision["values"]), block,
-                                           operation=ep["id"], earlier=earlier)
-        logger.info(f"[API_LOOKUP] instance={instance_id[:12]} source={source} routed={ep['id']} status={result['status']} "
-                    f"reason={result.get('reason') or '-'} http={result.get('http_status')} ms={result.get('duration_ms')}")
-        # What the bot was shown before, per operation and with its own time: real, but not fresh. Without
-        # it the bot "corrects" earlier answers; with the time, it labels earlier data instead of passing
-        # it off as fresh. A fresh result for the same operation replaces that operation's earlier entry.
-        history = earlier.get("history") or ([{"operation": "", "at": earlier.get("created_at"), "context": earlier["context"]}]
-                                             if earlier.get("context") else [])
-        budget = 16000
-        for h in history:
-            if h.get("operation") == ep["id"] and result["status"] == "ok":
-                continue
-            when = h.get("at")
-            when = when.strftime("%Y-%m-%d %H:%M:%S UTC") if hasattr(when, "strftime") else "earlier"
-            text = h.get("context") or ""
-            text = re.sub(r"(?m)^Reply format.*\n?", "", text).replace("(fresh lookup at", "(looked up at")[:budget]
-            if not text:
-                continue
-            budget -= len(text)
-            block += (f"\n\nEARLIER LOOKUP IN THIS CONVERSATION (from {when}; real but not refreshed by this "
-                      "message — label any value you take from it as earlier data with that time):\n" + text)
-            if budget <= 0:
-                break
-        out["context"] = block
-        return out
+        return await _agent_lookup_context(instance_id, text, source, conversation, agent, typing, config=bot_config)
     except Exception as e:
         logger.warning(f"[API_LOOKUP] instance={instance_id[:12]} failed: {type(e).__name__}")
         return out
@@ -3586,9 +2982,10 @@ async def get_bot_config(instance_id: str = Depends(get_instance_access)):
     config["ticket_agent_available"] = ticketagent.available()
     # Never return the raw API key — send a boolean, its last 4 characters and label instead
     config["key_in_use"] = key_usage.workspace_key(config)
-    zendesk_key = (config.pop(key_usage.ZENDESK_KEY_FIELD, None) or "").strip()
-    config["zendesk_api_key_set"] = bool(zendesk_key)
-    config["zendesk_api_key_last4"] = key_usage.last4(zendesk_key)
+    for field in (key_usage.ZENDESK_KEY_FIELD, key_usage.GRIDSCAN_KEY_FIELD):
+        own = (config.pop(field, None) or "").strip()
+        config[f"{field}_set"] = bool(own)
+        config[f"{field}_last4"] = key_usage.last4(own)
     if config.get("api_key"):
         config["api_key_set"] = True
         config["api_key_last4"] = key_usage.last4(config["api_key"])
@@ -3616,9 +3013,10 @@ async def _discord_key_configs() -> list:
 
 async def _key_labels() -> dict:
     configs = await db.bot_config.find(
-        {"$or": [{"api_key": {"$nin": [None, ""]}}, {key_usage.ZENDESK_KEY_FIELD: {"$nin": [None, ""]}}]},
-        {"_id": 0, "api_key": 1, "api_key_label": 1, key_usage.ZENDESK_KEY_FIELD: 1,
-         key_usage.ZENDESK_LABEL_FIELD: 1}).to_list(1000)
+        {"$or": [{"api_key": {"$nin": [None, ""]}}, {key_usage.ZENDESK_KEY_FIELD: {"$nin": [None, ""]}},
+                 {key_usage.GRIDSCAN_KEY_FIELD: {"$nin": [None, ""]}}]},
+        {"_id": 0, "api_key": 1, "api_key_label": 1, key_usage.ZENDESK_KEY_FIELD: 1, key_usage.ZENDESK_LABEL_FIELD: 1,
+         key_usage.GRIDSCAN_KEY_FIELD: 1, key_usage.GRIDSCAN_LABEL_FIELD: 1}).to_list(1000)
     return key_usage.labels_for(configs, await _discord_key_configs())
 
 
@@ -3634,7 +3032,10 @@ async def key_activity(instance_id: str = Depends(get_instance_access), task: Op
     ).sort("timestamp", -1).to_list(5000)
     labels = await _key_labels()
     activity = [key_usage.activity_row(r, labels) for r in rows]
-    discord_keys = zendesk_keys = None
+    discord_keys = zendesk_keys = gridscan_keys = None
+    if scope == "gridscan":
+        activity = [a for a in activity if a["task"] in key_usage.GRIDSCAN_TASKS]
+        gridscan_keys = key_usage.gridscan_key_in_use(config)
     if scope == "zendesk":
         activity = [a for a in activity if a["task"] in key_usage.ZENDESK_TASKS]
         zendesk_keys = key_usage.zendesk_key_in_use(config)
@@ -3652,9 +3053,10 @@ async def key_activity(instance_id: str = Depends(get_instance_access), task: Op
         "rows": shown[:max(1, min(limit, KEY_ACTIVITY_ROWS))],
         "discord_keys": discord_keys,
         "zendesk_keys": zendesk_keys,
-        "own_key_agents_note": "The Discord Drafts agent shows here when it runs; it uses the Discord key "
-                               "(Discord Settings) when one is set, else its own. The GridScan agent uses "
-                               "its own key and isn't shown.",
+        "gridscan_keys": gridscan_keys,
+        "own_key_agents_note": "The Discord Drafts and GridScan agents show here when they run; each uses "
+                               "its integration's key (Discord Settings, API Integrations) when one is set, "
+                               "else the key in its own .env.",
     }
 
 
@@ -3663,7 +3065,8 @@ async def keys_overview(current_user: dict = Depends(require_admin)):
     """Super admins: every Anthropic key on this server (server-wide and workspace keys), the
     workspaces using it, and its last 30 days. Keys are shown by label and last 4 characters only."""
     configs = await db.bot_config.find({}, {"_id": 0, "instance_id": 1, "api_key": 1, "api_key_label": 1,
-                                            key_usage.ZENDESK_KEY_FIELD: 1, key_usage.ZENDESK_LABEL_FIELD: 1}).to_list(1000)
+                                            key_usage.ZENDESK_KEY_FIELD: 1, key_usage.ZENDESK_LABEL_FIELD: 1,
+                                            key_usage.GRIDSCAN_KEY_FIELD: 1, key_usage.GRIDSCAN_LABEL_FIELD: 1}).to_list(1000)
     names = {i["id"]: i.get("name") or i["id"] for i in
              await db.bot_instances.find({}, {"_id": 0, "id": 1, "name": 1}).to_list(1000)}
     rows = await db.llm_usage.find(
@@ -3696,8 +3099,9 @@ async def update_bot_config(body: BotConfigUpdate, instance_id: str = Depends(ge
     for k, v in body.dict().items():
         if v is not None:
             update_data[k] = v
-    if key_usage.ZENDESK_KEY_FIELD in update_data:
-        update_data[key_usage.ZENDESK_KEY_FIELD] = update_data[key_usage.ZENDESK_KEY_FIELD].strip()
+    for field in (key_usage.ZENDESK_KEY_FIELD, key_usage.GRIDSCAN_KEY_FIELD):
+        if field in update_data:
+            update_data[field] = update_data[field].strip()
     unset_fields = {}
     if "effort" in update_data:
         if update_data["effort"] == "default":
