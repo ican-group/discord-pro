@@ -6,6 +6,7 @@ import { Bot, CheckCircle2, Clock, Headphones, Inbox, MailOpen, RefreshCw, Setti
 import { colors, fonts, T } from "@/theme";
 import { ACCENT, TAB_SCALE, PAGE_COLUMN, S, Pill, PageHeader, TabBar, SummaryItem, SummaryDivider, SummaryBar, OutlineButton,
   ChatPanel, ChatMessage } from "@/components/SettingsUI";
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 
 const reviewStyles = {
   needs_summary: { color: "#fecaca", borderColor: "#ef4444", label: "Needs summary" },
@@ -22,7 +23,13 @@ function chatKind(comment) {
   return comment.role === "end-user" || !comment.role ? "customer" : "agent";
 }
 
-function ZendeskTicketHistory({ instanceId, ticket, canPostNotes, onSummaryPosted, onSavedToKb }) {
+// Small text links at the end of a ticket (spec 037).
+const textLink = {
+  padding: 0, background: "none", border: "none", cursor: "pointer", textDecoration: "underline",
+  textUnderlineOffset: 3, fontFamily: fonts.body, fontSize: "13px", color: colors.brand.light,
+};
+
+function ZendeskTicketHistory({ instanceId, ticket, canPostNotes, onSummaryPosted, onSavedToKb, spam, onSpamChange }) {
   const [history, setHistory] = useState(null);
   const [summary, setSummary] = useState(null);
   const [historyError, setHistoryError] = useState("");
@@ -34,6 +41,7 @@ function ZendeskTicketHistory({ instanceId, ticket, canPostNotes, onSummaryPoste
   const [savingSolution, setSavingSolution] = useState(false);
   const [solutionMessage, setSolutionMessage] = useState("");
   const [solutionError, setSolutionError] = useState("");
+  const [kbOpen, setKbOpen] = useState(false);
   const solutionEdited = useRef(false);
   // The AI summary as it will be saved with the solution (spec 028); agents can edit it first.
   const [kbSummary, setKbSummary] = useState("");
@@ -104,6 +112,7 @@ function ZendeskTicketHistory({ instanceId, ticket, canPostNotes, onSummaryPoste
       });
       setSolutionMessage(kbSummary.trim() ? "Summary and solution saved to the Knowledge Base."
         : "Solution saved to the Knowledge Base with the ticket description.");
+      setKbOpen(false);
       onSavedToKb?.(ticket.id);
     } catch (error) {
       const detail = error.response?.data?.detail;
@@ -152,11 +161,27 @@ function ZendeskTicketHistory({ instanceId, ticket, canPostNotes, onSummaryPoste
           )}
         </section>
       )}
-      {canSaveSolution && (
-        <section style={{ ...T.card, marginBottom: 20 }}>
-          <h4 style={T.sectionTitle}>Solution</h4>
-          <p style={T.sectionSub}>The summary and solution are saved together as one Knowledge Base entry and
-            indexed for search. Remove customer names and account details before saving.</p>
+      {history !== null && (
+        <div style={{ display: "flex", gap: 20, alignItems: "baseline", flexWrap: "wrap", marginBottom: 20 }}>
+          {canSaveSolution && (
+            <button type="button" style={textLink} onClick={() => { setSolutionMessage(""); setSolutionError(""); setKbOpen(true); }} data-testid="add-solution-to-kb-link">
+              Add Solution to KB
+            </button>
+          )}
+          <SpamLink instanceId={instanceId} ticketId={ticket.id} spam={spam} onChange={onSpamChange} />
+        </div>
+      )}
+      {solutionMessage && <p role="status">{solutionMessage}</p>}
+      <Dialog open={kbOpen} onOpenChange={(open) => { if (!savingSolution) setKbOpen(open); }}>
+        <DialogContent className="max-w-2xl max-h-[85vh] overflow-y-auto" data-testid="add-solution-dialog"
+          style={{ backgroundColor: colors.bg.surface, borderColor: colors.border.default, color: colors.text.primary }}>
+          <DialogHeader>
+            <DialogTitle style={{ fontFamily: fonts.heading }}>Add Solution to KB — #{ticket.id}</DialogTitle>
+            <DialogDescription style={{ ...T.sectionSub, margin: 0 }}>
+              The summary and solution are saved together as one Knowledge Base entry and indexed for search.
+              Remove customer names and account details before saving.
+            </DialogDescription>
+          </DialogHeader>
           <label style={T.label}>AI summary to save
             <textarea style={T.textarea} rows={6} value={kbSummary} disabled={savingSolution}
               placeholder={summary || summaryError ? "No summary: the ticket description will be saved instead."
@@ -164,7 +189,6 @@ function ZendeskTicketHistory({ instanceId, ticket, canPostNotes, onSummaryPoste
               onChange={(event) => {
                 kbSummaryEdited.current = true;
                 setKbSummary(event.target.value);
-                setSolutionMessage("");
               }} />
           </label>
           <label style={T.label}>Solution
@@ -172,18 +196,22 @@ function ZendeskTicketHistory({ instanceId, ticket, canPostNotes, onSummaryPoste
               onChange={(event) => {
                 solutionEdited.current = true;
                 setSolution(event.target.value);
-                setSolutionMessage("");
               }} />
           </label>
-          <button type="button" style={T.btnPrimary}
-            disabled={savingSolution || !solution.trim() || (!summary && !summaryError)}
-            onClick={saveSolution}>
-            {savingSolution ? "Saving solution…" : "Add to KB"}
-          </button>
-          {solutionMessage && <p role="status">{solutionMessage}</p>}
+          <LinkedKbEntries instanceId={instanceId} ticketId={ticket.id} />
           {solutionError && <p role="alert">{solutionError}</p>}
-        </section>
-      )}
+          <DialogFooter style={{ gap: 8 }}>
+            <button type="button" style={T.btnSecondary} disabled={savingSolution} onClick={() => setKbOpen(false)}>
+              Cancel
+            </button>
+            <button type="button" style={T.btnPrimary}
+              disabled={savingSolution || !solution.trim() || (!summary && !summaryError)}
+              onClick={saveSolution}>
+              {savingSolution ? "Saving solution…" : "Add to KB"}
+            </button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </>
   );
 }
@@ -348,11 +376,11 @@ function LinkedKbEntries({ instanceId, ticketId }) {
   );
 }
 
-// Spam review is stored in BridgeBot only; these buttons never change the ticket in Zendesk.
-function SpamReview({ instanceId, ticketId, spam, onChange }) {
+// Spam review is stored in BridgeBot only; this link never changes the ticket in Zendesk (specs 010, 037).
+function SpamLink({ instanceId, ticketId, spam, onChange }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const state = spam?.state;
+  const marked = spam?.state === "spam";
 
   async function decide(isSpam) {
     setBusy(true);
@@ -371,111 +399,13 @@ function SpamReview({ instanceId, ticketId, spam, onChange }) {
   }
 
   return (
-    <section aria-label="Spam review" style={{ ...T.card, marginTop: 16, marginBottom: 16, padding: 12 }}>
-      {state === "suspected" && (
-        <p role="status"><span style={spamTagStyle}>Suspected spam</span> {spam.reason}</p>
-      )}
-      {state === "spam" && (
-        <p role="status">
-          Marked as spam{spam.decided_by ? ` by ${spam.decided_by}` : ""}. It’s hidden from the other tabs.
-          {spam.reason && ` AI reason: ${spam.reason}`}
-        </p>
-      )}
-      <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-        {state !== "spam" && (
-          <button type="button" style={T.btnSecondary} disabled={busy} onClick={() => decide(true)}>
-            {busy ? "Saving…" : "Mark as spam"}
-          </button>
-        )}
-        {state === "suspected" && (
-          <button type="button" style={T.btnSecondary} disabled={busy} onClick={() => decide(false)}>
-            Not spam
-          </button>
-        )}
-        {state === "spam" && (
-          <button type="button" style={T.btnSecondary} disabled={busy} onClick={() => decide(false)}>
-            {busy ? "Saving…" : "Restore"}
-          </button>
-        )}
-      </div>
-      <p style={T.sectionSub}>Spam review is kept in BridgeBot. The ticket isn’t changed in Zendesk.</p>
-      {error && <p role="alert">{error}</p>}
-    </section>
-  );
-}
-
-function SaveToKnowledgeBase({ instanceId, ticketId, onSaved }) {
-  const [draft, setDraft] = useState(null);
-  const [saved, setSaved] = useState(false);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
-  const options = { headers: { "X-Instance-ID": instanceId } };
-
-  async function run(action) {
-    setBusy(true);
-    setError("");
-    try {
-      await action();
-    } catch (requestError) {
-      const detail = requestError.response?.data?.detail;
-      setError(typeof detail === "string" ? detail : "Knowledge Base request failed.");
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  function prepare() {
-    run(async () => {
-      const { data } = await api.post(`/zendesk/tickets/${ticketId}/kb-draft`, null, options);
-      setDraft({ title: data.title, content: data.content });
-      setSaved(data.already_saved);
-      if (data.already_saved) onSaved?.(ticketId);
-    });
-  }
-
-  function save(event) {
-    event.preventDefault();
-    run(async () => {
-      await api.post(`/zendesk/tickets/${ticketId}/kb`, draft, options);
-      setSaved(true);
-      onSaved?.(ticketId);
-    });
-  }
-
-  return (
-    <div style={{ marginTop: 20, display: "grid", gap: 12 }}>
-      <h3 style={T.sectionTitle}>Save to Knowledge Base</h3>
-      {error && <p role="alert">{error}</p>}
-      {saved && (
-        <p role="status">Ticket #{ticketId} is in the Knowledge Base. Manage it on the Knowledge Base page.</p>
-      )}
-      {!draft && (
-        <button type="button" style={T.btnSecondary} onClick={prepare} disabled={busy}>
-          {busy ? "Preparing…" : "Prepare entry"}
-        </button>
-      )}
-      {draft && !saved && (
-        <form onSubmit={save} style={{ display: "grid", gap: 12 }}>
-          <p style={T.sectionSub}>
-            Includes the customer’s question and public replies only. Internal notes are left out
-            and email addresses are masked. Review and remove anything personal before saving:
-            the bot can quote this to anyone.
-          </p>
-          <label style={T.label}>Title
-            <input style={T.input} value={draft.title} maxLength={150} required disabled={busy}
-              onChange={(e) => setDraft((d) => ({ ...d, title: e.target.value }))} />
-          </label>
-          <label style={T.label}>Content
-            <textarea style={T.textarea} rows={12} value={draft.content} maxLength={20000} required
-              disabled={busy} onChange={(e) => setDraft((d) => ({ ...d, content: e.target.value }))} />
-          </label>
-          <button type="submit" style={T.btnPrimary}
-            disabled={busy || !draft.title.trim() || !draft.content.trim()}>
-            {busy ? "Saving…" : "Save to Knowledge Base"}
-          </button>
-        </form>
-      )}
-    </div>
+    <span>
+      <button type="button" style={textLink} disabled={busy} onClick={() => decide(!marked)}
+        data-testid={marked ? "restore-spam-link" : "mark-spam-link"}>
+        {busy ? "Saving…" : marked ? "Restore" : "Mark as spam"}
+      </button>
+      {error && <span role="alert" style={{ ...T.hint, marginLeft: 8 }}>{error}</span>}
+    </span>
   );
 }
 
@@ -730,18 +660,11 @@ function ZendeskTickets({ instanceId, canPostNotes }) {
               {ticket.status ? ticket.status.charAt(0).toUpperCase() + ticket.status.slice(1) : "Unknown"}
             </Pill>
           </div>
-          {/* The conversation first, then the AI summary and solution, then spam review and linked entries. */}
+          {/* The conversation, the AI summary, then the Add Solution to KB and spam links (spec 037). */}
           <ZendeskTicketHistory key={ticket.id} instanceId={instanceId} ticket={ticket}
             canPostNotes={canPostNotes}
             onSummaryPosted={(id, state) => setReviewStates((current) => ({ ...current, [id]: state }))}
-            onSavedToKb={markSavedToKb} />
-          <SpamReview key={`spam-${ticket.id}`} instanceId={instanceId} ticketId={ticket.id}
-            spam={spamStates[ticket.id]} onChange={updateSpam} />
-          <LinkedKbEntries key={`links-${ticket.id}`} instanceId={instanceId} ticketId={ticket.id} />
-          {SOLVED_STATUSES.includes(ticket.status) && (
-            <SaveToKnowledgeBase key={ticket.id} instanceId={instanceId} ticketId={ticket.id}
-              onSaved={markSavedToKb} />
-          )}
+            onSavedToKb={markSavedToKb} spam={spamStates[ticket.id]} onSpamChange={updateSpam} />
           <form onSubmit={postNote} style={{ display: "grid", gap: 12 }}>
             <button type="button" style={T.btnPrimary} onClick={draftNote} disabled={busy}>
               Suggest solution or follow-up questions
