@@ -37,6 +37,7 @@ TASK_LABELS = {
     "zendesk_spam_check": "Zendesk spam check",
     "zendesk_summary": "Zendesk ticket summary",
     "zendesk_draft": "Zendesk suggested reply",
+    "zendesk_reply": "Zendesk customer reply",
     "ticket_agent": "ZD agent ticket analysis",
     "discord_draft": "Discord draft reply",
     "gridscan_lookup": "GridScan agent lookup",
@@ -46,7 +47,7 @@ GRIDSCAN_TASKS = ("gridscan_lookup",)
 GRIDSCAN_KEY_FIELD = "gridscan_api_key"
 GRIDSCAN_LABEL_FIELD = "gridscan_api_key_label"
 DISCORD_TASKS = ("discord_reply", "discord_draft")
-ZENDESK_TASKS = ("zendesk_spam_check", "zendesk_summary", "zendesk_draft", "ticket_agent")
+ZENDESK_TASKS = ("zendesk_spam_check", "zendesk_summary", "zendesk_draft", "zendesk_reply", "ticket_agent")
 # Zendesk Settings' own key (bot config): used for all Zendesk work, the ZD agent included.
 ZENDESK_KEY_FIELD = "zendesk_api_key"
 ZENDESK_LABEL_FIELD = "zendesk_api_key_label"
@@ -59,7 +60,8 @@ SOURCE_LABELS = {"server": "Server key", "workspace": "Workspace key", "discord"
 # Rows logged before tasks were recorded: work it out from the platform and session id.
 _PLATFORM_TASKS = {"discord": "discord_reply", "web": "web_chat", "api": "api_chat"}
 _SESSION_TASKS = (("ticket-agent-", "ticket_agent"), ("zendesk-spam-", "zendesk_spam_check"),
-                  ("zendesk-summary-", "zendesk_summary"), ("zendesk-", "zendesk_draft"))
+                  ("zendesk-summary-", "zendesk_summary"), ("zendesk-reply-", "zendesk_reply"),
+                  ("zendesk-", "zendesk_draft"))
 
 SERVER_KEY_LABEL_ENV = "ANTHROPIC_API_KEY_LABEL"
 
@@ -163,7 +165,7 @@ def work_label(row: Dict[str, Any]) -> str:
     task = task_of(row)
     label = TASK_LABELS.get(task or "", (row.get("platform") or "Claude call").capitalize())
     ref = row.get("ref")
-    if ref and task in ("zendesk_summary", "zendesk_draft", "ticket_agent"):
+    if ref and task in ("zendesk_summary", "zendesk_draft", "zendesk_reply", "ticket_agent"):
         return f"{label}, ticket #{ref}"
     if ref and task == "zendesk_spam_check":
         return f"{label} ({ref} tickets)"

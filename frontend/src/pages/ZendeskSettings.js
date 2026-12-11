@@ -3,7 +3,7 @@ import { useSearchParams } from "react-router-dom";
 import { useAuth } from "@/context/AuthContext";
 import api from "@/utils/api";
 import { toast } from "sonner";
-import { Activity, Bot, FileText, Headphones, ListChecks, Plug, PenLine, UserRound } from "lucide-react";
+import { Activity, Bot, FileText, Headphones, ListChecks, Plug, PenLine, Signature, UserRound } from "lucide-react";
 import { colors, fonts, T, onFocus, onBlur } from "@/theme";
 import ZdAgentStatus from "@/components/ZdAgentStatus";
 import IntegrationKeySettings from "@/components/IntegrationKeySettings";
@@ -97,6 +97,7 @@ export default function ZendeskSettings() {
   const [summaryInstructions, setSummaryInstructions] = useState("");
   const [persona, setPersona] = useState("");
   const [customInstructions, setCustomInstructions] = useState("");
+  const [replySignoff, setReplySignoff] = useState("");
   const [loaded, setLoaded] = useState(false);
   const [saving, setSaving] = useState(false);
 
@@ -113,6 +114,7 @@ export default function ZendeskSettings() {
       // Until saved here, Zendesk uses the chat bot's persona and instructions (Discord Settings).
       setPersona(data?.zendesk_persona ?? data?.persona ?? "");
       setCustomInstructions(data?.zendesk_custom_instructions ?? data?.custom_instructions ?? "");
+      setReplySignoff(data?.zendesk_reply_signoff || "");
       setLoaded(true);
     }).catch(() => toast.error("Couldn’t load the Zendesk ticket settings"));
     return () => controller.abort();
@@ -122,7 +124,7 @@ export default function ZendeskSettings() {
     setSaving(true);
     try {
       await api.put("/admin/bot-config", { zendesk_summary_instructions: summaryInstructions, zendesk_persona: persona,
-        zendesk_custom_instructions: customInstructions });
+        zendesk_custom_instructions: customInstructions, zendesk_reply_signoff: replySignoff });
       toast.success("Zendesk settings saved");
     } catch (requestError) {
       const detail = requestError.response?.data?.detail;
@@ -177,6 +179,11 @@ export default function ZendeskSettings() {
                   placeholder="Never promise a date for redemption fixes. Always ask for the full destination address..."
                   data-testid="zendesk-custom-instructions-input" onFocus={onFocus} onBlur={onBlur} />
                 <p style={noteStyle}>Apply to suggested replies and solutions, not to ticket summaries (those follow the Summary Instructions). Starts as the Discord custom instructions until you save them here.</p>
+              </Row>
+              <Row icon={Signature} title="Reply sign-off" desc="The team name under “Best Regards,” in suggested replies to customers." testId="zendesk-reply-signoff">
+                <input style={T.input} value={replySignoff} maxLength={200} onChange={(e) => setReplySignoff(e.target.value)}
+                  placeholder="NIGHT Support (Redeem)" data-testid="zendesk-reply-signoff-input" onFocus={onFocus} onBlur={onBlur} />
+                <p style={noteStyle}>Added on its own line after “Best Regards,”. Leave blank to end with “Best Regards,” only.</p>
               </Row>
               <Row icon={FileText} title="Summary instructions" desc="Format and rules for AI ticket summaries on the Zendesk Drafts page." testId="zendesk-summary-instructions">
                 <textarea style={textareaStyle} value={summaryInstructions} onChange={(e) => setSummaryInstructions(e.target.value)}
