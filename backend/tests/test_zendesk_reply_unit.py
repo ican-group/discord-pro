@@ -118,3 +118,29 @@ def test_reply_usage_has_its_own_key_activity_label():
     assert key_usage.TASK_LABELS["zendesk_reply"] == "Zendesk customer reply"
     assert key_usage.work_label({"task": "zendesk_reply", "ref": "42"}) == "Zendesk customer reply, ticket #42"
     assert key_usage.task_of({"session_id": "zendesk-reply-abc", "platform": "zendesk"}) == "zendesk_reply"
+
+
+# Spec 039: Post internal note under the suggested reply.
+def test_reply_is_posted_as_an_internal_note_under_its_own_header(monkeypatch):
+    sent = []
+
+    async def request(instance_id, ticket_id, note=None):
+        sent.append(note)
+        return {"id": ticket_id}
+    monkeypatch.setattr(server, "_zendesk_ticket_request", request)
+    out = asyncio.run(server.zendesk_post_note(
+        42, server.ZendeskNote(body="Hello,\n\nDo <this>.\n\nBest Regards,", reply=True), instance_id="inst"))
+    assert out == {"posted": True}
+    assert sent[0].startswith("<p><strong>★ BridgeBot AI suggested reply to customer</strong></p>")
+    assert "Do &lt;this&gt;." in sent[0]  # escaped
+    asyncio.run(server.zendesk_post_note(42, server.ZendeskNote(body="Plain note"), instance_id="inst"))
+    assert sent[1].startswith("<p><strong>★ BridgeBot AI-generated response</strong></p>")
+
+
+def test_a_posted_reply_marks_the_ticket_note_posted():
+    ticket = {"status": "open", "requester_id": 7}
+    customer = {"public": True, "author_id": 7, "body": "Help"}
+    note = {"public": False, "author_id": 9, "body": "★ BridgeBot AI suggested reply to customer  Hello, Do this."}
+    assert server._zendesk_review_state(ticket, [customer, note]) == "note_posted"
+    assert server._zendesk_review_state(ticket, [customer, note, customer]) == "needs_summary"
+    assert not server._zendesk_is_summary_note(note["body"])

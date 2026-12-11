@@ -30,18 +30,21 @@ const textLink = {
 };
 
 // Spec 038: a reply to the customer, built on the AI summary; the agent edits it and copies it into Zendesk.
-function SuggestedReply({ instanceId, ticketId, summary, summaryReady }) {
+function SuggestedReply({ instanceId, ticketId, summary, summaryReady, canPostNotes, onPosted }) {
   const [reply, setReply] = useState("");
   const [evidence, setEvidence] = useState(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [copied, setCopied] = useState(false);
+  const [posting, setPosting] = useState(false);
+  const [posted, setPosted] = useState(false);
   const box = useRef(null);
 
   async function suggest() {
     setBusy(true);
     setError("");
     setCopied(false);
+    setPosted(false);
     try {
       const { data } = await api.post(`/zendesk/tickets/${ticketId}/reply`, { summary }, {
         headers: { "X-Instance-ID": instanceId },
@@ -53,6 +56,24 @@ function SuggestedReply({ instanceId, ticketId, summary, summaryReady }) {
       setError(typeof detail === "string" ? detail : "Couldn’t write a suggested reply. Try again.");
     } finally {
       setBusy(false);
+    }
+  }
+
+  // Spec 039: saved on the ticket as an internal note for the agent; the customer doesn't see it.
+  async function postNote() {
+    setPosting(true);
+    setError("");
+    try {
+      await api.post(`/zendesk/tickets/${ticketId}/notes`, { body: reply, reply: true }, {
+        headers: { "X-Instance-ID": instanceId },
+      });
+      setPosted(true);
+      onPosted?.();
+    } catch (requestError) {
+      const detail = requestError.response?.data?.detail;
+      setError(typeof detail === "string" ? detail : "Couldn’t confirm the note was posted. Check Zendesk before retrying.");
+    } finally {
+      setPosting(false);
     }
   }
 
@@ -87,13 +108,20 @@ function SuggestedReply({ instanceId, ticketId, summary, summaryReady }) {
         <>
           <label style={T.label}>Reply
             <textarea ref={box} style={T.textarea} rows={16} value={reply} disabled={busy} data-testid="suggested-reply"
-              onChange={(event) => { setReply(event.target.value); setCopied(false); }} />
+              onChange={(event) => { setReply(event.target.value); setCopied(false); setPosted(false); }} />
           </label>
-          <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
             <button type="button" style={T.btnSecondary} onClick={copy} disabled={busy || !reply.trim()}
               data-testid="copy-reply-btn">Copy</button>
+            <button type="button" style={T.btnSecondary} onClick={postNote}
+              disabled={busy || posting || posted || !canPostNotes || !reply.trim()} data-testid="post-reply-note-btn">
+              {posted ? "Posted" : posting ? "Posting…" : "Post internal note"}
+            </button>
             {copied && <span role="status" style={T.hint}>Copied</span>}
           </div>
+          {posted && <p role="status" style={{ ...T.hint, marginTop: 0 }}>Posted to ticket #{ticketId} as an internal note
+            headed “BridgeBot AI suggested reply to customer”. The customer doesn’t see it.</p>}
+          {!canPostNotes && <p style={{ ...T.hint, marginTop: 0 }}>Reconnect Zendesk to grant ticket write access.</p>}
         </>
       )}
       {evidence && (
@@ -190,6 +218,16 @@ function ZendeskTicketHistory({ instanceId, ticket, canPostNotes, onSummaryPoste
     }
   }
 
+  async function refreshAfterNote() {
+    onSummaryPosted(ticket.id, solved ? "solved" : "note_posted");
+    try {
+      const { data } = await api.get(`/zendesk/tickets/${ticket.id}/history`, { headers: { "X-Instance-ID": instanceId } });
+      setHistory(data.comments);
+    } catch {
+      // Posting succeeded. Keep the conversation visible if refreshing it fails.
+    }
+  }
+
   async function saveSolution() {
     setSavingSolution(true);
     setSolutionMessage("");
@@ -250,6 +288,10 @@ function ZendeskTicketHistory({ instanceId, ticket, canPostNotes, onSummaryPoste
         </section>
       )}
       {history !== null && (
+        <SuggestedReply instanceId={instanceId} ticketId={ticket.id} summary={summary?.summary || ""}
+          summaryReady={Boolean(summary || summaryError)} canPostNotes={canPostNotes} onPosted={refreshAfterNote} />
+      )}
+      {history !== null && (
         <div style={{ display: "flex", gap: 20, alignItems: "baseline", flexWrap: "wrap", marginBottom: 20 }}>
           {canSaveSolution && (
             <button type="button" style={textLink} onClick={() => { setSolutionMessage(""); setSolutionError(""); setKbOpen(true); }} data-testid="add-solution-to-kb-link">
@@ -260,10 +302,6 @@ function ZendeskTicketHistory({ instanceId, ticket, canPostNotes, onSummaryPoste
         </div>
       )}
       {solutionMessage && <p role="status">{solutionMessage}</p>}
-      {history !== null && (
-        <SuggestedReply instanceId={instanceId} ticketId={ticket.id} summary={summary?.summary || ""}
-          summaryReady={Boolean(summary || summaryError)} />
-      )}
       <Dialog open={kbOpen} onOpenChange={(open) => { if (!savingSolution) setKbOpen(open); }}>
         <DialogContent className="max-w-2xl max-h-[85vh] overflow-y-auto" data-testid="add-solution-dialog"
           style={{ backgroundColor: colors.bg.surface, borderColor: colors.border.default, color: colors.text.primary }}>
@@ -725,8 +763,8 @@ function ZendeskTickets({ instanceId, canPostNotes }) {
               {ticket.status ? ticket.status.charAt(0).toUpperCase() + ticket.status.slice(1) : "Unknown"}
             </Pill>
           </div>
-          {/* The conversation, the AI summary, the Add Solution to KB and spam links (spec 037), then the
-              suggested reply to the customer (spec 038). */}
+          {/* The conversation, the AI summary, the suggested reply to the customer (specs 038, 039), then the
+              Add Solution to KB and spam links (spec 037). */}
           <ZendeskTicketHistory key={ticket.id} instanceId={instanceId} ticket={ticket}
             canPostNotes={canPostNotes}
             onSummaryPosted={(id, state) => setReviewStates((current) => ({ ...current, [id]: state }))}
