@@ -4827,6 +4827,7 @@ async def _zendesk_access(instance_id: str) -> tuple[dict, str]:
 class ZendeskNote(BaseModel):
     body: str
     summary: bool = False
+    reply: bool = False  # spec 039: a suggested customer reply, posted under its own header
     requester_comment_id: int | None = None
 
 
@@ -5115,6 +5116,8 @@ def _zendesk_requester_comment(ticket: dict, history: list[dict]) -> int | None:
 
 
 _ZENDESK_RESPONSE_HEADER = "★ BridgeBot AI-generated response"
+# Spec 039: a suggested customer reply (spec 038) posted as an internal note.
+ZENDESK_REPLY_HEADER = "★ BridgeBot AI suggested reply to customer"
 
 
 def _zendesk_is_summary_note(body: str) -> bool:
@@ -5132,7 +5135,7 @@ def _zendesk_is_summary_note(body: str) -> bool:
 
 def _zendesk_is_response_note(body: str) -> bool:
     # Internal notes posted from the ticket panel ("Post internal note"); summaries are checked first.
-    return " ".join(body.split()).startswith(_ZENDESK_RESPONSE_HEADER)
+    return " ".join(body.split()).startswith((_ZENDESK_RESPONSE_HEADER, ZENDESK_REPLY_HEADER))
 
 
 def _zendesk_review_state(ticket: dict, history: list[dict]) -> str:
@@ -5842,7 +5845,8 @@ async def zendesk_post_note(
         if body.requester_comment_id != _zendesk_requester_comment(ticket, history):
             raise HTTPException(409, "The requester replied after this summary was generated. Reopen the ticket to refresh it")
     escaped_note = "<br>".join(escape(line) for line in note.splitlines())
-    header = ZENDESK_SUMMARY_HEADER if body.summary else "★ BridgeBot AI-generated response"
+    header = ZENDESK_SUMMARY_HEADER if body.summary else ZENDESK_REPLY_HEADER if body.reply \
+        else _ZENDESK_RESPONSE_HEADER
     html_note = (
         f"<p><strong>{header}</strong></p>"
         f"<p>{escaped_note}</p>"
