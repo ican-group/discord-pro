@@ -29,6 +29,94 @@ const textLink = {
   textUnderlineOffset: 3, fontFamily: fonts.body, fontSize: "13px", color: colors.brand.light,
 };
 
+// Spec 038: a reply to the customer, built on the AI summary; the agent edits it and copies it into Zendesk.
+function SuggestedReply({ instanceId, ticketId, summary, summaryReady }) {
+  const [reply, setReply] = useState("");
+  const [evidence, setEvidence] = useState(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [copied, setCopied] = useState(false);
+  const box = useRef(null);
+
+  async function suggest() {
+    setBusy(true);
+    setError("");
+    setCopied(false);
+    try {
+      const { data } = await api.post(`/zendesk/tickets/${ticketId}/reply`, { summary }, {
+        headers: { "X-Instance-ID": instanceId },
+      });
+      setReply(data.reply);
+      setEvidence(data.evidence || null);
+    } catch (requestError) {
+      const detail = requestError.response?.data?.detail;
+      setError(typeof detail === "string" ? detail : "Couldn’t write a suggested reply. Try again.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function copy() {
+    setError("");
+    try {
+      await navigator.clipboard.writeText(reply);
+    } catch {
+      // No clipboard permission (e.g. plain http): select the text and copy it the old way.
+      box.current?.select();
+      if (!document.execCommand?.("copy")) {
+        setError("Couldn’t copy automatically. The reply is selected: press Ctrl+C to copy it.");
+        return;
+      }
+    }
+    setCopied(true);
+  }
+
+  return (
+    <section aria-label="Suggested reply to customer" style={{ ...T.card, display: "grid", gap: 12, marginBottom: 20 }}>
+      <h4 style={T.sectionTitle}>Suggested reply to customer</h4>
+      <p style={{ ...T.sectionSub, margin: 0 }}>Written from the AI summary and the ticket. Check it, fill in anything in
+        [square brackets], then copy it into your Zendesk reply.</p>
+      <div>
+        <button type="button" style={T.btnPrimary} onClick={suggest} disabled={busy || !summaryReady}
+          data-testid="suggest-reply-btn">
+          {busy ? "Writing reply…" : !summaryReady ? "Waiting for the AI summary…" : reply ? "Suggest again" : "Suggest reply"}
+        </button>
+      </div>
+      {error && <p role="alert">{error}</p>}
+      {reply && (
+        <>
+          <label style={T.label}>Reply
+            <textarea ref={box} style={T.textarea} rows={16} value={reply} disabled={busy} data-testid="suggested-reply"
+              onChange={(event) => { setReply(event.target.value); setCopied(false); }} />
+          </label>
+          <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
+            <button type="button" style={T.btnSecondary} onClick={copy} disabled={busy || !reply.trim()}
+              data-testid="copy-reply-btn">Copy</button>
+            {copied && <span role="status" style={T.hint}>Copied</span>}
+          </div>
+        </>
+      )}
+      {evidence && (
+        <div style={{ ...T.hint, marginTop: 0 }} aria-label="Sources considered">
+          <p>Sources considered (searched in this order):</p>
+          {SOURCE_GROUPS.map(([group, label]) => (
+            <p key={group}>
+              {label}: {!evidence[group]?.length ? "none found" : evidence[group].map((entry) =>
+                `${entry.title || "Untitled"}${entry.linked ? " (linked)" : ""}`).join("; ")}
+            </p>
+          ))}
+          {evidence.linked_not_sent?.length > 0 && (
+            <p>
+              Linked but not relevant to this request, so not sent: {evidence.linked_not_sent.map((entry) =>
+                entry.title || "Untitled").join("; ")}. They stay linked to the ticket.
+            </p>
+          )}
+        </div>
+      )}
+    </section>
+  );
+}
+
 function ZendeskTicketHistory({ instanceId, ticket, canPostNotes, onSummaryPosted, onSavedToKb, spam, onSpamChange }) {
   const [history, setHistory] = useState(null);
   const [summary, setSummary] = useState(null);
@@ -172,6 +260,10 @@ function ZendeskTicketHistory({ instanceId, ticket, canPostNotes, onSummaryPoste
         </div>
       )}
       {solutionMessage && <p role="status">{solutionMessage}</p>}
+      {history !== null && (
+        <SuggestedReply instanceId={instanceId} ticketId={ticket.id} summary={summary?.summary || ""}
+          summaryReady={Boolean(summary || summaryError)} />
+      )}
       <Dialog open={kbOpen} onOpenChange={(open) => { if (!savingSolution) setKbOpen(open); }}>
         <DialogContent className="max-w-2xl max-h-[85vh] overflow-y-auto" data-testid="add-solution-dialog"
           style={{ backgroundColor: colors.bg.surface, borderColor: colors.border.default, color: colors.text.primary }}>
@@ -421,11 +513,8 @@ function ZendeskTickets({ instanceId, canPostNotes }) {
   const [spamStates, setSpamStates] = useState({});
   const [ticketId, setTicketId] = useState("");
   const [ticket, setTicket] = useState(null);
-  const [note, setNote] = useState("");
-  const [evidence, setEvidence] = useState(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const [notice, setNotice] = useState("");
   const options = { headers: { "X-Instance-ID": instanceId } };
   const listNoun = LIST_MODES.find(({ mode }) => mode === listMode).noun;
 
@@ -519,7 +608,6 @@ function ZendeskTickets({ instanceId, canPostNotes }) {
   async function run(action) {
     setBusy(true);
     setError("");
-    setNotice("");
     try {
       await action();
     } catch (requestError) {
@@ -533,8 +621,6 @@ function ZendeskTickets({ instanceId, canPostNotes }) {
   function loadTicket(id) {
     setTicketId(String(id));
     setTicket(null);
-    setNote("");
-    setEvidence(null);
     run(async () => {
       const { data } = await api.get(`/zendesk/tickets/${id}`, options);
       setTicket(data);
@@ -545,26 +631,6 @@ function ZendeskTickets({ instanceId, canPostNotes }) {
           if (value) setSpamStates((current) => ({ ...current, [data.id]: current[data.id] || value }));
         }).catch(() => {});
       }
-    });
-  }
-
-  function draftNote() {
-    run(async () => {
-      const { data } = await api.post(`/zendesk/tickets/${ticket.id}/draft`, null, options);
-      setNote(data.draft);
-      setEvidence(data.evidence || null);
-    });
-  }
-
-  function postNote(event) {
-    event.preventDefault();
-    run(async () => {
-      await api.post(`/zendesk/tickets/${ticket.id}/notes`, { body: note }, options);
-      setNote("");
-      if (!["solved", "closed"].includes(ticket.status)) {
-        setReviewStates((current) => ({ ...current, [ticket.id]: "note_posted" }));
-      }
-      setNotice(`Internal note posted to ticket #${ticket.id}.`);
     });
   }
 
@@ -649,7 +715,6 @@ function ZendeskTickets({ instanceId, canPostNotes }) {
       <section aria-label="Selected Zendesk ticket" style={{ ...S.card, padding: "22px", minWidth: 0 }}>
         {!ticket && !busy && !error && <p style={T.sectionSub}>Select a ticket to view its conversation.</p>}
       {error && <p role="alert">{error}</p>}
-      {notice && <p role="status">{notice}</p>}
       {ticket && (
         <div style={{ marginTop: 20 }}>
           <div style={{ display: "flex", alignItems: "flex-start", gap: "12px", flexWrap: "wrap" }}>
@@ -660,42 +725,12 @@ function ZendeskTickets({ instanceId, canPostNotes }) {
               {ticket.status ? ticket.status.charAt(0).toUpperCase() + ticket.status.slice(1) : "Unknown"}
             </Pill>
           </div>
-          {/* The conversation, the AI summary, then the Add Solution to KB and spam links (spec 037). */}
+          {/* The conversation, the AI summary, the Add Solution to KB and spam links (spec 037), then the
+              suggested reply to the customer (spec 038). */}
           <ZendeskTicketHistory key={ticket.id} instanceId={instanceId} ticket={ticket}
             canPostNotes={canPostNotes}
             onSummaryPosted={(id, state) => setReviewStates((current) => ({ ...current, [id]: state }))}
             onSavedToKb={markSavedToKb} spam={spamStates[ticket.id]} onSpamChange={updateSpam} />
-          <form onSubmit={postNote} style={{ display: "grid", gap: 12 }}>
-            <button type="button" style={T.btnPrimary} onClick={draftNote} disabled={busy}>
-              Suggest solution or follow-up questions
-            </button>
-            {evidence && (
-              <div style={T.sectionSub} aria-label="Sources considered">
-                <p>Sources considered (searched in this order; the draft cites the ones it used):</p>
-                {SOURCE_GROUPS.map(([group, label]) => (
-                  <p key={group}>
-                    {label}: {!evidence[group]?.length ? "none found" : evidence[group].map((entry) =>
-                      `${entry.title || "Untitled"}${entry.linked ? " (linked)" : ""}`).join("; ")}
-                  </p>
-                ))}
-                {evidence.linked_not_sent?.length > 0 && (
-                  <p>
-                    Linked but not relevant to this request, so not sent: {evidence.linked_not_sent.map((entry) =>
-                      entry.title || "Untitled").join("; ")}. They stay linked to the ticket.
-                  </p>
-                )}
-              </div>
-            )}
-            <label style={T.label}>Internal note
-              <textarea style={T.textarea} rows={7} value={note}
-                onChange={(e) => setNote(e.target.value)} disabled={busy} required />
-            </label>
-            {!canPostNotes && <p style={T.sectionSub}>Reconnect Zendesk to grant ticket write access.</p>}
-            <button type="submit" style={T.btnPrimary}
-              disabled={busy || !canPostNotes || !note.trim()}>
-              Post internal note to ticket #{ticket.id}
-            </button>
-          </form>
         </div>
       )}
       </section>
