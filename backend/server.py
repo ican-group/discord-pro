@@ -1085,6 +1085,8 @@ _KB_TICKET_SOLUTION_SQL = (
 # Suggested-reply evidence groups, highest priority first.
 KB_DRAFT_GROUPS = ("knowledge", "ticket_solutions", "urls", "documents")
 _ZENDESK_SOLUTION_SEPARATOR = "\n\nReviewed solution:\n"
+# Spec 040: an agent-edited suggested reply, saved between the summary and any reviewed solution.
+_ZENDESK_REPLY_SEPARATOR = "\n\nSuggested reply to customer:\n"
 # A saved solution's issue text: the reviewed AI summary (spec 028) or, for entries saved without
 # one, the ticket description. Each with the length sent alongside the reviewed solution.
 _ZENDESK_SOLUTION_ISSUE_PREFIXES = (("Ticket summary:\n", 2000), ("Ticket description:\n", 1000))
@@ -1194,7 +1196,10 @@ def _kb_group_context(ranked: list[dict], group: str) -> tuple[str, list[dict]]:
         kind = _kb_kind(r)
         title = r.get("title") or "Untitled"
         part = f" — part {r['part']} of {r['parts']}" if (r.get("parts") or 1) > 1 else ""
-        if kind == "ticket_solution":
+        if kind == "ticket_solution" and "zendesk-suggested-reply" in (r.get("tags") or []) \
+                and "zendesk-reviewed-solution" not in (r.get("tags") or []):
+            text = f"[Agent-approved reply from Zendesk ticket #{_kb_solution_ticket(r)}: {title}{part}]"
+        elif kind == "ticket_solution":
             text = f"[Saved solution from Zendesk ticket #{_kb_solution_ticket(r)}: {title}{part}]"
         elif kind == "url":
             text = f"[Web page {r.get('url') or ''}: {title}{part}]"
@@ -1278,6 +1283,8 @@ async def _zendesk_draft_evidence(query: str, instance_id: str, ticket_id: int) 
         except Exception as e:
             logger.error(f"zendesk draft search failed group={group}: {e}")
             ranked = []
+        # Spec 040: a ticket's own saved entry isn't evidence for its own reply.
+        ranked = [r for r in ranked if _kb_solution_ticket(r) != ticket_id]
         if group == "ticket_solutions":
             try:
                 ranked = await _zendesk_pair_solution_evidence(instance_id, ranked)
@@ -4846,6 +4853,12 @@ class ZendeskSolution(BaseModel):
     summary: str = ""
 
 
+class ZendeskKbEntry(BaseModel):
+    # Spec 040: left out keeps what's saved.
+    summary: str | None = Field(None, max_length=20000)
+    reply: str | None = Field(None, max_length=30000)
+
+
 async def _zendesk_request(
     instance_id: str, path: str, *, params: dict | None = None, note: str | None = None,
 ) -> dict:
@@ -5358,6 +5371,66 @@ async def zendesk_spam_tickets(instance_id: str = Depends(get_instance_access)):
     } for doc in docs]}
 
 
+async def _zendesk_save_ticket_entry(
+    instance_id: str, ticket_id: int, ticket: dict, *,
+    summary: str | None = None, reply: str | None = None, solution: str | None = None,
+) -> str:
+    """Update the ticket's one Knowledge Base entry (spec 040). A part given as None keeps what's
+    saved; a blank summary falls back to the ticket description."""
+    # One Knowledge Base entry per ticket: reuse the one "Save to Knowledge Base" created, if any,
+    # so the save paths update the same entry instead of adding duplicates.
+    kb_url = await _zendesk_kb_url(instance_id, ticket_id)
+    linked = await _zendesk_kb_existing(instance_id, kb_url)
+    source_id = linked["id"] if linked else str(uuid.uuid5(uuid.NAMESPACE_URL, json.dumps([
+        instance_id, urlparse(kb_url).hostname.removesuffix(".zendesk.com"), ticket_id,
+    ])))
+    now = datetime.now(timezone.utc).isoformat()
+    existing = await _pg_fetch_source(source_id, instance_id)
+    saved_summary, saved_reply, saved_solution = _zendesk_entry_parts((existing or {}).get("content") or "")
+    summary = saved_summary if summary is None else summary.strip()
+    reply = saved_reply if reply is None else reply.strip()
+    solution = saved_solution if solution is None else solution.strip()
+
+    def clean(text: str) -> str:  # entry text can't fake the part headings
+        for separator in (_ZENDESK_SOLUTION_SEPARATOR, _ZENDESK_REPLY_SEPARATOR):
+            text = text.replace(separator, "\n\n" + separator.strip().replace("\n", " ") + " ")
+        return text
+
+    # The reviewed summary describes the issue; without one, the ticket description does.
+    content = clean(f"Ticket summary:\n{summary}" if summary
+                    else f"Ticket description:\n{(ticket.get('description') or '').strip()}")
+    if reply:
+        content += _ZENDESK_REPLY_SEPARATOR + clean(reply)
+    if solution:
+        content += _ZENDESK_SOLUTION_SEPARATOR + clean(solution)
+    tags = ["zendesk", f"zendesk-ticket-{ticket_id}"]
+    if solution:
+        tags.append("zendesk-reviewed-solution")
+    if reply:
+        tags.append("zendesk-suggested-reply")
+    doc = {
+        "id": source_id, "instance_id": instance_id, "type": "faq",
+        "title": _EMAIL_RE.sub("[email]", (ticket.get("subject") or "").strip())[:150]
+                 or f"Zendesk ticket #{ticket_id} solution",
+        "content": _EMAIL_RE.sub("[email]", content),
+        "tags": tags, "priority": 0,
+        "url": kb_url, "canonical_url": kb_url,
+        "is_active": existing["is_active"] if existing else True,
+        "created_at": existing["created_at"] if existing else now,
+        "updated_at": now,
+    }
+    await upsert_knowledge_source_to_paradedb(doc)
+    return source_id
+
+
+def _zendesk_entry_parts(content: str) -> tuple[str, str, str]:
+    """A saved ticket entry's summary (blank if it holds the description), reply and solution."""
+    issue, _, solution = content.partition(_ZENDESK_SOLUTION_SEPARATOR)
+    issue, _, reply = issue.partition(_ZENDESK_REPLY_SEPARATOR)
+    summary = issue.removeprefix("Ticket summary:\n") if issue.startswith("Ticket summary:\n") else ""
+    return summary.strip(), reply.strip(), solution.strip()
+
+
 @api_router.post("/zendesk/tickets/{ticket_id}/knowledge-source")
 async def zendesk_add_solution_to_kb(
     ticket_id: int, body: ZendeskSolution, instance_id: str = Depends(get_instance_access),
@@ -5371,32 +5444,22 @@ async def zendesk_add_solution_to_kb(
     summary = body.summary.strip()
     if len(summary) > 20000:
         raise HTTPException(422, "Keep the ticket summary under 20,000 characters")
-    # One Knowledge Base entry per ticket: reuse the one "Save to Knowledge Base" created, if any,
-    # so the two save paths update the same entry instead of adding duplicates.
-    kb_url = await _zendesk_kb_url(instance_id, ticket_id)
-    linked = await _zendesk_kb_existing(instance_id, kb_url)
-    source_id = linked["id"] if linked else str(uuid.uuid5(uuid.NAMESPACE_URL, json.dumps([
-        instance_id, urlparse(kb_url).hostname.removesuffix(".zendesk.com"), ticket_id,
-    ])))
-    now = datetime.now(timezone.utc).isoformat()
-    existing = await _pg_fetch_source(source_id, instance_id)
-    # The reviewed summary describes the issue; without one, the ticket description does.
-    issue = (f"Ticket summary:\n{summary}" if summary
-             else f"Ticket description:\n{(ticket.get('description') or '').strip()}")
-    issue = issue.replace(_ZENDESK_SOLUTION_SEPARATOR, "\n\nReviewed solution: ")
-    doc = {
-        "id": source_id, "instance_id": instance_id, "type": "faq",
-        "title": _EMAIL_RE.sub("[email]", (ticket.get("subject") or "").strip())[:150]
-                 or f"Zendesk ticket #{ticket_id} solution",
-        "content": _EMAIL_RE.sub("[email]", f"{issue}{_ZENDESK_SOLUTION_SEPARATOR}{solution}"),
-        "tags": ["zendesk", f"zendesk-ticket-{ticket_id}", "zendesk-reviewed-solution"], "priority": 0,
-        "url": kb_url, "canonical_url": kb_url,
-        "is_active": existing["is_active"] if existing else True,
-        "created_at": existing["created_at"] if existing else now,
-        "updated_at": now,
-    }
-    await upsert_knowledge_source_to_paradedb(doc)
-    return {"id": source_id}
+    return {"id": await _zendesk_save_ticket_entry(instance_id, ticket_id, ticket,
+                                                   summary=summary, solution=solution)}
+
+
+@api_router.post("/zendesk/tickets/{ticket_id}/kb-entry")
+async def zendesk_save_kb_entry(
+    ticket_id: int, body: ZendeskKbEntry, instance_id: str = Depends(get_instance_access),
+):
+    """Spec 040: the edited summary and reply, saved when they're used."""
+    if body.summary is None and body.reply is None:
+        raise HTTPException(422, "Send a summary or a reply to save")
+    ticket = await _zendesk_ticket_request(instance_id, ticket_id)
+    if ticket.get("status") not in ZENDESK_SOLUTION_STATUSES:
+        raise HTTPException(409, "Save to the Knowledge Base from New, Open, Pending, Solved or Closed tickets")
+    return {"id": await _zendesk_save_ticket_entry(instance_id, ticket_id, ticket,
+                                                   summary=body.summary, reply=body.reply)}
 
 
 _ZENDESK_RULE_SOURCES = {

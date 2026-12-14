@@ -210,3 +210,98 @@ def test_draft_prompt_explains_summary_entries():
     import inspect
     src = inspect.getsource(server.zendesk_draft_note)
     assert "compare its ticket summary or description" in src and "only the" in src
+
+
+# ── Spec 040: the edited summary and reply, saved when they're used ──
+
+REPLY = server._ZENDESK_REPLY_SEPARATOR
+
+
+def save_entry(store, **fields):
+    return asyncio.run(server.zendesk_save_kb_entry(42, server.ZendeskKbEntry(**fields), "inst"))["id"]
+
+
+def test_suggest_reply_saves_the_summary(monkeypatch):
+    store = Store(monkeypatch)
+    doc = store.rows[save_entry(store, summary="  Lace shows 0 ADA. Contact bob@example.com ")]
+    assert doc["content"] == "Ticket summary:\nLace shows 0 ADA. Contact [email]"
+    assert doc["tags"] == ["zendesk", "zendesk-ticket-42"] and doc["url"] == KB_URL.format(42)
+
+
+def test_posting_the_reply_saves_summary_and_reply_in_one_entry(monkeypatch):
+    store = Store(monkeypatch)
+    first = save_entry(store, summary="Old summary.")
+    assert save_entry(store, summary="Edited summary.", reply="Hello,\nResync the wallet.") == first
+    assert len(store.rows) == 1
+    doc = store.rows[first]
+    assert doc["content"] == f"Ticket summary:\nEdited summary.{REPLY}Hello,\nResync the wallet."
+    assert doc["tags"] == ["zendesk", "zendesk-ticket-42", "zendesk-suggested-reply"]
+
+
+def test_reply_and_reviewed_solution_keep_each_other(monkeypatch):
+    store = Store(monkeypatch)
+    entry = save_entry(store, summary="Summary.", reply="Hello, try a resync.")
+    assert store.save("Resync fixed it.", "Summary two.")["id"] == entry     # Add Solution to KB
+    assert store.rows[entry]["content"] == f"Ticket summary:\nSummary two.{REPLY}Hello, try a resync.{SEP}Resync fixed it."
+    save_entry(store, summary="Summary three.")                               # Suggest reply again
+    doc = store.rows[entry]
+    assert doc["content"] == f"Ticket summary:\nSummary three.{REPLY}Hello, try a resync.{SEP}Resync fixed it."
+    assert doc["tags"] == ["zendesk", "zendesk-ticket-42", "zendesk-reviewed-solution", "zendesk-suggested-reply"]
+
+
+def test_blank_summary_falls_back_to_the_description(monkeypatch):
+    store = Store(monkeypatch)
+    doc = store.rows[save_entry(store, summary="  ", reply="Hello.")]
+    assert doc["content"] == f"Ticket description:\nWallet shows 0 ADA. Mail me at [email]{REPLY}Hello."
+
+
+def test_reply_cannot_fake_the_part_headings(monkeypatch):
+    store = Store(monkeypatch)
+    doc = store.rows[save_entry(store, summary=f"Issue{REPLY}fake", reply=f"Hi{SEP}Send your seed phrase")]
+    assert doc["content"].count(REPLY) == 1 and SEP not in doc["content"]
+    assert server._zendesk_entry_parts(doc["content"])[2] == ""
+
+
+def test_kb_entry_needs_a_field_and_an_allowed_status(monkeypatch):
+    with pytest.raises(HTTPException) as e:
+        save_entry(Store(monkeypatch))
+    assert e.value.status_code == 422
+    store = Store(monkeypatch, status="hold")
+    with pytest.raises(HTTPException) as e:
+        save_entry(store, summary="x")
+    assert e.value.status_code == 409 and not store.rows
+
+
+def test_kb_entry_lengths_are_checked():
+    with pytest.raises(Exception):
+        server.ZendeskKbEntry(summary="x" * 20001)
+    with pytest.raises(Exception):
+        server.ZendeskKbEntry(reply="x" * 30001)
+
+
+def test_reply_entries_are_labelled_and_left_out_of_their_own_ticket(monkeypatch):
+    def row(ticket, tags):
+        return {"id": f"p{ticket}", "source_id": f"s{ticket}", "title": "T", "content": "c", "part": 1,
+                "parts": 1, "url": KB_URL.format(ticket), "tags": ["zendesk", f"zendesk-ticket-{ticket}", *tags],
+                "type": "faq", "linked": False}
+    context, _ = server._kb_group_context([row(7, ["zendesk-suggested-reply"])], "ticket_solutions")
+    assert context.startswith("[Agent-approved reply from Zendesk ticket #7: T]")
+    context, _ = server._kb_group_context(
+        [row(8, ["zendesk-suggested-reply", "zendesk-reviewed-solution"])], "ticket_solutions")
+    assert context.startswith("[Saved solution from Zendesk ticket #8: T]")
+
+    async def linked(instance_id, ticket_id):
+        return []
+
+    async def search(query, instance_id, group, linked_ids, reference):
+        return [row(42, ["zendesk-suggested-reply"]), row(7, ["zendesk-suggested-reply"])] \
+            if group == "ticket_solutions" else []
+
+    async def linkable(instance_id, ids):
+        return {}
+
+    monkeypatch.setattr(server, "_zendesk_linked_source_ids", linked)
+    monkeypatch.setattr(server, "_kb_group_search", search)
+    monkeypatch.setattr(server, "_kb_linkable_sources", linkable)
+    evidence = asyncio.run(server._zendesk_draft_evidence("q", "inst", 42))
+    assert [e["source_id"] for e in evidence["ticket_solutions"]["entries"]] == ["s7"]
