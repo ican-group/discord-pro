@@ -30,7 +30,7 @@ const textLink = {
 };
 
 // Spec 038: a reply to the customer, built on the AI summary; the agent edits it and copies it into Zendesk.
-function SuggestedReply({ instanceId, ticketId, summary, summaryReady, canPostNotes, onPosted }) {
+function SuggestedReply({ instanceId, ticketId, summary, summaryReady, canPostNotes, onPosted, onSaveToKb }) {
   const [reply, setReply] = useState("");
   const [evidence, setEvidence] = useState(null);
   const [busy, setBusy] = useState(false);
@@ -38,13 +38,21 @@ function SuggestedReply({ instanceId, ticketId, summary, summaryReady, canPostNo
   const [copied, setCopied] = useState(false);
   const [posting, setPosting] = useState(false);
   const [posted, setPosted] = useState(false);
+  const [kbStatus, setKbStatus] = useState(null);
   const box = useRef(null);
+
+  // Spec 040: what the agent used is saved to the ticket's Knowledge Base entry.
+  async function saveToKb(fields) {
+    setKbStatus(await onSaveToKb(fields));
+  }
 
   async function suggest() {
     setBusy(true);
     setError("");
     setCopied(false);
     setPosted(false);
+    setKbStatus(null);
+    saveToKb({ summary });
     try {
       const { data } = await api.post(`/zendesk/tickets/${ticketId}/reply`, { summary }, {
         headers: { "X-Instance-ID": instanceId },
@@ -69,6 +77,7 @@ function SuggestedReply({ instanceId, ticketId, summary, summaryReady, canPostNo
       });
       setPosted(true);
       onPosted?.();
+      saveToKb({ summary, reply });
     } catch (requestError) {
       const detail = requestError.response?.data?.detail;
       setError(typeof detail === "string" ? detail : "Couldn’t confirm the note was posted. Check Zendesk before retrying.");
@@ -95,8 +104,8 @@ function SuggestedReply({ instanceId, ticketId, summary, summaryReady, canPostNo
   return (
     <section aria-label="Suggested reply to customer" style={{ ...T.card, display: "grid", gap: 12, marginBottom: 20 }}>
       <h4 style={T.sectionTitle}>Suggested reply to customer</h4>
-      <p style={{ ...T.sectionSub, margin: 0 }}>Written from the AI summary and the ticket. Check it, fill in anything in
-        [square brackets], then copy it into your Zendesk reply.</p>
+      <p style={{ ...T.sectionSub, margin: 0 }}>Written from the AI summary and the ticket. Check and edit it, then copy it
+        into your Zendesk reply. Suggest reply and Post internal note save the summary and reply to the Knowledge Base.</p>
       <div>
         <button type="button" style={T.btnPrimary} onClick={suggest} disabled={busy || !summaryReady}
           data-testid="suggest-reply-btn">
@@ -104,11 +113,12 @@ function SuggestedReply({ instanceId, ticketId, summary, summaryReady, canPostNo
         </button>
       </div>
       {error && <p role="alert">{error}</p>}
+      <KbStatus status={kbStatus} />
       {reply && (
         <>
           <label style={T.label}>Reply
             <textarea ref={box} style={T.textarea} rows={16} value={reply} disabled={busy} data-testid="suggested-reply"
-              onChange={(event) => { setReply(event.target.value); setCopied(false); setPosted(false); }} />
+              onChange={(event) => { setReply(event.target.value); setCopied(false); setPosted(false); setKbStatus(null); }} />
           </label>
           <div style={{ display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
             <button type="button" style={T.btnSecondary} onClick={copy} disabled={busy || !reply.trim()}
@@ -145,6 +155,13 @@ function SuggestedReply({ instanceId, ticketId, summary, summaryReady, canPostNo
   );
 }
 
+function KbStatus({ status }) {
+  if (!status) return null;
+  return status.ok
+    ? <p role="status" style={{ ...T.hint, marginTop: 0 }}>{status.message}</p>
+    : <p role="alert" style={{ marginTop: 0 }}>{status.message}</p>;
+}
+
 function ZendeskTicketHistory({ instanceId, ticket, canPostNotes, onSummaryPosted, onSavedToKb, spam, onSpamChange }) {
   const [history, setHistory] = useState(null);
   const [summary, setSummary] = useState(null);
@@ -159,9 +176,10 @@ function ZendeskTicketHistory({ instanceId, ticket, canPostNotes, onSummaryPoste
   const [solutionError, setSolutionError] = useState("");
   const [kbOpen, setKbOpen] = useState(false);
   const solutionEdited = useRef(false);
-  // The AI summary as it will be saved with the solution (spec 028); agents can edit it first.
+  // The AI summary as the agent edited it (spec 040): posted, used for the reply and saved to the KB.
   const [kbSummary, setKbSummary] = useState("");
   const kbSummaryEdited = useRef(false);
+  const [summaryKbStatus, setSummaryKbStatus] = useState(null);
   const solved = SOLVED_STATUSES.includes(ticket.status);
   const canSaveSolution = SOLUTION_STATUSES.includes(ticket.status);
 
@@ -198,10 +216,11 @@ function ZendeskTicketHistory({ instanceId, ticket, canPostNotes, onSummaryPoste
     const path = `/zendesk/tickets/${ticket.id}`;
     try {
       await api.post(`${path}/notes`, {
-        body: summary.summary, summary: true, requester_comment_id: summary.requester_comment_id,
+        body: kbSummary, summary: true, requester_comment_id: summary.requester_comment_id,
       }, options);
       setPosted(true);
       onSummaryPosted(ticket.id, solved ? "solved" : "summary_posted");
+      saveToKb({ summary: kbSummary }).then(setSummaryKbStatus);
     } catch (error) {
       const detail = error.response?.data?.detail;
       setPostError(typeof detail === "string" ? detail : "Couldn’t confirm the summary was posted. Check Zendesk before retrying.");
@@ -225,6 +244,20 @@ function ZendeskTicketHistory({ instanceId, ticket, canPostNotes, onSummaryPoste
       setHistory(data.comments);
     } catch {
       // Posting succeeded. Keep the conversation visible if refreshing it fails.
+    }
+  }
+
+  // Spec 040: resolves to a status for the caller to show; a failed save doesn't undo anything else.
+  async function saveToKb(fields) {
+    if (!canSaveSolution) return { ok: false, message: "This ticket’s status can’t be saved to the Knowledge Base." };
+    try {
+      await api.post(`/zendesk/tickets/${ticket.id}/kb-entry`, fields, { headers: { "X-Instance-ID": instanceId } });
+      onSavedToKb?.(ticket.id);
+      return { ok: true, message: fields.reply ? "Summary and reply saved to the Knowledge Base."
+        : "Summary saved to the Knowledge Base." };
+    } catch (error) {
+      const detail = error.response?.data?.detail;
+      return { ok: false, message: typeof detail === "string" ? detail : "Couldn’t save to the Knowledge Base." };
     }
   }
 
@@ -274,22 +307,31 @@ function ZendeskTicketHistory({ instanceId, ticket, canPostNotes, onSummaryPoste
           {summary?.partial && <p style={T.sectionSub}>Summary based on the beginning and latest part of this long conversation.</p>}
           {summary && (
             <>
-              <p style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{summary.summary}</p>
+              <textarea aria-label="AI ticket summary" style={{ ...T.textarea, width: "100%" }} rows={10}
+                value={kbSummary} disabled={posting} data-testid="ai-summary-text"
+                onChange={(event) => {
+                  kbSummaryEdited.current = true;
+                  setKbSummary(event.target.value);
+                  setPosted(false);
+                  setSummaryKbStatus(null);
+                }} />
               <button type="button" style={{ ...T.btnPrimary, marginTop: 12 }}
-                disabled={!canPostNotes || posting || posted || !summary.summary.trim()}
+                disabled={!canPostNotes || posting || posted || !kbSummary.trim()}
                 onClick={postSummary}>
                 {posted ? "Summary posted" : posting ? "Posting summary…" : "Post summary as internal note"}
               </button>
               {!canPostNotes && <p style={T.sectionSub}>Reconnect Zendesk to grant ticket write access.</p>}
               {posted && <p role="status">Summary posted as an internal note to ticket #{ticket.id}.</p>}
               {postError && <p role="alert">{postError}</p>}
+              <KbStatus status={summaryKbStatus} />
             </>
           )}
         </section>
       )}
       {history !== null && (
-        <SuggestedReply instanceId={instanceId} ticketId={ticket.id} summary={summary?.summary || ""}
-          summaryReady={Boolean(summary || summaryError)} canPostNotes={canPostNotes} onPosted={refreshAfterNote} />
+        <SuggestedReply key={ticket.id} instanceId={instanceId} ticketId={ticket.id} summary={kbSummary}
+          summaryReady={Boolean(summary || summaryError)} canPostNotes={canPostNotes} onPosted={refreshAfterNote}
+          onSaveToKb={saveToKb} />
       )}
       {history !== null && (
         <div style={{ display: "flex", gap: 20, alignItems: "baseline", flexWrap: "wrap", marginBottom: 20 }}>
