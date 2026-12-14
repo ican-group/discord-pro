@@ -44,9 +44,15 @@ class Store:
         async def upsert(doc, embed=True):
             self.rows[doc["id"]] = dict(doc)
 
+        self.spam = False
+
+        async def marked_spam(instance_id, ticket_id):
+            return self.spam
+
         for name, fn in (("_zendesk_ticket_request", ticket_request), ("_zendesk_kb_url", kb_url),
                          ("_zendesk_kb_existing", existing), ("_pg_fetch_source", fetch),
-                         ("upsert_knowledge_source_to_paradedb", upsert)):
+                         ("upsert_knowledge_source_to_paradedb", upsert),
+                         ("_zendesk_is_marked_spam", marked_spam)):
             monkeypatch.setattr(server, name, fn)
 
     def save(self, solution, summary=None):
@@ -305,3 +311,15 @@ def test_reply_entries_are_labelled_and_left_out_of_their_own_ticket(monkeypatch
     monkeypatch.setattr(server, "_kb_linkable_sources", linkable)
     evidence = asyncio.run(server._zendesk_draft_evidence("q", "inst", 42))
     assert [e["source_id"] for e in evidence["ticket_solutions"]["entries"]] == ["s7"]
+
+
+# ── Spec 041: a ticket marked as spam is never saved to the Knowledge Base ──
+
+def test_spam_tickets_are_not_saved_to_the_kb(monkeypatch):
+    store = Store(monkeypatch)
+    store.spam = True
+    for save in (lambda: save_entry(store, summary="S.", reply="R."), lambda: store.save("Fix.", "S.")):
+        with pytest.raises(HTTPException) as e:
+            save()
+        assert e.value.status_code == 409 and "spam" in e.value.detail
+    assert not store.rows

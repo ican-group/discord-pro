@@ -41,7 +41,7 @@ function SuggestedReply({ instanceId, ticketId, summary, summaryReady, canPostNo
   const [kbStatus, setKbStatus] = useState(null);
   const box = useRef(null);
 
-  // Spec 040: what the agent used is saved to the ticket's Knowledge Base entry.
+  // Spec 041: only posting saves to the ticket's Knowledge Base entry; Suggest reply doesn't.
   async function saveToKb(fields) {
     setKbStatus(await onSaveToKb(fields));
   }
@@ -52,7 +52,6 @@ function SuggestedReply({ instanceId, ticketId, summary, summaryReady, canPostNo
     setCopied(false);
     setPosted(false);
     setKbStatus(null);
-    saveToKb({ summary });
     try {
       const { data } = await api.post(`/zendesk/tickets/${ticketId}/reply`, { summary }, {
         headers: { "X-Instance-ID": instanceId },
@@ -105,7 +104,7 @@ function SuggestedReply({ instanceId, ticketId, summary, summaryReady, canPostNo
     <section aria-label="Suggested reply to customer" style={{ ...T.card, display: "grid", gap: 12, marginBottom: 20 }}>
       <h4 style={T.sectionTitle}>Suggested reply to customer</h4>
       <p style={{ ...T.sectionSub, margin: 0 }}>Written from the AI summary and the ticket. Check and edit it, then copy it
-        into your Zendesk reply. Suggest reply and Post internal note save the summary and reply to the Knowledge Base.</p>
+        into your Zendesk reply. Post internal note also saves the summary and reply to the Knowledge Base.</p>
       <div>
         <button type="button" style={T.btnPrimary} onClick={suggest} disabled={busy || !summaryReady}
           data-testid="suggest-reply-btn">
@@ -182,6 +181,7 @@ function ZendeskTicketHistory({ instanceId, ticket, canPostNotes, onSummaryPoste
   const [summaryKbStatus, setSummaryKbStatus] = useState(null);
   const solved = SOLVED_STATUSES.includes(ticket.status);
   const canSaveSolution = SOLUTION_STATUSES.includes(ticket.status);
+  const markedSpam = spam?.state === "spam";
 
   useEffect(() => {
     const controller = new AbortController();
@@ -249,6 +249,8 @@ function ZendeskTicketHistory({ instanceId, ticket, canPostNotes, onSummaryPoste
 
   // Spec 040: resolves to a status for the caller to show; a failed save doesn't undo anything else.
   async function saveToKb(fields) {
+    // Spec 041: spam is never saved (the server refuses too).
+    if (markedSpam) return { ok: true, message: "Marked as spam, so not saved to the Knowledge Base." };
     if (!canSaveSolution) return { ok: false, message: "This ticket’s status can’t be saved to the Knowledge Base." };
     try {
       await api.post(`/zendesk/tickets/${ticket.id}/kb-entry`, fields, { headers: { "X-Instance-ID": instanceId } });
@@ -335,7 +337,7 @@ function ZendeskTicketHistory({ instanceId, ticket, canPostNotes, onSummaryPoste
       )}
       {history !== null && (
         <div style={{ display: "flex", gap: 20, alignItems: "baseline", flexWrap: "wrap", marginBottom: 20 }}>
-          {canSaveSolution && (
+          {canSaveSolution && !markedSpam && (
             <button type="button" style={textLink} onClick={() => { setSolutionMessage(""); setSolutionError(""); setKbOpen(true); }} data-testid="add-solution-to-kb-link">
               Add Solution to KB
             </button>
