@@ -47,7 +47,8 @@ def agent_url() -> str:
 
 def _headers() -> Dict[str, str]:
     token = (os.environ.get("GRIDSCAN_AGENT_TOKEN") or "").strip()
-    return {"Authorization": f"Bearer {token}"} if token else {}
+    # GridScan Agent checks X-API-Key (its AGENT_API_KEY); Bearer is kept for anything that expects it.
+    return {"Authorization": f"Bearer {token}", "X-API-Key": token} if token else {}
 
 
 def session_id(instance_id: str, conversation: str) -> str:
@@ -101,16 +102,24 @@ def agent_message(text: str, raw: bool, refetch: bool = False) -> str:
 # ─────────────────────────────── HTTP ───────────────────────────────
 
 async def health(base: Optional[str] = None) -> Dict[str, Any]:
-    """``{ok, http_status, duration_ms, tools_loaded, initialized, message}``."""
+    """``{ok, http_status, duration_ms, tools_loaded, kb_tools, initialized, message}``.
+
+    ``tools_loaded`` counts Gridscan API endpoints. A V2 agent that also has the Cardano Knowledge Base
+    reports each API's count under ``apis`` (its top-level ``tools_loaded`` counts both); ``kb_tools`` is
+    the Knowledge Base's count, None for an agent without it."""
     base = base or agent_url()
     t0 = time.monotonic()
-    out: Dict[str, Any] = {"ok": False, "http_status": None, "tools_loaded": None, "initialized": None, "message": ""}
+    out: Dict[str, Any] = {"ok": False, "http_status": None, "tools_loaded": None, "kb_tools": None, "initialized": None,
+                           "message": ""}
     try:
         async with httpx.AsyncClient(timeout=HEALTH_TIMEOUT, follow_redirects=False) as client:
             r = await client.get(f"{base}/api/health", headers=_headers())
         out["http_status"] = r.status_code
         data = r.json() if r.headers.get("content-type", "").startswith("application/json") else {}
-        out["tools_loaded"] = data.get("tools_loaded")
+        apis = data.get("apis") if isinstance(data.get("apis"), dict) else {}
+        count = lambda api: (apis.get(api) or {}).get("tools") if isinstance(apis.get(api), dict) else None  # noqa: E731
+        out["tools_loaded"] = count("gridscan") if isinstance(count("gridscan"), int) else data.get("tools_loaded")
+        out["kb_tools"] = count("cardano_kb") if isinstance(count("cardano_kb"), int) and count("cardano_kb") > 0 else None
         out["initialized"] = data.get("initialized")
         out["ok"] = r.status_code == 200 and data.get("status") == "ok"
         out["message"] = "Agent is up" if out["ok"] else f"Unexpected answer (HTTP {r.status_code})"
@@ -148,7 +157,8 @@ async def chat(message: str, session: str, base: Optional[str] = None, timeout: 
             data = r.json()
             out.update(reply=data.get("reply") or "", tool_calls=data.get("tool_calls") or [],
                        raw_json=data.get("raw_json"), tokens_used=data.get("tokens_used") or {},
-                       model=data.get("model"), key_source=data.get("key_source"), ok=True)
+                       model=data.get("model"), key_source=data.get("key_source"),
+                       apis_used=data.get("apis_used"), ok=True)   # None: a V1 agent, which only has Gridscan
             if (out["reply"] or "").startswith("LLM error:"):     # the agent reports its own model failures this way
                 out["ok"], out["error"] = False, "the agent's model call failed"
     except httpx.TimeoutException:
@@ -285,19 +295,66 @@ def no_payload_reply(result: Mapping[str, Any]) -> str:
     return msg
 
 
-def capability_note(tools_loaded: Optional[int]) -> str:
+def capability_note(tools_loaded: Optional[int], kb_tools: Optional[int] = None) -> str:
     n = f"all {tools_loaded}" if tools_loaded else "all of its"
+    kb = ("" if not kb_tools else
+          " It can also search the Cardano Knowledge Base (Cardano documentation such as CIPs, guides and FAQs). "
+          "That is reference documentation, not live chain data: only the Gridscan API gives current on-chain "
+          "figures.")
     return ("Lookups go through GridScan Agent, which can call " + n + " Gridscan API endpoints for Cardano "
             "mainnet: addresses and their UTxOs and transactions, stake accounts and rewards, transactions, "
             "blocks, pools, epochs, assets, metadata, governance (DReps, proposals, committee) and network "
-            "status. It remembers the addresses and hashes from earlier in this conversation, so the user can "
-            "say \"that transaction\" or \"this address\". Users can also ask for the raw JSON of a lookup.")
+            "status." + kb + " It remembers the addresses and hashes from earlier in this conversation, so the "
+            "user can say \"that transaction\" or \"this address\". Users can also ask for the raw JSON of a lookup.")
+
+
+# A V2 agent prefixes each tool with its API (gridscan_…, cardano_kb_…); a V1 agent's tools are all Gridscan.
+_SOURCES = {"gridscan": "Gridscan API, Cardano mainnet",
+            "cardano_kb": "Cardano Knowledge Base: documentation, not live chain data"}
+
+
+def _api_of(tool: str) -> str:
+    return "cardano_kb" if str(tool).startswith("cardano_kb_") else "gridscan"
+
+
+def sources(result: Mapping[str, Any]) -> Dict[str, List[str]]:
+    """``{"used": [...], "unavailable": [...]}``: the APIs this answer's evidence came from (at least one
+    successful call) and those that were called but returned nothing (every call failed). With no calls
+    (an answer from earlier lookups) the agent's ``apis_used`` says which APIs it drew on; an agent that
+    doesn't report it only has the Gridscan API."""
+    calls = result.get("tool_calls") or []
+    if not calls and isinstance(result.get("apis_used"), list) and not any(
+            a in _SOURCES for a in result["apis_used"]) and result.get("ok"):
+        return {"used": [], "unavailable": []}        # a V2 agent answering from earlier lookups
+    if calls:
+        ok = {_api_of(c.get("tool")) for c in calls if c.get("success")}
+        tried = {_api_of(c.get("tool")) for c in calls}
+        used, unavailable = ok, tried - ok
+    else:
+        used, unavailable = {a for a in (result.get("apis_used") or []) if a in _SOURCES}, set()
+    if not used and not unavailable:
+        used = {"gridscan"}
+    return {"used": [a for a in _SOURCES if a in used], "unavailable": [a for a in _SOURCES if a in unavailable]}
+
+
+def _names(apis: List[str]) -> str:
+    return " and ".join({"gridscan": "Gridscan API", "cardano_kb": "Cardano Knowledge Base"}[a] for a in apis)
+
+
+def source_line(result: Mapping[str, Any]) -> str:
+    src = sources(result)
+    if not src["used"] and "cardano_kb" in src["unavailable"]:
+        return "Source: GridScan Agent (no data retrieved: " + _names(src["unavailable"]) + " unavailable)"
+    used = src["used"] or src["unavailable"]
+    if not used:
+        return "Source: GridScan Agent (earlier lookups in this conversation)"
+    return "Source: GridScan Agent (" + "; ".join(_SOURCES[a] for a in used) + ")"
 
 
 def lookup_block(result: Mapping[str, Any], *, at: str, reply_format: str) -> str:
     """What the bot's prompt receives for an agent lookup: the calls it made and its answer."""
     calls = call_summary(result.get("tool_calls") or [])
-    lines = ["Source: GridScan Agent (Gridscan API, Cardano mainnet)"]
+    lines = [source_line(result)]
     if not result.get("ok"):
         lines += [f"Status: lookup unavailable (GridScan Agent: {result.get('error') or 'no answer'})",
                   f"Reply format: {reply_format}"]
@@ -316,6 +373,11 @@ def lookup_block(result: Mapping[str, Any], *, at: str, reply_format: str) -> st
     ids = looked_up_ids(result.get("tool_calls") or [])
     lines += [f"Status: {status} (fresh lookup at {at})",
               "API calls: " + "; ".join(f"{c['tool']} → HTTP {c['status']}" for c in calls)]
+    down = sources(result)["unavailable"]
+    if down and (ok or "cardano_kb" in down):
+        lines.append(f"Unavailable: {_names(down)} (every call to it failed). The parts of the answer that needed it "
+                     "were not looked up: say so. Anything the agent gives there as general background is not "
+                     "retrieved evidence; don't cite documents or sources for it and don't present it as checked.")
     if ids:
         lines.append("Looked up (full values): " + "; ".join(ids))
     lines += [f"Reply format: {reply_format}",

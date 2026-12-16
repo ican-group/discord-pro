@@ -2816,16 +2816,17 @@ async def _agent_connection_check(instance_id: str) -> dict:
         probes.append({"label": "Chat endpoint", "url": f"POST {url}/api/chat", "http_status": chat["http_status"],
                        "message": "Answered" if chat["ok"] else chat["error"], "duration_ms": chat["duration_ms"]})
     ok = bool(h["ok"] and chat["ok"])
-    tools = h.get("tools_loaded")
+    tools, kb_tools = h.get("tools_loaded"), h.get("kb_tools")
     if ok:
-        msg = (f"Agent is up with {tools} API endpoints loaded." if tools else
-               "Agent is up; it loads the API endpoints on its first question.")
+        msg = (f"Agent is up with {tools} Gridscan API endpoints loaded" if tools else
+               "Agent is up; it loads the API endpoints on its first question")
+        msg += f", plus {kb_tools} Cardano Knowledge Base operations." if kb_tools else "."
         reach = {"state": "reachable", "message": msg}
     elif h["http_status"]:
         reach = {"state": "unhealthy", "message": h["message"] if not h["ok"] else f"Chat endpoint: {chat.get('error')}"}
     else:
         reach = {"state": "unreachable", "message": h["message"]}
-    return {"ok": ok, "kind": agentconn.KIND, "reachability": reach, "tools_loaded": tools,
+    return {"ok": ok, "kind": agentconn.KIND, "reachability": reach, "tools_loaded": tools, "kb_tools": kb_tools,
             "credentials": {"state": "not_required", "message": "The agent holds its own Gridscan key."}, "probes": probes}
 
 
@@ -2912,7 +2913,8 @@ async def _agent_lookup_context(instance_id: str, text: str, source: str, conver
     and remembers this conversation's subjects (its session is per bot and conversation). A raw JSON
     request is answered with the API responses themselves, posted without the model; anything else
     gives the bot the agent's answer as lookup data, so the knowledge base and its focus still apply."""
-    out = {"context": "", "reply": None, "hint": agentconn.capability_note((doc.get("connection_check") or {}).get("tools_loaded"))}
+    check = doc.get("connection_check") or {}
+    out = {"context": "", "reply": None, "hint": agentconn.capability_note(check.get("tools_loaded"), check.get("kb_tools"))}
     reply_format = _REPLY_FORMAT.get(source, _REPLY_FORMAT["web"])
     at = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
     raw = agentconn.wants_raw(text)
