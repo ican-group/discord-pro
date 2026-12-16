@@ -373,6 +373,11 @@ def lookup_block(result: Mapping[str, Any], *, at: str, reply_format: str) -> st
     ids = looked_up_ids(result.get("tool_calls") or [])
     lines += [f"Status: {status} (fresh lookup at {at})",
               "API calls: " + "; ".join(f"{c['tool']} → HTTP {c['status']}" for c in calls)]
+    if "cardano_kb" in sources(result)["used"]:
+        lines.append("Documentation: Knowledge Base entries (FAQs, guides) can be out of date. Give distribution or "
+                     "claim instructions, eligibility, deadlines, fees, portals and procedures as what the named "
+                     "entry says, not as verified current information, and keep the agent's advice to confirm them "
+                     "with the official current source.")
     down = sources(result)["unavailable"]
     if down and (ok or "cardano_kb" in down):
         lines.append(f"Unavailable: {_names(down)} (every call to it failed). The parts of the answer that needed it "

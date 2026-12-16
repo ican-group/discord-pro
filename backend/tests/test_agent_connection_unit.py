@@ -302,3 +302,10 @@ def test_v1_gridscan_failure_unchanged():
     block = ac.lookup_block(res, at="t", reply_format="x")
     assert block.startswith("Source: GridScan Agent (Gridscan API, Cardano mainnet)\nStatus: lookup unavailable")
     assert "Unavailable:" not in block
+
+
+def test_documentation_answers_carry_the_currency_caution():
+    kb = {"ok": True, "reply": "The FAQ says ...", "apis_used": ["cardano_kb"], "tool_calls": [_call("cardano_kb_searchHybrid")]}
+    assert "not as verified current information" in ac.lookup_block(kb, at="t", reply_format="x")
+    chain = {"ok": True, "reply": "Epoch 674", "apis_used": ["gridscan"], "tool_calls": [_call("gridscan_epochs_latest")]}
+    assert "Documentation:" not in ac.lookup_block(chain, at="t", reply_format="x")
