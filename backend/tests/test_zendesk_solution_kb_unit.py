@@ -14,6 +14,7 @@ for k, v in {"MONGO_URL": "mongodb://127.0.0.1:9/none", "DB_NAME": "none", "JWT_
              "ADMIN_EMAIL": "a@example.com", "ADMIN_PASSWORD": "x", "APP_MODE": "api"}.items():
     os.environ.setdefault(k, v)
 import server  # noqa: E402
+import ticket_privacy as privacy  # noqa: E402
 from fastapi import HTTPException  # noqa: E402
 
 KB_URL = "https://acme.zendesk.com/agent/tickets/{}"
@@ -45,14 +46,32 @@ class Store:
             self.rows[doc["id"]] = dict(doc)
 
         self.spam = False
+        self.mapping, self.cleaned, self.fail_cleaning = {}, [], None
 
         async def marked_spam(instance_id, ticket_id):
             return self.spam
 
+        async def ticket_entry(instance_id, ticket_id):
+            sid = self.mapping.get(ticket_id)
+            if sid in self.rows:
+                return {"id": sid}
+            return await existing(instance_id, KB_URL.format(ticket_id))   # entries from before cleaning
+
+        async def remember(instance_id, ticket_id, source_id):
+            self.mapping[ticket_id] = source_id
+
+        async def private_fields(instance_id, ticket_id, fields):
+            # The model pass is tested in test_ticket_privacy_unit.py; here only the code pass runs.
+            self.cleaned.append(dict(fields))
+            if self.fail_cleaning:
+                raise HTTPException(409, f"Not saved to the Knowledge Base: {self.fail_cleaning}")
+            return {k: privacy.redact(v, ["Bob Example"]) for k, v in fields.items()}
+
         for name, fn in (("_zendesk_ticket_request", ticket_request), ("_zendesk_kb_url", kb_url),
                          ("_zendesk_kb_existing", existing), ("_pg_fetch_source", fetch),
                          ("upsert_knowledge_source_to_paradedb", upsert),
-                         ("_zendesk_is_marked_spam", marked_spam)):
+                         ("_zendesk_is_marked_spam", marked_spam), ("_zendesk_ticket_entry", ticket_entry),
+                         ("_zendesk_remember_entry", remember), ("_zendesk_private_fields", private_fields)):
             monkeypatch.setattr(server, name, fn)
 
     def save(self, solution, summary=None):
@@ -68,8 +87,10 @@ def test_add_to_kb_from_active_and_solved_tickets(monkeypatch, status):
     doc = store.rows[sid]
     assert doc["content"] == f"Ticket description:\nWallet shows 0 ADA. Mail me at [email]{SEP}Resync the wallet in Settings > Advanced."
     assert doc["title"] == "Balance is zero ([email])"
-    assert doc["tags"] == ["zendesk", "zendesk-ticket-42", "zendesk-reviewed-solution"]
-    assert doc["url"] == doc["canonical_url"] == KB_URL.format(42) and doc["type"] == "faq"
+    assert doc["tags"] == ["zendesk", "zendesk-ticket-solution", "zendesk-reviewed-solution"]
+    assert doc["url"] is None and doc["canonical_url"] is None and doc["type"] == "faq"
+    assert "42" not in doc["title"] + doc["content"] + " ".join(doc["tags"])     # nothing names the ticket
+    assert store.mapping == {42: sid}
     assert store.zendesk_calls == [None]            # one read; nothing posted, status unchanged
     assert store.ticket["status"] == status
 
@@ -171,7 +192,7 @@ def test_summary_and_solution_are_saved_together(monkeypatch, status):
     assert doc["content"] == ("Ticket summary:\nCustomer's Lace wallet showed 0 ADA after the extension update. "
                               f"Contact: [email]{SEP}Resync the wallet in Settings > Advanced.")
     assert "Wallet shows 0 ADA. Mail me" not in doc["content"]          # the summary replaces the description
-    assert doc["tags"] == ["zendesk", "zendesk-ticket-42", "zendesk-reviewed-solution"]
+    assert doc["tags"] == ["zendesk", "zendesk-ticket-solution", "zendesk-reviewed-solution"]
     assert store.zendesk_calls == [None] and store.ticket["status"] == status
 
 
@@ -231,7 +252,7 @@ def test_suggest_reply_saves_the_summary(monkeypatch):
     store = Store(monkeypatch)
     doc = store.rows[save_entry(store, summary="  Lace shows 0 ADA. Contact bob@example.com ")]
     assert doc["content"] == "Ticket summary:\nLace shows 0 ADA. Contact [email]"
-    assert doc["tags"] == ["zendesk", "zendesk-ticket-42"] and doc["url"] == KB_URL.format(42)
+    assert doc["tags"] == ["zendesk", "zendesk-ticket-solution"] and doc["url"] is None
 
 
 def test_posting_the_reply_saves_summary_and_reply_in_one_entry(monkeypatch):
@@ -241,7 +262,7 @@ def test_posting_the_reply_saves_summary_and_reply_in_one_entry(monkeypatch):
     assert len(store.rows) == 1
     doc = store.rows[first]
     assert doc["content"] == f"Ticket summary:\nEdited summary.{REPLY}Hello,\nResync the wallet."
-    assert doc["tags"] == ["zendesk", "zendesk-ticket-42", "zendesk-suggested-reply"]
+    assert doc["tags"] == ["zendesk", "zendesk-ticket-solution", "zendesk-suggested-reply"]
 
 
 def test_reply_and_reviewed_solution_keep_each_other(monkeypatch):
@@ -252,7 +273,7 @@ def test_reply_and_reviewed_solution_keep_each_other(monkeypatch):
     save_entry(store, summary="Summary three.")                               # Suggest reply again
     doc = store.rows[entry]
     assert doc["content"] == f"Ticket summary:\nSummary three.{REPLY}Hello, try a resync.{SEP}Resync fixed it."
-    assert doc["tags"] == ["zendesk", "zendesk-ticket-42", "zendesk-reviewed-solution", "zendesk-suggested-reply"]
+    assert doc["tags"] == ["zendesk", "zendesk-ticket-solution", "zendesk-reviewed-solution", "zendesk-suggested-reply"]
 
 
 def test_blank_summary_falls_back_to_the_description(monkeypatch):
@@ -291,10 +312,10 @@ def test_reply_entries_are_labelled_and_left_out_of_their_own_ticket(monkeypatch
                 "parts": 1, "url": KB_URL.format(ticket), "tags": ["zendesk", f"zendesk-ticket-{ticket}", *tags],
                 "type": "faq", "linked": False}
     context, _ = server._kb_group_context([row(7, ["zendesk-suggested-reply"])], "ticket_solutions")
-    assert context.startswith("[Agent-approved reply from Zendesk ticket #7: T]")
+    assert context.startswith("[Agent-approved reply from a Zendesk ticket: T]")
     context, _ = server._kb_group_context(
         [row(8, ["zendesk-suggested-reply", "zendesk-reviewed-solution"])], "ticket_solutions")
-    assert context.startswith("[Saved solution from Zendesk ticket #8: T]")
+    assert context.startswith("[Saved solution from a Zendesk ticket: T]")
 
     async def linked(instance_id, ticket_id):
         return []
@@ -308,7 +329,11 @@ def test_reply_entries_are_labelled_and_left_out_of_their_own_ticket(monkeypatch
 
     monkeypatch.setattr(server, "_zendesk_linked_source_ids", linked)
     monkeypatch.setattr(server, "_kb_group_search", search)
+    async def own(instance_id, ticket_id):
+        return []
+
     monkeypatch.setattr(server, "_kb_linkable_sources", linkable)
+    monkeypatch.setattr(server, "_zendesk_own_entry_ids", own)
     evidence = asyncio.run(server._zendesk_draft_evidence("q", "inst", 42))
     assert [e["source_id"] for e in evidence["ticket_solutions"]["entries"]] == ["s7"]
 
@@ -323,3 +348,65 @@ def test_spam_tickets_are_not_saved_to_the_kb(monkeypatch):
             save()
         assert e.value.status_code == 409 and "spam" in e.value.detail
     assert not store.rows
+
+
+# ── Personal details: entries don't name their ticket, and are cleaned before saving ──
+
+def test_a_cleaned_entry_is_found_by_the_mapping_and_left_out_of_its_own_ticket(monkeypatch):
+    store = Store(monkeypatch)
+    sid = save_entry(store, summary="Lace shows 0 ADA.")
+    assert asyncio.run(server._zendesk_ticket_entry("inst", 42)) == {"id": sid}
+    assert save_entry(store, reply="Try a resync.") == sid and len(store.rows) == 1
+
+    def row(source_id, tags):
+        return {"id": f"p-{source_id}", "source_id": source_id, "title": "T", "content": "c", "part": 1,
+                "parts": 1, "url": None, "tags": tags, "type": "faq", "linked": False}
+
+    async def none(*a):
+        return []
+
+    async def search(query, instance_id, group, linked_ids, reference):
+        return [row(sid, ["zendesk", privacy.SOLUTION_TAG]), row("other", ["zendesk", privacy.SOLUTION_TAG])] \
+            if group == "ticket_solutions" else []
+
+    async def own(instance_id, ticket_id):
+        return [sid] if ticket_id == 42 else []
+
+    async def linkable(instance_id, ids):
+        return {}
+    monkeypatch.setattr(server, "_zendesk_linked_source_ids", none)
+    monkeypatch.setattr(server, "_kb_group_search", search)
+    monkeypatch.setattr(server, "_kb_linkable_sources", linkable)
+    monkeypatch.setattr(server, "_zendesk_own_entry_ids", own)
+    evidence = asyncio.run(server._zendesk_draft_evidence("q", "inst", 42))
+    assert [e["source_id"] for e in evidence["ticket_solutions"]["entries"]] == ["other"]
+    assert server._kb_kind(row("x", ["zendesk", privacy.SOLUTION_TAG])) == "ticket_solution"
+
+
+def test_only_new_parts_are_cleaned_once_the_entry_is_clean(monkeypatch):
+    store = Store(monkeypatch)
+    save_entry(store, summary="Summary.", reply="Hello Bob Example, resync.")
+    assert set(store.cleaned[0]) == {"summary", "reply", "title"}
+    assert "[name]" in store.rows[store.mapping[42]]["content"]
+    store.save("Resync fixed it.")
+    assert "reply" not in store.cleaned[1] and "solution" in store.cleaned[1]   # the saved reply is already clean
+
+
+def test_an_entry_from_before_cleaning_is_cleaned_whole_and_loses_its_ticket_number(monkeypatch):
+    store = Store(monkeypatch)
+    store.rows["old"] = {"id": "old", "title": "Bob Example's wallet", "tags": ["zendesk", "zendesk-ticket-42"],
+                         "content": "Ticket summary:\nMail bob@example.com", "url": KB_URL.format(42),
+                         "canonical_url": KB_URL.format(42), "is_active": True, "created_at": "2026-01-01"}
+    assert save_entry(store, reply="Resync.") == "old"
+    doc = store.rows["old"]
+    assert set(store.cleaned[0]) == {"summary", "reply", "title"}
+    assert doc["tags"] == ["zendesk", privacy.SOLUTION_TAG, "zendesk-suggested-reply"] and doc["url"] is None
+    assert "bob@" not in doc["content"] and store.mapping == {42: "old"}
+
+
+def test_nothing_is_saved_when_cleaning_fails(monkeypatch):
+    store = Store(monkeypatch)
+    store.fail_cleaning = "the model couldn't be asked"
+    with pytest.raises(HTTPException) as e:
+        save_entry(store, summary="Summary.")
+    assert e.value.status_code == 409 and not store.rows and not store.mapping

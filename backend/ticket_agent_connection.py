@@ -84,7 +84,8 @@ def _comment(comment: Dict[str, Any]) -> Dict[str, Any]:
 
 def build_payload(instance_id: str, ticket: Dict[str, Any], history: List[Dict[str, Any]],
                   config: Dict[str, Any], linked_source_ids: List[str], api_key: str,
-                  model: Optional[str], spam: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+                  model: Optional[str], spam: Optional[Dict[str, Any]] = None,
+                  own_source_ids: Optional[List[str]] = None) -> Dict[str, Any]:
     """The agent's /api/analyze request for one Zendesk ticket. spam is the ticket's spam review
     (spec 010), sent only when it's suspected or confirmed spam, so the agent can flag it in the summary."""
     payload = {
@@ -101,6 +102,10 @@ def build_payload(instance_id: str, ticket: Dict[str, Any], history: List[Dict[s
         "summary_instructions": config.get("zendesk_summary_instructions") or "",
         "linked_source_ids": list(linked_source_ids),
     }
+    # The ticket's own saved Knowledge Base entry (entries no longer name their ticket), so the agent
+    # doesn't use it as evidence for this same ticket.
+    if own_source_ids:
+        payload["own_source_ids"] = list(own_source_ids)
     if (spam or {}).get("state") in SPAM_STATES_SENT:
         payload["spam"] = {"state": spam["state"], "reason": str(spam.get("reason") or "")[:2000]}
     if model:

@@ -183,3 +183,54 @@ def test_draft_keeps_the_offer_until_staff_post_it(monkeypatch):
     result = asyncio.run(server._bot_draft("i", {}, trigger, ""))
     assert result["offer_update"] == {"set": True, "offer": {"stage": "address", "address": BASE}}
     assert da._result_fields(result)["offer_update"]["set"]
+
+
+# --- the schedule through GridScan Agent V2 (default) ------------------------------------------------
+
+def _v2(monkeypatch, answer):
+    import agent_connection as agentconn
+    calls = []
+
+    async def call_tool(tool, arguments, workspace=None, timeout=20.0):
+        calls.append((tool, arguments))
+        return answer
+    monkeypatch.setattr(agentconn, "call_tool", call_tool)
+    return calls
+
+
+def test_the_schedule_comes_from_v2_by_default(monkeypatch):
+    assert rc.THAW_URL == rc.THAW_VIA_V2 or rc.THAW_URL.startswith("http")   # MIDNIGHT_THAW_URL may be set locally
+    calls = _v2(monkeypatch, {"ok": True, "data": {"status_code": 200, "data": {"thaws": [
+        {"amount": 10**9, "thawing_period_start": "2026-11-01T00:00:00Z", "status": "redeemed", "transaction_id": TX}]}}})
+    out = asyncio.run(rc.thaw_schedule(BASE, url=rc.THAW_VIA_V2))
+    assert calls == [("midnight_getThawSchedule", {"address": BASE})]
+    assert out["ok"] and out["thaws"][0]["date"] == "2026-11-01" and out["thaws"][0]["status"] == "redeemed"
+
+
+def test_v2_schedule_answers_and_failures(monkeypatch):
+    _v2(monkeypatch, {"ok": True, "data": {"status_code": 400, "data": {"type": "no_redeemable_thaws"}}})
+    assert asyncio.run(rc.thaw_schedule(BASE, url=rc.THAW_VIA_V2))["none_found"]
+    _v2(monkeypatch, {"ok": True, "data": {"status_code": 0, "data": "circuit breaker is OPEN"}})
+    assert asyncio.run(rc.thaw_schedule(BASE, url=rc.THAW_VIA_V2))["error"] == "the redemption portal isn't reachable"
+    _v2(monkeypatch, {"ok": False, "error": "HTTP 403", "data": None})
+    out = asyncio.run(rc.thaw_schedule(BASE, url=rc.THAW_VIA_V2))
+    assert not out["ok"] and out["error"] == "the lookup service didn't answer (HTTP 403)"
+    _v2(monkeypatch, {"ok": True, "data": {"status_code": 200, "data": {"nope": 1}}})
+    assert "expected form" in asyncio.run(rc.thaw_schedule(BASE, url=rc.THAW_VIA_V2))["error"]
+
+
+def test_call_tool_posts_to_v2_with_bridgebots_key(monkeypatch):
+    import httpx
+    import agent_connection as agentconn
+    seen = []
+
+    def handler(request):
+        seen.append(request)
+        return httpx.Response(200, json={"success": True, "status_code": 200, "data": {"thaws": []}})
+    real = httpx.AsyncClient
+    monkeypatch.setattr(agentconn.httpx, "AsyncClient", lambda **kw: real(transport=httpx.MockTransport(handler), **kw))
+    monkeypatch.setenv("GRIDSCAN_AGENT_URL", "http://v2.test")
+    monkeypatch.setenv("GRIDSCAN_AGENT_TOKEN", "bb-key")
+    r = asyncio.run(agentconn.call_tool("midnight_getThawSchedule", {"address": BASE}))
+    assert r["ok"] and r["data"]["status_code"] == 200
+    assert seen[0].url.path == "/api/tools/midnight_getThawSchedule/call" and seen[0].headers["x-api-key"] == "bb-key"

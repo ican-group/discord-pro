@@ -34,6 +34,7 @@ import ticket_agent_connection as ticketagent
 import key_usage
 import discord_draft_agent_connection as draftagent
 import redemption_check as redemption
+import ticket_privacy as privacy
 from collections import deque
 
 import anthropic
@@ -1184,7 +1185,7 @@ def _kb_solution_ticket(source: dict) -> int | None:
 
 def _kb_kind(source: dict) -> str:
     """faq, tech_note, url, document or ticket_solution (by provenance, not stored type)."""
-    if _kb_solution_ticket(source) is not None:
+    if _kb_solution_ticket(source) is not None or privacy.SOLUTION_TAG in (source.get("tags") or []):
         return "ticket_solution"
     return source.get("type") or "faq"
 
@@ -1250,9 +1251,9 @@ def _kb_group_context(ranked: list[dict], group: str) -> tuple[str, list[dict]]:
         part = f" — part {r['part']} of {r['parts']}" if (r.get("parts") or 1) > 1 else ""
         if kind == "ticket_solution" and "zendesk-suggested-reply" in (r.get("tags") or []) \
                 and "zendesk-reviewed-solution" not in (r.get("tags") or []):
-            text = f"[Agent-approved reply from Zendesk ticket #{_kb_solution_ticket(r)}: {title}{part}]"
+            text = f"[Agent-approved reply from a Zendesk ticket: {title}{part}]"
         elif kind == "ticket_solution":
-            text = f"[Saved solution from Zendesk ticket #{_kb_solution_ticket(r)}: {title}{part}]"
+            text = f"[Saved solution from a Zendesk ticket: {title}{part}]"
         elif kind == "url":
             text = f"[Web page {r.get('url') or ''}: {title}{part}]"
         elif kind == "document":
@@ -1322,6 +1323,7 @@ async def _zendesk_pair_solution_evidence(instance_id: str, ranked: list[dict]) 
 async def _zendesk_draft_evidence(query: str, instance_id: str, ticket_id: int) -> dict:
     """All four searches for a suggested reply, in priority order (KB_DRAFT_GROUPS)."""
     linked = frozenset(await _zendesk_linked_source_ids(instance_id, ticket_id))
+    own = set(await _zendesk_own_entry_ids(instance_id, ticket_id))
     evidence = {}
     sent: set[str] = set()
     try:
@@ -1336,7 +1338,7 @@ async def _zendesk_draft_evidence(query: str, instance_id: str, ticket_id: int) 
             logger.error(f"zendesk draft search failed group={group}: {e}")
             ranked = []
         # Spec 040: a ticket's own saved entry isn't evidence for its own reply.
-        ranked = [r for r in ranked if _kb_solution_ticket(r) != ticket_id]
+        ranked = [r for r in ranked if _kb_solution_ticket(r) != ticket_id and r.get("source_id") not in own]
         if group == "ticket_solutions":
             try:
                 ranked = await _zendesk_pair_solution_evidence(instance_id, ranked)
@@ -5114,10 +5116,104 @@ async def _zendesk_kb_existing(instance_id: str, kb_url: str) -> dict | None:
     return dict(row) if row else None
 
 
+# A saved ticket entry carries no ticket number or link (ticket_privacy.py): only BridgeBot knows which
+# entry belongs to which ticket, in its zendesk_ticket_entries collection. Entries saved before that are
+# still found by the ticket's agent URL until they are converted.
+def _zendesk_entry_key(instance_id: str, ticket_id: int) -> str:
+    return f"{instance_id}:{int(ticket_id)}"
+
+
+async def _zendesk_ticket_entry(instance_id: str, ticket_id: int) -> dict | None:
+    """The ticket's Knowledge Base entry ({"id"}) or None."""
+    doc = await db.zendesk_ticket_entries.find_one({"_id": _zendesk_entry_key(instance_id, ticket_id)})
+    if doc:
+        async with _paradedb_pool.acquire() as conn:
+            row = await conn.fetchrow("SELECT id FROM knowledge_sources_index WHERE instance_id = $1 AND id = $2",
+                                      instance_id, doc["source_id"])
+        if row:
+            return dict(row)
+        await db.zendesk_ticket_entries.delete_one({"_id": doc["_id"]})     # the entry was deleted
+    return await _zendesk_kb_existing(instance_id, await _zendesk_kb_url(instance_id, ticket_id))
+
+
+async def _zendesk_remember_entry(instance_id: str, ticket_id: int, source_id: str) -> None:
+    await db.zendesk_ticket_entries.update_one(
+        {"_id": _zendesk_entry_key(instance_id, ticket_id)},
+        {"$set": {"instance_id": instance_id, "ticket_id": int(ticket_id), "source_id": source_id,
+                  "saved_at": datetime.now(timezone.utc).isoformat()}}, upsert=True)
+
+
+async def _zendesk_own_entry_ids(instance_id: str, ticket_id) -> list[str]:
+    """The ticket's own saved entry, which is never evidence for that same ticket."""
+    try:
+        entry = await _zendesk_ticket_entry(instance_id, int(ticket_id))
+    except Exception:
+        return []
+    return [str(entry["id"])] if entry else []
+
+
+async def _zendesk_ticket_people(instance_id: str, ticket_id: int) -> list[str]:
+    """Names of everyone on the ticket (customer, agents), to remove from what is saved."""
+    try:
+        data = await _zendesk_request(instance_id, f"tickets/{ticket_id}/comments.json",
+                                      params={"include": "users", "page[size]": 100})
+    except Exception:
+        return []
+    return [u["name"] for u in data.get("users") or [] if isinstance(u, dict) and isinstance(u.get("name"), str)]
+
+
+def _zendesk_privacy_ask(instance_id: str, config: dict, ticket_id: int):
+    """The workspace's Zendesk model, for ticket_privacy.clean (pass 1)."""
+    async def ask(system: str, user: str) -> str:
+        session_id = f"zendesk-kb-privacy-{uuid.uuid4()}"
+        try:
+            return await call_claude(
+                session_id, user, system, instance_id=instance_id, platform="zendesk", model=config.get("model"),
+                instance_api_key=key_usage.zendesk_api_key(config)[0], key_source=key_usage.zendesk_api_key(config)[1],
+                effort="low", task="zendesk_kb_privacy", ref=str(ticket_id), remember=False)
+        finally:
+            for model in ALLOWED_MODELS:
+                llm_sessions.pop(f"{session_id}_{instance_id}_{model}", None)
+    return ask
+
+
+async def _zendesk_private_fields(instance_id: str, ticket_id: int, fields: dict) -> dict:
+    """fields with personal details removed; nothing is saved when that fails (HTTP 409, noted for review)."""
+    config = await db.bot_config.find_one({"instance_id": instance_id}) or {}
+    names = await _zendesk_ticket_people(instance_id, ticket_id)
+    key = _zendesk_entry_key(instance_id, ticket_id)
+    try:
+        cleaned = await privacy.clean(fields, _zendesk_privacy_ask(instance_id, config, ticket_id), names)
+    except privacy.CleaningFailed as e:
+        await db.zendesk_kb_held.update_one({"_id": key}, {"$set": {
+            "instance_id": instance_id, "ticket_id": int(ticket_id), "reason": str(e)[:200],
+            "held_at": datetime.now(timezone.utc).isoformat()}}, upsert=True)
+        logger.warning(f"zendesk kb save held instance={instance_id} ticket={ticket_id}: {e}")
+        raise HTTPException(409, "Not saved to the Knowledge Base: personal details couldn't be removed "
+                                 f"automatically ({e}). Nothing was saved; try again in a moment.") from e
+    await db.zendesk_kb_held.delete_one({"_id": key})
+    return cleaned
+
+
+@api_router.get("/zendesk/kb-held")
+async def zendesk_kb_held(instance_id: str = Depends(get_instance_access)):
+    """Tickets whose last Knowledge Base save was held because cleaning failed (no ticket text is kept)."""
+    docs = await db.zendesk_kb_held.find({"instance_id": instance_id}, {"_id": 0}).sort("held_at", -1).to_list(100)
+    return {"held": docs}
+
+
 async def _zendesk_mark_in_kb(instance_id: str, tickets: list[dict]) -> list[dict]:
-    """Set in_kb on each ticket that has a Knowledge Base entry (keyed by its agent URL)."""
+    """Set in_kb on each ticket that has a Knowledge Base entry (BridgeBot's mapping, or the old agent URL)."""
     for ticket in tickets:
         ticket["in_kb"] = False
+    if tickets:
+        try:
+            mapped = {d["ticket_id"] async for d in db.zendesk_ticket_entries.find(
+                {"instance_id": instance_id, "ticket_id": {"$in": [int(t["id"]) for t in tickets]}}, {"ticket_id": 1})}
+            for ticket in tickets:
+                ticket["in_kb"] = int(ticket["id"]) in mapped
+        except Exception:
+            logger.exception("Couldn't read the ticket to Knowledge Base mapping")
     connection = await db.zendesk_connections.find_one({"_id": instance_id}, {"subdomain": 1})
     if not connection or not tickets:
         return tickets
@@ -5135,7 +5231,7 @@ async def _zendesk_mark_in_kb(instance_id: str, tickets: list[dict]) -> list[dic
         return tickets
     saved = {row["canonical_url"] for row in rows}
     for ticket, url in zip(tickets, urls):
-        ticket["in_kb"] = url in saved
+        ticket["in_kb"] = ticket["in_kb"] or url in saved
     return tickets
 
 
@@ -5149,10 +5245,10 @@ async def _zendesk_solved_ticket(instance_id: str, ticket_id: int) -> dict:
 @api_router.post("/zendesk/tickets/{ticket_id}/kb-draft")
 async def zendesk_kb_draft(ticket_id: int, instance_id: str = Depends(get_instance_access)):
     ticket = await _zendesk_solved_ticket(instance_id, ticket_id)
-    kb_url = await _zendesk_kb_url(instance_id, ticket_id)
-    existing = await _zendesk_kb_existing(instance_id, kb_url)
+    existing = await _zendesk_ticket_entry(instance_id, ticket_id)
 
-    data = await _zendesk_request(instance_id, f"tickets/{ticket_id}/comments.json")
+    data = await _zendesk_request(instance_id, f"tickets/{ticket_id}/comments.json", params={"include": "users"})
+    names = [u["name"] for u in data.get("users") or [] if isinstance(u, dict) and isinstance(u.get("name"), str)]
     comments = data.get("comments") if isinstance(data.get("comments"), list) else []
     requester_id = ticket.get("requester_id")
     parts = []
@@ -5166,11 +5262,12 @@ async def zendesk_kb_draft(ticket_id: int, instance_id: str = Depends(get_instan
         role = "Customer" if comment.get("author_id") == requester_id else "Agent"
         parts.append(f"{role}:\n{body}")
 
-    subject = (ticket.get("subject") or f"Zendesk ticket #{ticket_id}").strip()
+    subject = privacy.redact((ticket.get("subject") or "").strip(), names) or "Zendesk ticket solution"
     content = f"Question: {subject}\n\n" + "\n\n".join(parts)
+    # A preview with the obvious personal details out; saving cleans it fully (ticket_privacy).
     return {
         "title": subject[:150],
-        "content": _EMAIL_RE.sub("[email]", content)[:20000],
+        "content": privacy.redact(content, names)[:20000],
         "already_saved": existing is not None,
         "source_id": existing["id"] if existing else None,
     }
@@ -5187,20 +5284,24 @@ async def zendesk_save_to_kb(
     if not 1 <= len(content) <= 20000:
         raise HTTPException(422, "Enter content between 1 and 20,000 characters")
     await _zendesk_solved_ticket(instance_id, ticket_id)
-    kb_url = await _zendesk_kb_url(instance_id, ticket_id)
-    existing = await _zendesk_kb_existing(instance_id, kb_url)
+    existing = await _zendesk_ticket_entry(instance_id, ticket_id)
     if existing:
         raise HTTPException(
             409, f"Ticket #{ticket_id} is already in the Knowledge Base (id={existing['id']})"
         )
+    cleaned = await _zendesk_private_fields(instance_id, ticket_id, {"title": title, "content": content})
+    if not cleaned["content"]:
+        raise HTTPException(422, "Nothing reusable was left after removing personal details, so nothing was saved")
     doc = {
-        "id": str(uuid.uuid4()), "type": "faq", "title": title, "content": content,
-        "tags": ["zendesk", f"zendesk-ticket-{ticket_id}"],
-        "url": kb_url, "canonical_url": kb_url,
+        "id": str(uuid.uuid4()), "type": "faq", "title": cleaned["title"][:150] or "Zendesk ticket solution",
+        "content": cleaned["content"],
+        "tags": ["zendesk", privacy.SOLUTION_TAG],
+        "url": None, "canonical_url": None,
         "instance_id": instance_id, "priority": 0, "is_active": True,
         "created_at": datetime.now(timezone.utc).isoformat(),
     }
     await upsert_knowledge_source_to_paradedb(doc)
+    await _zendesk_remember_entry(instance_id, ticket_id, doc["id"])
     return doc
 
 
@@ -5586,18 +5687,27 @@ async def _zendesk_save_ticket_entry(
     if await _zendesk_is_marked_spam(instance_id, ticket_id):
         raise HTTPException(409, "This ticket is marked as spam, so it isn't saved to the Knowledge Base")
     # One Knowledge Base entry per ticket: reuse the one "Save to Knowledge Base" created, if any,
-    # so the save paths update the same entry instead of adding duplicates.
-    kb_url = await _zendesk_kb_url(instance_id, ticket_id)
-    linked = await _zendesk_kb_existing(instance_id, kb_url)
-    source_id = linked["id"] if linked else str(uuid.uuid5(uuid.NAMESPACE_URL, json.dumps([
-        instance_id, urlparse(kb_url).hostname.removesuffix(".zendesk.com"), ticket_id,
-    ])))
+    # so the save paths update the same entry instead of adding duplicates. Its id is random and it
+    # carries no ticket number or link; BridgeBot keeps the mapping (_zendesk_ticket_entry).
+    linked = await _zendesk_ticket_entry(instance_id, ticket_id)
+    source_id = linked["id"] if linked else str(uuid.uuid4())
     now = datetime.now(timezone.utc).isoformat()
     existing = await _pg_fetch_source(source_id, instance_id)
     saved_summary, saved_reply, saved_solution = _zendesk_entry_parts((existing or {}).get("content") or "")
-    summary = saved_summary if summary is None else summary.strip()
-    reply = saved_reply if reply is None else reply.strip()
-    solution = saved_solution if solution is None else solution.strip()
+    # Everything new is cleaned; saved parts too while the entry is from before cleaning.
+    already_clean = bool(existing) and privacy.SOLUTION_TAG in (existing.get("tags") or [])
+    given = {"summary": summary, "reply": reply, "solution": solution}
+    saved = {"summary": saved_summary, "reply": saved_reply, "solution": saved_solution}
+    parts = {k: (saved[k] if v is None else v.strip()) for k, v in given.items()}
+    to_clean = {k: parts[k] for k in parts if parts[k] and (given[k] is not None or not already_clean)}
+    if not parts["summary"]:
+        to_clean["description"] = (ticket.get("description") or "").strip()
+    if not already_clean:
+        to_clean["title"] = (ticket.get("subject") or "").strip()
+    cleaned = await _zendesk_private_fields(instance_id, ticket_id, to_clean)
+    parts.update({k: v for k, v in cleaned.items() if k in parts})
+    summary, reply, solution = parts["summary"], parts["reply"], parts["solution"]
+    title = cleaned.get("title") if not already_clean else existing.get("title")
 
     def clean(text: str) -> str:  # entry text can't fake the part headings
         for separator in (_ZENDESK_SOLUTION_SEPARATOR, _ZENDESK_REPLY_SEPARATOR):
@@ -5606,28 +5716,28 @@ async def _zendesk_save_ticket_entry(
 
     # The reviewed summary describes the issue; without one, the ticket description does.
     content = clean(f"Ticket summary:\n{summary}" if summary
-                    else f"Ticket description:\n{(ticket.get('description') or '').strip()}")
+                    else f"Ticket description:\n{cleaned.get('description') or ''}")
     if reply:
         content += _ZENDESK_REPLY_SEPARATOR + clean(reply)
     if solution:
         content += _ZENDESK_SOLUTION_SEPARATOR + clean(solution)
-    tags = ["zendesk", f"zendesk-ticket-{ticket_id}"]
+    tags = ["zendesk", privacy.SOLUTION_TAG]
     if solution:
         tags.append("zendesk-reviewed-solution")
     if reply:
         tags.append("zendesk-suggested-reply")
     doc = {
         "id": source_id, "instance_id": instance_id, "type": "faq",
-        "title": _EMAIL_RE.sub("[email]", (ticket.get("subject") or "").strip())[:150]
-                 or f"Zendesk ticket #{ticket_id} solution",
-        "content": _EMAIL_RE.sub("[email]", content),
+        "title": (title or "")[:150] or "Zendesk ticket solution",
+        "content": content,
         "tags": tags, "priority": 0,
-        "url": kb_url, "canonical_url": kb_url,
+        "url": None, "canonical_url": None,
         "is_active": existing["is_active"] if existing else True,
         "created_at": existing["created_at"] if existing else now,
         "updated_at": now,
     }
     await upsert_knowledge_source_to_paradedb(doc)
+    await _zendesk_remember_entry(instance_id, ticket_id, source_id)
     return source_id
 
 
@@ -5888,7 +5998,8 @@ async def _ticket_agent_analysis(instance_id: str, ticket: dict, history: list[d
     payload = ticketagent.build_payload(
         instance_id, ticket, history, config, await _zendesk_linked_source_ids(instance_id, ticket["id"]),
         api_key, model if model in ALLOWED_MODELS else None,
-        {"state": _zendesk_spam_state(spam_doc), "reason": (spam_doc or {}).get("reason") or ""})
+        {"state": _zendesk_spam_state(spam_doc), "reason": (spam_doc or {}).get("reason") or ""},
+        own_source_ids=await _zendesk_own_entry_ids(instance_id, ticket["id"]))
     try:
         result, fresh = await _ticket_agent_cache.get_or_run(
             ticketagent.cache_key(payload), lambda: ticketagent.analyze(payload))

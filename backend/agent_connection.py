@@ -214,6 +214,14 @@ async def _get_json(path: str, workspace: Optional[str], timeout: float, method:
 
 
 EVIDENCE_TIMEOUT = 30.0
+TOOL_TIMEOUT = 20.0
+
+
+async def call_tool(tool: str, arguments: Dict[str, Any], workspace: Optional[str] = None,
+                    timeout: float = TOOL_TIMEOUT) -> Dict[str, Any]:
+    """One read-only GridScan or Midnight lookup through GridScan Agent V2 without the model
+    (POST /api/tools/{tool}/call). ``data`` is V2's answer: {success, status_code, data, ...}."""
+    return await _get_json(f"/api/tools/{tool}/call", workspace, timeout, "POST", {"arguments": arguments})
 
 
 async def evidence(query: str, workspace: str, limit: int = 12, groups: Optional[List[str]] = None) -> Dict[str, Any]:
