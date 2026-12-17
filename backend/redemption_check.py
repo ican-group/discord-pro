@@ -37,7 +37,11 @@ Chat = Callable[[str], Awaitable[Dict[str, Any]]]
 WALLET_LIMIT = 5                     # other addresses of the wallet checked on "yes"
 OFFER_TTL = timedelta(minutes=15)    # an offer the member hasn't answered in this time lapses
 THAW_TIMEOUT = 20.0
-THAW_URL = (os.environ.get("MIDNIGHT_THAW_URL") or "https://mainnet.prod.gd.midnighttge.io/thaws/{address}/schedule").strip()
+# "v2" (default): the schedule comes from GridScan Agent V2's Midnight API, like every other app's. A URL with
+# {address} in MIDNIGHT_THAW_URL calls the redemption API directly instead (rollback).
+THAW_VIA_V2 = "v2"
+V2_THAW_TOOL = "midnight_getThawSchedule"
+THAW_URL = (os.environ.get("MIDNIGHT_THAW_URL") or THAW_VIA_V2).strip()
 
 # ---------------------------------------------------------------- addresses (bech32, CIP-19)
 
@@ -291,8 +295,38 @@ def parse_thaws(data) -> Optional[List[Dict[str, Any]]]:
     return sorted(out, key=lambda t: t["date"])
 
 
+async def _thaw_schedule_v2(address: str) -> Dict[str, Any]:
+    """The schedule through GridScan Agent V2 (no model; BridgeBot's own key). No fallback to the direct call:
+    when V2 can't answer, the member is told the portal couldn't be checked."""
+    import agent_connection as agentconn
+    result: Dict[str, Any] = {"ok": False, "thaws": [], "error": None}
+    r = await agentconn.call_tool(V2_THAW_TOOL, {"address": address}, timeout=THAW_TIMEOUT)
+    body = r.get("data") or {}
+    status, data = body.get("status_code"), body.get("data")
+    kind = data.get("type") if isinstance(data, dict) else None
+    kind = kind if isinstance(kind, str) and _ERROR_TYPE.match(kind) else None
+    if not r.get("ok"):
+        result["error"] = f"the lookup service didn't answer ({r.get('error') or 'failed'})"
+    elif status == 200:
+        if (thaws := parse_thaws(data)) is None:
+            result["error"] = "the redemption portal's answer wasn't in the expected form"
+        else:
+            result.update(ok=True, thaws=thaws)
+    elif status == 400 and kind == NO_THAWS_TYPE:
+        return {"ok": True, "thaws": [], "error": None, "none_found": True}
+    elif not isinstance(status, int) or status <= 0:
+        result["error"] = "the redemption portal isn't reachable"
+    else:
+        result["error"] = f"the redemption portal returned HTTP {status}"
+    if result["error"]:
+        logger.warning(f"[redemption] schedule failed for {address[:12]}…: {result['error']}")
+    return result
+
+
 async def thaw_schedule(address: str, client: Optional[httpx.AsyncClient] = None,
                         url: str = THAW_URL) -> Dict[str, Any]:
+    if url == THAW_VIA_V2:
+        return await _thaw_schedule_v2(address)
     owns = client is None
     client = client or httpx.AsyncClient(timeout=THAW_TIMEOUT)
     result: Dict[str, Any] = {"ok": False, "thaws": [], "error": None}
