@@ -957,11 +957,11 @@ async def _kb_vector_search(query: str, instance_id: str, source_filter: str = "
     return [dict(r) for r in rows if r["similarity"] >= KB_MIN_SIMILARITY]
 
 
-async def _kb_has_active_entries(instance_id: str) -> bool:
+async def _kb_has_active_entries(instance_id: str, public_only: bool = False) -> bool:
     async with _paradedb_pool.acquire() as conn:
         return await conn.fetchval(
-            "SELECT EXISTS (SELECT 1 FROM knowledge_sources_index "
-            "WHERE instance_id = $1 AND is_active = true)",
+            "SELECT EXISTS (SELECT 1 FROM knowledge_sources_index s "
+            "WHERE s.instance_id = $1 AND s.is_active = true " + (_kb_public_sql() if public_only else "") + ")",
             instance_id,
         )
 
@@ -983,7 +983,7 @@ def _kb_part_label(r: dict) -> str:
     return f"[{r.get('title') or 'Unknown'}{part}]{pri_label}"
 
 
-def _kb_context(ranked: list[dict], query: str, instance_id: str) -> str:
+def _kb_context(ranked: list[dict], query: str, instance_id: str, backend: str = "paradedb") -> str:
     """Format the best parts, in rank order, within the part and character budgets."""
     chunks: list[str] = []
     total_chars = 0
@@ -994,7 +994,7 @@ def _kb_context(ranked: list[dict], query: str, instance_id: str) -> str:
         chunks.append(chunk)
         total_chars += len(chunk)
     logger.info(
-        f"search_knowledge instance={instance_id} backend=paradedb "
+        f"search_knowledge instance={instance_id} backend={backend} "
         f"query={(query or '')[:120]!r} candidates={len(ranked)} parts={len(chunks)} context_chars={total_chars}"
     )
     return "\n\n".join(chunks)
@@ -1021,7 +1021,27 @@ async def _kb_bm25_rows(instance_id: str, bm25_query: str, source_filter: str = 
         )
 
 
-async def search_knowledge(query: str, instance_id: str, limit: int = 5) -> str:
+# Bot answers (Discord, web chat, External API) are public: they may only use public knowledge, the
+# Knowledge Base's public_web and org_faq classes (the same classification as the Cardano KB API). Saved
+# ticket solutions, customer conversations, Tech Notes and uploaded documents stay out of bot answers,
+# also on the previous direct search kept for rollback.
+_KB_CUSTOMER_HINT_SQL = (
+    "(s.title LIKE '[DSC]%' OR s.title ILIKE 'Conversation with %' "
+    "OR EXISTS (SELECT 1 FROM unnest(COALESCE(s.tags, '{}'::text[])) AS tag WHERE tag = 'zendesk' OR tag LIKE 'zendesk-%'))"
+)
+
+
+def _kb_public_sql() -> str:
+    return (f"AND s.type IN ('url', 'faq') AND NOT {_KB_TICKET_SOLUTION_SQL} AND NOT {_KB_CUSTOMER_HINT_SQL}")
+
+
+async def search_knowledge(query: str, instance_id: str, limit: int = 5, source: str = "") -> str:
+    """Knowledge for a bot answer: context text, "" (nothing relevant or unavailable) or "__NO_KB__"
+    (the workspace has no knowledge the bot may use). With KB_RETRIEVAL_BACKEND=v2 it comes from
+    GridScan Agent V2 only; when V2 can't answer there is no knowledge for that answer (never a
+    silent fall back to the database)."""
+    if agentconn.retrieval_backend() == "v2":
+        return await _v2_search_knowledge(query, instance_id, source)
     if not _paradedb_bm25_ready:
         logger.error("search_knowledge: BM25 index not ready, returning empty context")
         return ""
@@ -1033,10 +1053,11 @@ async def search_knowledge(query: str, instance_id: str, limit: int = 5) -> str:
             async with _paradedb_pool.acquire() as conn:
                 rows = await conn.fetch(
                     """
-                    SELECT title, content, priority
-                    FROM   knowledge_sources_index
-                    WHERE  instance_id = $1 AND is_active = true
-                    ORDER  BY priority DESC, created_at DESC
+                    SELECT s.title, s.content, s.priority
+                    FROM   knowledge_sources_index s
+                    WHERE  s.instance_id = $1 AND s.is_active = true
+                    """ + _kb_public_sql() + """
+                    ORDER  BY s.priority DESC, s.created_at DESC
                     LIMIT  100
                     """,
                     instance_id,
@@ -1060,17 +1081,48 @@ async def search_knowledge(query: str, instance_id: str, limit: int = 5) -> str:
 
     try:
         bm25_query = _kb_bm25_query(safe_query)
-        rows = await _kb_bm25_rows(instance_id, bm25_query) if bm25_query else []
-        vector_rows = await _kb_vector_search(query, instance_id)
+        rows = await _kb_bm25_rows(instance_id, bm25_query, _kb_public_sql()) if bm25_query else []
+        vector_rows = await _kb_vector_search(query, instance_id, _kb_public_sql())
         if not rows and not vector_rows:
             logger.debug("No BM25 or vector match for query=%r instance=%s", query, instance_id)
             # No match: tell an empty knowledge base apart from a miss, so an instance
             # with no active entries refuses instead of offering general knowledge.
-            return "" if await _kb_has_active_entries(instance_id) else "__NO_KB__"
+            return "" if await _kb_has_active_entries(instance_id, public_only=True) else "__NO_KB__"
         return _kb_context(_kb_fuse([dict(r) for r in rows], vector_rows), query, instance_id)
     except Exception as e:
         logger.error(f"ParadeDB search error: {e}")
         return ""
+
+
+async def _v2_search_knowledge(query: str, instance_id: str, source: str = "") -> str:
+    """Knowledge for a bot answer from GridScan Agent V2 (POST /api/evidence), formatted like the
+    direct search's context so the prompt and its rules are unchanged. Logged as a knowledge lookup."""
+    result = await agentconn.evidence(query, instance_id, limit=KB_CONTEXT_PARTS)
+    hits = result["hits"]
+    if result["ok"] and not hits:
+        context = "__NO_KB__" if result.get("knowledge_available") is False else ""
+    elif result["ok"]:
+        context = _kb_context(hits, query, instance_id, backend="gridscan_agent_v2")
+    else:
+        context = ""     # no knowledge for this answer; never the database instead
+        logger.error(f"search_knowledge instance={instance_id} backend=gridscan_agent_v2 unavailable: {result['error']}")
+    classes: dict = {}
+    for h in hits:
+        classes[h.get("data_class") or "?"] = classes.get(h.get("data_class") or "?", 0) + 1
+    try:
+        await db.api_lookup_log.insert_one({
+            "instance_id": instance_id, "lookup_id": None, "integration_id": None, "endpoint_id": "GridScan Agent",
+            "source": source or "bot", "type": "knowledge_evidence", "kind": "knowledge",
+            "status": "ok" if result["ok"] and hits else "no_result" if result["ok"] else "unavailable",
+            "reason": result.get("error") or None, "http_status": result.get("http_status"),
+            "duration_ms": result.get("duration_ms"), "apis": ["cardano_kb"] if result["ok"] else [],
+            "agent_calls": [{"tool": "cardano_kb_searchHybrid", "status": result.get("http_status"), "ok": bool(result["ok"]),
+                             "ms": result.get("duration_ms")}],
+            "evidence": {"count": len(hits), "classes": classes}, "raw": False,
+            "at": datetime.now(timezone.utc).isoformat()})
+    except Exception as e:
+        logger.warning(f"Knowledge lookup log failed: {e}")
+    return context
 
 
 # ── Grouped search for Zendesk suggested replies (spec 012) ──
@@ -1958,7 +2010,7 @@ async def _discord_reply(instance_id: str, live_cfg: dict, user_text: str, sessi
             extras["redemption"] = True
         return step["reply"]
     offer = step.get("offer")
-    knowledge = await search_knowledge(user_text, instance_id)
+    knowledge = await search_knowledge(user_text, instance_id, source="discord")
     passive_msg = live_cfg.get("passive_mode", False) and not is_mentioned and not is_dm
     looked = {"context": "", "reply": None, "hint": ""} if passive_msg or offer \
         else await _api_lookup_context(instance_id, user_text, bot_config, "discord", conversation=f"discord:{author_id}:{channel_id}",
@@ -2811,11 +2863,38 @@ async def _agent_connection_check(instance_id: str) -> dict:
     probes = [{"label": "Health", "url": f"GET {url}/api/health", "http_status": h["http_status"],
                "message": h["message"], "duration_ms": h["duration_ms"]}]
     chat = {"ok": False}
+    upstream: dict = {}
+    auth_ok = True
     if h["ok"]:
-        chat = await agentconn.chat("/tools", agentconn.session_id(instance_id, "connection-test"), url, timeout=30)
+        chat = await agentconn.chat("/tools", agentconn.session_id(instance_id, "connection-test"), url, timeout=30,
+                                    workspace=instance_id)
         probes.append({"label": "Chat endpoint", "url": f"POST {url}/api/chat", "http_status": chat["http_status"],
                        "message": "Answered" if chat["ok"] else chat["error"], "duration_ms": chat["duration_ms"]})
-    ok = bool(h["ok"] and chat["ok"])
+        me = await agentconn.whoami(instance_id)
+        if me["ok"] and (me["data"] or {}).get("caller_id"):
+            d = me["data"]
+            msg = (f"BridgeBot's key is accepted as {d['caller_id']} ({d.get('knowledge_tier')} knowledge: "
+                   f"{', '.join(d.get('knowledge_classes') or [])}) for this workspace")
+        elif me["ok"]:
+            msg = "The agent accepts BridgeBot's key (it has one shared key, no per-application limits)"
+        else:
+            msg, auth_ok = me["error"], False
+        probes.append({"label": "Authentication", "url": f"GET {url}/api/caller", "http_status": me["http_status"],
+                       "message": msg, "duration_ms": me["duration_ms"]})
+        st = await agentconn.service_status(instance_id, deep=True)
+        if st["ok"]:
+            for api_id, info in ((st["data"] or {}).get("apis") or {}).items():
+                a = info.get("auth") or {}
+                upstream[api_id] = {"name": info.get("name"), "reachable": info.get("reachable"), "auth_ok": a.get("ok"),
+                                    "status_code": a.get("status_code"), "duration_ms": a.get("duration_ms"), "tools": info.get("tools")}
+                state = "reachable" if info.get("reachable") else "not reachable"
+                cred = "credentials accepted" if a.get("ok") else f"credentials refused or failed (HTTP {a.get('status_code')})"
+                probes.append({"label": info.get("name") or api_id, "url": f"GET {url}/api/status?deep=true",
+                               "http_status": a.get("status_code"), "message": f"{state}; {cred}", "duration_ms": a.get("duration_ms")})
+        else:
+            probes.append({"label": "Upstream APIs", "url": f"GET {url}/api/status?deep=true", "http_status": st["http_status"],
+                           "message": st["error"] or "not available", "duration_ms": st["duration_ms"]})
+    ok = bool(h["ok"] and chat["ok"] and auth_ok and all(u.get("reachable") and u.get("auth_ok") for u in upstream.values()))
     tools, kb_tools = h.get("tools_loaded"), h.get("kb_tools")
     if ok:
         msg = (f"Agent is up with {tools} Gridscan API endpoints loaded" if tools else
@@ -2826,14 +2905,49 @@ async def _agent_connection_check(instance_id: str) -> dict:
         reach = {"state": "unhealthy", "message": h["message"] if not h["ok"] else f"Chat endpoint: {chat.get('error')}"}
     else:
         reach = {"state": "unreachable", "message": h["message"]}
+    if h["ok"] and not ok and reach["state"] == "reachable":
+        reach = {"state": "degraded", "message": "The agent is up, but a check failed: see the details below."}
     return {"ok": ok, "kind": agentconn.KIND, "reachability": reach, "tools_loaded": tools, "kb_tools": kb_tools,
-            "credentials": {"state": "not_required", "message": "The agent holds its own Gridscan key."}, "probes": probes}
+            "upstream": upstream,
+            "credentials": {"state": "not_required", "message": "The agent holds its own Gridscan and Knowledge Base keys."},
+            "probes": probes}
 
 
 @api_router.get("/api-integrations/activity")
 async def api_lookup_activity(instance_id: str = Depends(get_instance_access)):
     docs = await db.api_lookup_log.find({"instance_id": instance_id}, {"_id": 0}).sort("at", -1).to_list(50)
     return {"activity": docs}
+
+
+@api_router.get("/api-integrations/usage")
+async def api_lookup_usage(days: int = 7, instance_id: str = Depends(get_instance_access)):
+    """Lookups through GridScan Agent by request type, API and outcome, from the existing lookup log."""
+    days = max(1, min(int(days), 30))
+    since = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
+    docs = await db.api_lookup_log.find({"instance_id": instance_id, "at": {"$gte": since}},
+                                        {"_id": 0, "kind": 1, "type": 1, "status": 1, "apis": 1, "agent_calls": 1,
+                                         "duration_ms": 1}).to_list(20000)
+    by_kind: dict = {}
+    by_api: dict = {}
+    by_status: dict = {}
+    total_ms, timed = 0, 0
+    for d in docs:
+        kind = d.get("kind") or ("legacy" if not d.get("type") else "none")
+        status = d.get("status") or "unknown"
+        k = by_kind.setdefault(kind, {"total": 0})
+        k["total"] += 1
+        k[status] = k.get(status, 0) + 1
+        by_status[status] = by_status.get(status, 0) + 1
+        for c in d.get("agent_calls") or []:
+            api = "cardano_kb" if str(c.get("tool") or "").startswith("cardano_kb_") else "gridscan"
+            a = by_api.setdefault(api, {"calls": 0, "ok": 0, "failed": 0})
+            a["calls"] += 1
+            a["ok" if c.get("ok") else "failed"] += 1
+        if isinstance(d.get("duration_ms"), (int, float)):
+            total_ms += d["duration_ms"]
+            timed += 1
+    return {"days": days, "total": len(docs), "by_kind": by_kind, "by_api": by_api, "by_status": by_status,
+            "avg_duration_ms": int(total_ms / timed) if timed else None}
 
 
 _gridscan_agent_errors: dict = {}  # instance_id -> the latest failed lookup (also in llm_usage)
@@ -2854,10 +2968,28 @@ async def gridscan_agent_status(instance_id: str = Depends(get_instance_access))
     if last_fail and detail and detail["at"] >= last_fail["timestamp"]:
         last_fail = {**last_fail, "error": detail["error"]}
     day = key_usage.since(1)
+    service, caller = {}, {}
+    if health.get("ok"):
+        st, me = await asyncio.gather(agentconn.service_status(instance_id), agentconn.whoami(instance_id))
+        if st["ok"]:
+            d = st["data"] or {}
+            service = {"version": d.get("version"), "revision": d.get("revision"), "uptime_seconds": d.get("uptime_seconds"),
+                       "tools_total": d.get("tools_total"), "duration_ms": st["duration_ms"],
+                       "apis": {k: {"name": v.get("name"), "tools": v.get("tools"), "healthy": v.get("healthy"),
+                                    "circuit_breaker": v.get("circuit_breaker")} for k, v in (d.get("apis") or {}).items()}}
+        else:
+            service = {"error": st["error"]}
+        caller = ({"authenticated": True, **{k: (me["data"] or {}).get(k) for k in
+                   ("caller_id", "knowledge_tier", "knowledge_classes", "workspace", "mode")}}
+                  if me["ok"] else {"authenticated": False, "error": me["error"]})
     return {
         "configured": bool(agentconn.agent_url()),
         "url": agentconn.agent_url(),
         "token_configured": bool((os.environ.get("GRIDSCAN_AGENT_TOKEN") or "").strip()),
+        "retrieval_backend": agentconn.retrieval_backend(),
+        "service": service,
+        "caller": caller,
+        "last_check": {k: (agent or {}).get("connection_check", {}).get(k) for k in ("ok", "checked_at", "upstream")} if agent else None,
         "health": health,
         "bot_access": bool(config.get("api_lookups_enabled")),
         "connected": bool(agent and agent.get("bot_enabled")),
@@ -2890,7 +3022,7 @@ _REPLY_FORMAT = {
 async def _agent_chat(instance_id: str, config: dict, message: str, session: str, source: str) -> dict:
     """One GridScan Agent chat for a lookup, with the API Integrations key when set, logged in llm_usage."""
     key = key_usage.gridscan_key(config)
-    result = await agentconn.chat(message, session, api_key=key or None)
+    result = await agentconn.chat(message, session, api_key=key or None, workspace=instance_id)
     tokens = result.get("tokens_used") or {}
     in_tok, out_tok = int(tokens.get("input") or 0), int(tokens.get("output") or 0)
     if not result.get("ok") or in_tok or out_tok:    # a "/tools" answer or a reply from memory costs nothing
@@ -2934,12 +3066,15 @@ async def _agent_lookup_context(instance_id: str, text: str, source: str, conver
     calls = agentconn.call_summary(result.get("tool_calls") or [])
     status = ("unavailable" if not result.get("ok") else "no_call" if not calls
               else "ok" if all(c["ok"] for c in calls) else "partial")
+    used = agentconn.sources(result) if result.get("ok") else {"used": [], "unavailable": []}
     if source == "web":
         out["lookup"] = {"provider": "GridScan Agent", "status": status, "calls": len(calls)}
     try:
         await db.api_lookup_log.insert_one({
             "instance_id": instance_id, "lookup_id": None, "integration_id": doc["id"], "endpoint_id": "GridScan Agent",
-            "source": source, "status": status, "reason": result.get("error") or None, "http_status": result.get("http_status"),
+            "source": source, "type": "agent_chat", "kind": agentconn.lookup_kind(used["used"]) if calls else "none",
+            "apis": used["used"], "apis_unavailable": used["unavailable"],
+            "status": status, "reason": result.get("error") or None, "http_status": result.get("http_status"),
             "duration_ms": result.get("duration_ms"), "agent_calls": calls, "raw": raw,
             "at": datetime.now(timezone.utc).isoformat()})
     except Exception as e:
@@ -2992,7 +3127,7 @@ async def send_chat_message(body: ChatMessage):
     session_id = body.session_id or str(uuid.uuid4())
     instance_id = body.instance_id or "default"
     bot_config = await db.bot_config.find_one({"instance_id": instance_id}, {"_id": 0}) or {}
-    knowledge = await search_knowledge(body.message, instance_id)
+    knowledge = await search_knowledge(body.message, instance_id, source="web")
     looked = await _api_lookup_context(instance_id, body.message, bot_config, "web", conversation=f"web:{session_id}")
     lookup = looked["context"]
     if knowledge == "__NO_KB__" and lookup:
@@ -4548,7 +4683,7 @@ async def external_chat(
     instance_id = key_ctx["instance_id"]
     session_id = body.session_id or str(uuid.uuid4())
     bot_config = await db.bot_config.find_one({"instance_id": instance_id}, {"_id": 0}) or {}
-    knowledge = await search_knowledge(body.message, instance_id)
+    knowledge = await search_knowledge(body.message, instance_id, source="api")
     looked = await _api_lookup_context(instance_id, body.message, bot_config, "api", conversation=f"api:{session_id}")
     lookup = looked["context"]
     if knowledge == "__NO_KB__" and lookup:
@@ -5787,6 +5922,10 @@ async def zendesk_draft_note(ticket_id: int, instance_id: str = Depends(get_inst
         return {"draft": ticketagent.draft_text(result), "evidence": ticketagent.evidence_view(result),
                 "engine": ticketagent.ENGINE_EXTERNAL, "status": solution.get("status"),
                 "reason": solution.get("reason") or ""}
+    if agentconn.retrieval_backend() == "v2":
+        # Knowledge retrieval goes through GridScan Agent V2; the built-in draft searches the database
+        # directly, so it is not used. Ticket drafts come from the Ticket Agent (TICKET_AGENT_URL).
+        raise HTTPException(503, "Suggested solutions need the Ticket Agent: it isn't configured on this server.")
     requester_id = ticket.get("requester_id")
     requester_updates = [
         comment["body"] for comment in history

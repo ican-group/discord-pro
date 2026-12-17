@@ -45,10 +45,22 @@ def agent_url() -> str:
     return (os.environ.get("GRIDSCAN_AGENT_URL") or "").strip().rstrip("/")
 
 
-def _headers() -> Dict[str, str]:
+def _headers(workspace: Optional[str] = None) -> Dict[str, str]:
     token = (os.environ.get("GRIDSCAN_AGENT_TOKEN") or "").strip()
-    # GridScan Agent checks X-API-Key (its AGENT_API_KEY); Bearer is kept for anything that expects it.
-    return {"Authorization": f"Bearer {token}", "X-API-Key": token} if token else {}
+    # GridScan Agent checks X-API-Key (its AGENT_API_KEY or, with per-application keys, BridgeBot's own
+    # key); Bearer is kept for anything that expects it. X-Workspace-Id names the workspace the request
+    # is for: the agent checks the key may act for it and limits knowledge and sessions to it.
+    h = {"Authorization": f"Bearer {token}", "X-API-Key": token} if token else {}
+    if workspace:
+        h["X-Workspace-Id"] = str(workspace)
+    return h
+
+
+def retrieval_backend() -> str:
+    """Where bot answers get their knowledge: "v2" (GridScan Agent V2, which searches the Cardano
+    Knowledge Base with the limits of BridgeBot's key) or "paradedb" (the previous direct search, kept
+    for rollback). Set by the operator: KB_RETRIEVAL_BACKEND."""
+    return "v2" if (os.environ.get("KB_RETRIEVAL_BACKEND") or "").strip().lower() == "v2" else "paradedb"
 
 
 def session_id(instance_id: str, conversation: str) -> str:
@@ -134,7 +146,7 @@ async def health(base: Optional[str] = None) -> Dict[str, Any]:
 
 
 async def chat(message: str, session: str, base: Optional[str] = None, timeout: float = CHAT_TIMEOUT,
-               api_key: Optional[str] = None) -> Dict[str, Any]:
+               api_key: Optional[str] = None, workspace: Optional[str] = None) -> Dict[str, Any]:
     """POST /api/chat. Returns the agent's JSON plus ``ok``, ``http_status``, ``duration_ms`` and
     ``error`` (a short reason when not ok). ``api_key``: the workspace's API Integrations key (spec
     033), used by the agent for this request only; without it the agent uses its own."""
@@ -144,7 +156,7 @@ async def chat(message: str, session: str, base: Optional[str] = None, timeout: 
     try:
         async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as client:
             body = {"message": message, "session_id": session, **({"api_key": api_key} if api_key else {})}
-            r = await client.post(f"{base}/api/chat", json=body, headers=_headers())
+            r = await client.post(f"{base}/api/chat", json=body, headers=_headers(workspace))
         out["http_status"] = r.status_code
         if r.status_code != 200:
             detail = ""
@@ -158,7 +170,8 @@ async def chat(message: str, session: str, base: Optional[str] = None, timeout: 
             out.update(reply=data.get("reply") or "", tool_calls=data.get("tool_calls") or [],
                        raw_json=data.get("raw_json"), tokens_used=data.get("tokens_used") or {},
                        model=data.get("model"), key_source=data.get("key_source"),
-                       apis_used=data.get("apis_used"), ok=True)   # None: a V1 agent, which only has Gridscan
+                       apis_used=data.get("apis_used"), evidence=data.get("evidence") or [],
+                       ok=True)   # apis_used None: a V1 agent, which only has Gridscan
             if (out["reply"] or "").startswith("LLM error:"):     # the agent reports its own model failures this way
                 out["ok"], out["error"] = False, "the agent's model call failed"
     except httpx.TimeoutException:
@@ -169,6 +182,74 @@ async def chat(message: str, session: str, base: Optional[str] = None, timeout: 
         out["error"] = "the answer wasn't JSON"
     out["duration_ms"] = int((time.monotonic() - t0) * 1000)
     return out
+
+
+async def _get_json(path: str, workspace: Optional[str], timeout: float, method: str = "GET",
+                    body: Optional[dict] = None, base: Optional[str] = None) -> Dict[str, Any]:
+    """One JSON call to the agent: ``{ok, http_status, data, error, duration_ms}``."""
+    base = base or agent_url()
+    t0 = time.monotonic()
+    out: Dict[str, Any] = {"ok": False, "http_status": None, "data": None, "error": ""}
+    if not base:
+        out.update(error="GRIDSCAN_AGENT_URL isn't set on this server", duration_ms=0)
+        return out
+    try:
+        async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as client:
+            r = await client.request(method, f"{base}{path}", json=body, headers=_headers(workspace))
+        out["http_status"] = r.status_code
+        data = r.json() if r.headers.get("content-type", "").startswith("application/json") else None
+        if r.status_code == 200 and isinstance(data, dict):
+            out.update(ok=True, data=data)
+        else:
+            detail = str((data or {}).get("detail") or "")[:200] if isinstance(data, dict) else ""
+            out["error"] = f"HTTP {r.status_code}" + (f": {detail}" if detail else "")
+    except httpx.TimeoutException:
+        out["error"] = "timed out"
+    except httpx.HTTPError as exc:
+        out["error"] = f"can't connect ({type(exc).__name__})"
+    except ValueError:
+        out["error"] = "the answer wasn't JSON"
+    out["duration_ms"] = int((time.monotonic() - t0) * 1000)
+    return out
+
+
+EVIDENCE_TIMEOUT = 30.0
+
+
+async def evidence(query: str, workspace: str, limit: int = 12, groups: Optional[List[str]] = None) -> Dict[str, Any]:
+    """Knowledge for a bot answer from GridScan Agent V2 (POST /api/evidence): the agent chooses the
+    search, limited to the workspace and the knowledge classes BridgeBot's key may see.
+    ``{ok, hits, knowledge_available, error, duration_ms}``; nothing is searched anywhere else."""
+    body = {"query": (query or "")[:1000], "limit": limit, **({"groups": groups} if groups else {})}
+    r = await _get_json("/api/evidence", workspace, EVIDENCE_TIMEOUT, "POST", body)
+    data = r.get("data") or {}
+    hits: List[Dict[str, Any]] = []
+    for g in (data.get("groups") or {}).values():
+        hits.extend(h for h in g if isinstance(h, dict))
+    errors = data.get("errors") or {}
+    ok = bool(r["ok"]) and not (errors and not hits)
+    return {"ok": ok, "hits": hits, "knowledge_available": data.get("knowledge_available"),
+            "error": r["error"] or ("; ".join(str((e or {}).get("message"))[:120] for e in errors.values()) if errors else ""),
+            "http_status": r["http_status"], "duration_ms": r["duration_ms"]}
+
+
+async def service_status(workspace: Optional[str] = None, deep: bool = False, timeout: float = HEALTH_TIMEOUT) -> Dict[str, Any]:
+    """GET /api/status: version, tool counts per API and their state; with deep, the agent also checks
+    each upstream API and its own credentials for it (no knowledge or chain data is returned)."""
+    return await _get_json(f"/api/status{'?deep=true' if deep else ''}", workspace, 30.0 if deep else timeout)
+
+
+async def whoami(workspace: Optional[str] = None) -> Dict[str, Any]:
+    """GET /api/caller: which application the agent takes BridgeBot's key for, and its limits."""
+    return await _get_json("/api/caller", workspace, HEALTH_TIMEOUT)
+
+
+def lookup_kind(apis: List[str]) -> str:
+    """blockchain, knowledge, combined or none, from the APIs an answer's evidence came from."""
+    s = set(apis or [])
+    if {"gridscan", "cardano_kb"} <= s:
+        return "combined"
+    return "blockchain" if "gridscan" in s else "knowledge" if "cardano_kb" in s else "none"
 
 
 # ─────────────────────────────── results ───────────────────────────────
