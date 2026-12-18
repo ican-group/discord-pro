@@ -377,6 +377,20 @@ async def get_instance_access(
     return await _verify_instance_access(x_instance_id, current_user)
 
 
+KB_ADMIN_ONLY = "Only an administrator can change the knowledge base. Regular users can view it."
+
+
+async def get_kb_admin_access(
+    x_instance_id: Optional[str] = Header(None, alias="X-Instance-ID"),
+    current_user: dict = Depends(get_current_user)
+) -> str:
+    """Spec 046: regular users can only view the knowledge base; adding, editing, deleting,
+    importing, exporting and category changes need an administrator (superadmin)."""
+    if current_user["role"] != "superadmin":
+        raise HTTPException(status_code=403, detail=KB_ADMIN_ONLY)
+    return await _verify_instance_access(x_instance_id, current_user)
+
+
 def _hash_api_key(raw_key: str) -> str:
     return hashlib.sha256(raw_key.encode()).hexdigest()
 
@@ -3546,7 +3560,7 @@ async def get_knowledge_sources(instance_id: str = Depends(get_instance_access))
 
 
 @api_router.post("/knowledge/sources/faq")
-async def add_faq(entry: FAQEntry, instance_id: str = Depends(get_instance_access)):
+async def add_faq(entry: FAQEntry, instance_id: str = Depends(get_kb_admin_access)):
     content, report = kb_clean.clean_manual(entry.content)  # spec 042
     if not content:
         raise HTTPException(status_code=400, detail="The content is empty after removing images and blank space.")
@@ -3585,7 +3599,7 @@ def _canonical_url(raw: str) -> str:
 
 
 @api_router.post("/knowledge/sources/url")
-async def scrape_url_source(entry: URLEntry, instance_id: str = Depends(get_instance_access)):
+async def scrape_url_source(entry: URLEntry, instance_id: str = Depends(get_kb_admin_access)):
     try:
         canonical = _canonical_url(entry.url)
         existing = await _pg_find_by_canonical_url(instance_id, canonical)
@@ -3671,6 +3685,8 @@ async def upload_document(
     authorization: Optional[str] = Header(None)
 ):
     current_user = await get_current_user(authorization)
+    if current_user["role"] != "superadmin":  # spec 046
+        raise HTTPException(status_code=403, detail=KB_ADMIN_ONLY)
     instance_id = await _verify_instance_access(x_instance_id, current_user)
     try:
         content_bytes = await file.read()
@@ -3710,7 +3726,7 @@ async def upload_document(
 
 
 @api_router.delete("/knowledge/sources/{source_id}")
-async def delete_source(source_id: str, instance_id: str = Depends(get_instance_access)):
+async def delete_source(source_id: str, instance_id: str = Depends(get_kb_admin_access)):
     deleted = await _pg_delete_source(source_id, instance_id)
     if not deleted:
         raise HTTPException(status_code=404, detail="Source not found")
@@ -3719,7 +3735,7 @@ async def delete_source(source_id: str, instance_id: str = Depends(get_instance_
 
 
 @api_router.patch("/knowledge/sources/{source_id}/toggle")
-async def toggle_source(source_id: str, instance_id: str = Depends(get_instance_access)):
+async def toggle_source(source_id: str, instance_id: str = Depends(get_kb_admin_access)):
     source = await _pg_fetch_source(source_id, instance_id)
     if not source:
         raise HTTPException(status_code=404, detail="Source not found")
@@ -3740,7 +3756,7 @@ class SourceUpdate(BaseModel):
     category: Optional[str] = Field(None, max_length=KB_CATEGORY_CHARS)
 
 @api_router.patch("/knowledge/sources/{source_id}/priority")
-async def update_source_priority(source_id: str, body: PriorityUpdate, instance_id: str = Depends(get_instance_access)):
+async def update_source_priority(source_id: str, body: PriorityUpdate, instance_id: str = Depends(get_kb_admin_access)):
     updated = await _pg_update_source(source_id, instance_id, {"priority": body.priority})
     if not updated:
         raise HTTPException(status_code=404, detail="Source not found")
@@ -3748,7 +3764,7 @@ async def update_source_priority(source_id: str, body: PriorityUpdate, instance_
 
 
 @api_router.put("/knowledge/sources/{source_id}")
-async def update_source(source_id: str, body: SourceUpdate, instance_id: str = Depends(get_instance_access)):
+async def update_source(source_id: str, body: SourceUpdate, instance_id: str = Depends(get_kb_admin_access)):
     fields = {k: v for k, v in body.dict().items() if v is not None}
     if "content" in fields:  # spec 042: same light cleaning as a new FAQ; the admin's formatting is kept
         fields["content"] = kb_clean.clean_manual(fields["content"])[0]
@@ -3782,7 +3798,7 @@ async def _pg_rename_category(instance_id: str, old: str, new: str) -> int:
 
 
 @api_router.post("/knowledge/categories/rename")
-async def rename_category(body: CategoryRename, instance_id: str = Depends(get_instance_access)):
+async def rename_category(body: CategoryRename, instance_id: str = Depends(get_kb_admin_access)):
     """Spec 045: rename a category (an existing name merges the two) or remove it (to="")."""
     old, new = body.from_.strip(), _pg_text(" ".join(body.to.split()))
     if not old:
@@ -3874,7 +3890,7 @@ def _kb_part_number(row: dict) -> int | None:
 
 
 @api_router.get("/knowledge/export")
-async def export_knowledge_base(instance_id: str = Depends(get_instance_access)):
+async def export_knowledge_base(instance_id: str = Depends(get_kb_admin_access)):
     """Export every entry of the workspace in the version 1 format."""
     async with _paradedb_pool.acquire() as conn:
         rows = await conn.fetch(
@@ -3926,7 +3942,7 @@ class KBImportPayload(BaseModel):
 
 
 @api_router.post("/knowledge/import")
-async def import_knowledge_base(payload: KBImportPayload, instance_id: str = Depends(get_instance_access)):
+async def import_knowledge_base(payload: KBImportPayload, instance_id: str = Depends(get_kb_admin_access)):
     """Import a version 1 export into the selected workspace, one entry per article.
 
     Rows are grouped by group_id (rows without one are single articles) and ordered by the

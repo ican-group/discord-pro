@@ -204,7 +204,7 @@ def test_html_github_readme_beats_the_repository_chrome():
 
 def _auth(monkeypatch, saved):
     async def user(authorization):
-        return {"id": "u"}
+        return {"id": "u", "role": "superadmin"}
 
     async def access(x_instance_id, current_user):
         return "inst"

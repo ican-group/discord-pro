@@ -2,7 +2,7 @@ import { useState, useEffect, useRef, useCallback, useMemo } from "react";
 import api from "../utils/api";
 import { useAuth } from "../context/AuthContext";
 import { toast } from "sonner";
-import { Plus, Trash2, Globe, FileText, HelpCircle, ToggleLeft, ToggleRight, Loader2, ChevronUp, ChevronDown, ArrowUpCircle, Pencil, X, Save, Wrench, Download, Upload, BookOpen, Library, Type, AlignLeft, Flag, Link2, Paperclip, Folder, FolderOpen, ChevronRight, ChevronsUpDown, ChevronsDownUp, FolderInput, FolderPlus, GripVertical, Check, FolderPen, FolderMinus, AlertTriangle } from "lucide-react";
+import { Plus, Trash2, Globe, FileText, HelpCircle, ToggleLeft, ToggleRight, Loader2, ChevronUp, ChevronDown, ArrowUpCircle, Pencil, X, Save, Wrench, Download, Upload, BookOpen, Library, Type, AlignLeft, Flag, Link2, Paperclip, Folder, FolderOpen, ChevronRight, ChevronsUpDown, ChevronsDownUp, FolderInput, FolderPlus, GripVertical, Check, FolderPen, FolderMinus, AlertTriangle, Eye } from "lucide-react";
 import { DropdownMenu, DropdownMenuTrigger, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator } from "../components/ui/dropdown-menu";
 import { colors, fonts, T, onFocus, onBlur, rowEnter, rowLeave } from "../theme";
 import { TAB_SCALE, PAGE_COLUMN, S, RadioCard, Row, PageHeader, TabBar, SummaryItem, SummaryDivider, SummaryBar, OutlineButton,
@@ -278,6 +278,53 @@ function CategoryDialog({ mode, name, count, categories, onClose, onDone }) {
   );
 }
 
+// Spec 046: what a regular user sees for an entry: everything, nothing editable.
+function ViewModal({ source, onClose }) {
+  const field = (label, value) => (
+    <div>
+      <p style={T.label}>{label}</p>
+      <div style={{ fontFamily: fonts.body, fontSize: "14px", color: colors.text.primary, wordBreak: "break-word" }}>{value}</div>
+    </div>
+  );
+  return (
+    <div style={{ position: "fixed", inset: 0, zIndex: 1000, backgroundColor: "rgba(0,0,0,0.6)", backdropFilter: "blur(4px)",
+      display: "flex", alignItems: "center", justifyContent: "center" }} onClick={onClose}>
+      <div onClick={e => e.stopPropagation()} data-testid="view-source-modal" tabIndex={-1}
+        onKeyDown={e => { if (e.key === "Escape") onClose(); }}
+        style={{ width: "100%", maxWidth: "640px", maxHeight: "85vh", overflowY: "auto", backgroundColor: colors.bg.surface,
+          border: `1px solid ${colors.border.default}`, borderRadius: "14px", padding: "28px" }}>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: "12px", marginBottom: "20px" }}>
+          <div style={{ display: "flex", alignItems: "center", gap: "10px", minWidth: 0 }}>
+            <Eye size={16} color={colors.brand.cyan} style={{ flexShrink: 0 }} />
+            <h2 style={{ fontFamily: fonts.heading, fontSize: "17px", fontWeight: 600, color: colors.text.primary, margin: 0 }}>{source.title}</h2>
+          </div>
+          <button onClick={onClose} aria-label="Close" data-testid="view-modal-close"
+            style={{ background: "none", border: "none", cursor: "pointer", color: colors.text.secondary, padding: "4px" }}>
+            <X size={18} />
+          </button>
+        </div>
+        <div style={{ display: "grid", gap: "16px" }}>
+          <div style={{ display: "flex", gap: "8px", flexWrap: "wrap" }}>
+            <TypeBadge type={source.type} /><PriorityBadge priority={source.priority || 0} />
+            <span style={{ fontFamily: fonts.mono, fontSize: "11px", color: source.is_active ? colors.brand.success : colors.text.muted }}>
+              {source.is_active ? "ACTIVE" : "OFF"}
+            </span>
+          </div>
+          {field("Category", categoryOf(source))}
+          {source.url && field("URL", <a href={source.url} target="_blank" rel="noreferrer" style={{ color: colors.brand.light }}>{source.url}</a>)}
+          {source.filename && field("File", source.filename)}
+          {field("Content", (
+            <div data-testid="view-content" style={{ whiteSpace: "pre-wrap", fontSize: "13px", lineHeight: 1.6, color: colors.text.secondary,
+              backgroundColor: colors.bg.base, border: `1px solid ${colors.border.subtle}`, borderRadius: "10px", padding: "14px 16px" }}>
+              {source.content}
+            </div>
+          ))}
+        </div>
+      </div>
+    </div>
+  );
+}
+
 function EditModal({ source, categories, onClose, onSaved }) {
   const [title, setTitle] = useState(source.title || "");
   const [category, setCategory] = useState(source.category || "");
@@ -384,7 +431,9 @@ function EditModal({ source, categories, onClose, onSaved }) {
 }
 
 export default function KnowledgeBase() {
-  const { selectedInstance } = useAuth();
+  const { selectedInstance, user } = useAuth();
+  // Spec 046: regular users can only view the knowledge base; the server enforces the same.
+  const canEdit = user?.role === "superadmin";
   const instanceId = selectedInstance?.id;
   const [activeTab, setActiveTab] = useState("sources");
   const [sources, setSources] = useState([]);
@@ -400,6 +449,7 @@ export default function KnowledgeBase() {
   const [openCategories, setOpenCategories] = useState(() => new Set());
   const [dragOver, setDragOver] = useState(null);       // folder a row is being dragged over
   const [movingToNew, setMovingToNew] = useState(null); // row waiting for a new category name
+  const [viewing, setViewing] = useState(null);
   const [categoryAction, setCategoryAction] = useState(null); // { mode: "rename" | "remove", name, count }
   const [exporting, setExporting] = useState(false);
   const [importing, setImporting] = useState(false);
@@ -595,10 +645,13 @@ export default function KnowledgeBase() {
 
   const tabs = [
     { id: "sources", label: `Sources (${sources.length})`, icon: Library },
-    { id: "faq", label: "Add FAQ / Tech Note", icon: HelpCircle },
-    { id: "url", label: "Scrape URL", icon: Globe },
-    { id: "document", label: "Upload document", icon: FileText },
+    ...(canEdit ? [
+      { id: "faq", label: "Add FAQ / Tech Note", icon: HelpCircle },
+      { id: "url", label: "Scrape URL", icon: Globe },
+      { id: "document", label: "Upload document", icon: FileText },
+    ] : []),
   ];
+  const tab = canEdit ? activeTab : "sources";
   const typeCounts = sources.reduce((acc, src) => { acc[src.type] = (acc[src.type] || 0) + 1; return acc; }, {});
   const activeCount = sources.filter(src => src.is_active).length;
 
@@ -619,20 +672,28 @@ export default function KnowledgeBase() {
                 .map(([t, l]) => `${typeCounts[t] || 0} ${l}${typeCounts[t] === 1 ? "" : "s"}`).join(" · ")}
             </span>} />
         </div>
-        <input ref={importRef} type="file" accept="application/json,.json" onChange={handleImportFile}
-          style={{ display: "none" }} data-testid="kb-import-input" />
-        <OutlineButton icon={importing ? Loader2 : Upload} onClick={() => importRef.current?.click()} testId="kb-import-btn">
-          {importing ? "Importing…" : "Import"}
-        </OutlineButton>
-        <OutlineButton icon={exporting ? Loader2 : Download} onClick={() => { if (!exporting && sources.length) handleExport(); }} testId="kb-export-btn">
-          Export
-        </OutlineButton>
+        {canEdit ? (<>
+          <input ref={importRef} type="file" accept="application/json,.json" onChange={handleImportFile}
+            style={{ display: "none" }} data-testid="kb-import-input" />
+          <OutlineButton icon={importing ? Loader2 : Upload} onClick={() => importRef.current?.click()} testId="kb-import-btn">
+            {importing ? "Importing…" : "Import"}
+          </OutlineButton>
+          <OutlineButton icon={exporting ? Loader2 : Download} onClick={() => { if (!exporting && sources.length) handleExport(); }} testId="kb-export-btn">
+            Export
+          </OutlineButton>
+        </>) : (
+          <span data-testid="kb-view-only" title="Only an administrator can change the knowledge base"
+            style={{ display: "inline-flex", alignItems: "center", gap: "6px", padding: "8px 14px", borderRadius: "10px",
+              border: `1px solid ${colors.border.default}`, fontFamily: fonts.body, fontSize: "13px", color: colors.text.secondary }}>
+            <Eye size={14} />View only
+          </span>
+        )}
       </SummaryBar>
 
-      <TabBar label="Knowledge Base" tabs={tabs} value={activeTab} onChange={setActiveTab} testPrefix="tab" />
+      <TabBar label="Knowledge Base" tabs={tabs} value={tab} onChange={setActiveTab} testPrefix="tab" />
 
       {/* FAQ / Tech Note */}
-      {activeTab === "faq" && (
+      {tab === "faq" && (
         <div style={{ ...S.card, padding: "6px 28px", marginTop: "30px" }}>
           <Row first icon={typeIcon[faq.type]} title="Entry type" desc="Stored, searched and edited the same way; only the label differs." testId="kb-entry-type">
             <div role="radiogroup" aria-label="Entry type" style={{ display: "grid", gridTemplateColumns: "repeat(2, minmax(0, 1fr))", gap: "18px" }}>
@@ -667,7 +728,7 @@ export default function KnowledgeBase() {
       )}
 
       {/* URL scraper */}
-      {activeTab === "url" && (
+      {tab === "url" && (
         <div style={{ ...S.card, padding: "6px 28px", marginTop: "30px" }}>
           <Row first icon={Link2} title="URL" desc="The page's content is extracted and indexed for the bot to learn from.">
             <input style={formInput} value={urlEntry.url} onChange={e => setUrlEntry(p => ({ ...p, url: e.target.value }))}
@@ -693,7 +754,7 @@ export default function KnowledgeBase() {
       )}
 
       {/* Document upload */}
-      {activeTab === "document" && (
+      {tab === "document" && (
         <div style={{ ...S.card, padding: "6px 28px", marginTop: "30px" }}>
           <Row first icon={Type} title="Title" desc="Required.">
             <input style={formInput} value={docTitle} onChange={e => setDocTitle(e.target.value)}
@@ -719,7 +780,7 @@ export default function KnowledgeBase() {
       )}
 
       {/* Sources */}
-      {activeTab === "sources" && (
+      {tab === "sources" && (
       <div style={{ ...S.card, overflow: "hidden", marginTop: "30px", ...TAB_SCALE }} data-testid="kb-sources">
         <div style={{ padding: "16px 20px", borderBottom: `1px solid ${colors.border.default}`, display: "flex", justifyContent: "space-between", alignItems: "center" }}>
           <p style={{ fontFamily: fonts.heading, fontSize: "15px", fontWeight: "600", color: colors.text.primary, margin: 0 }}>
@@ -744,7 +805,7 @@ export default function KnowledgeBase() {
         </div>
         {sources.length === 0 ? (
           <div style={{ padding: "48px", textAlign: "center" }}>
-            <p style={{ fontFamily: fonts.body, color: colors.text.secondary, fontSize: "14px" }}>No knowledge sources yet. Add your first one with the Add FAQ / Tech Note, Scrape URL or Upload document tab.</p>
+            <p style={{ fontFamily: fonts.body, color: colors.text.secondary, fontSize: "14px" }}>{canEdit ? "No knowledge sources yet. Add your first one with the Add FAQ / Tech Note, Scrape URL or Upload document tab." : "No knowledge sources yet."}</p>
           </div>
         ) : (
           <div data-testid="kb-categories">
@@ -756,7 +817,7 @@ export default function KnowledgeBase() {
               return (
                 <section key={group.name} data-testid="kb-category" style={{ borderBottom: `1px solid ${colors.border.subtle}` }}
                   onDragOver={e => {
-                    if (!e.dataTransfer.types.includes(KB_DRAG_TYPE)) return;
+                    if (!canEdit || !e.dataTransfer.types.includes(KB_DRAG_TYPE)) return;
                     e.preventDefault(); e.dataTransfer.dropEffect = "move";
                     if (dragOver !== group.name) setDragOver(group.name);
                   }}
@@ -765,7 +826,7 @@ export default function KnowledgeBase() {
                     const id = e.dataTransfer.getData(KB_DRAG_TYPE);
                     setDragOver(null);
                     const src = sources.find(s => s.id === id);
-                    if (src) { e.preventDefault(); moveSource(src, named ? group.name : ""); }
+                    if (src && canEdit) { e.preventDefault(); moveSource(src, named ? group.name : ""); }
                   }}>
                   <div onMouseEnter={rowEnter} onMouseLeave={rowLeave}
                     style={{ display: "flex", alignItems: "center",
@@ -775,7 +836,7 @@ export default function KnowledgeBase() {
                   <button onClick={() => toggleCategory(group.name)} aria-expanded={open} aria-controls={`kb-category-${i}`}
                     data-testid={`kb-category-toggle-${group.name}`}
                     style={{ flex: 1, minWidth: 0, display: "flex", alignItems: "center", gap: "10px",
-                      padding: named ? "14px 8px 14px 20px" : "14px 20px",
+                      padding: named && canEdit ? "14px 8px 14px 20px" : "14px 20px",
                       backgroundColor: "transparent", border: "none", cursor: "pointer", textAlign: "left" }}>
                     <ChevronRight size={16} color={colors.text.secondary}
                       style={{ flexShrink: 0, transition: "transform 0.15s ease", transform: open ? "rotate(90deg)" : "none" }} />
@@ -789,7 +850,7 @@ export default function KnowledgeBase() {
                       {active < group.sources.length ? ` · ${group.sources.length - active} off` : ""}
                     </span>
                   </button>
-                  {named && (
+                  {named && canEdit && (
                     <div style={{ display: "flex", gap: "2px", paddingRight: "14px" }}>
                       <button title="Rename category" aria-label={`Rename category ${group.name}`} data-testid={`kb-category-rename-${group.name}`}
                         onClick={() => setCategoryAction({ mode: "rename", name: group.name, count: group.sources.length })}
@@ -821,14 +882,16 @@ export default function KnowledgeBase() {
                         </thead>
                         <tbody>
                           {group.sources.map(source => (
-                            <tr key={source.id} style={{ borderBottom: `1px solid ${colors.border.faint}`, transition: "background-color 0.2s ease", cursor: "grab" }}
+                            <tr key={source.id} style={{ borderBottom: `1px solid ${colors.border.faint}`, transition: "background-color 0.2s ease", cursor: canEdit ? "grab" : "default" }}
                               onMouseEnter={rowEnter} onMouseLeave={rowLeave} data-testid="knowledge-source-row"
-                              draggable title="Drag onto a category to move it"
-                              onDragStart={e => { e.dataTransfer.setData(KB_DRAG_TYPE, source.id); e.dataTransfer.effectAllowed = "move"; }}
-                              onDragEnd={() => setDragOver(null)}>
+                              {...(canEdit ? {
+                                draggable: true, title: "Drag onto a category to move it",
+                                onDragStart: e => { e.dataTransfer.setData(KB_DRAG_TYPE, source.id); e.dataTransfer.effectAllowed = "move"; },
+                                onDragEnd: () => setDragOver(null),
+                              } : {})}>
                               <td style={{ padding: "12px 20px" }}>
                                 <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
-                                  <GripVertical size={14} color={colors.text.muted} aria-hidden="true" />
+                                  {canEdit && <GripVertical size={14} color={colors.text.muted} aria-hidden="true" />}
                                   <TypeBadge type={source.type} />
                                 </div>
                               </td>
@@ -847,7 +910,7 @@ export default function KnowledgeBase() {
                               <td style={{ padding: "12px 20px" }}>
                                 <div style={{ display: "flex", alignItems: "center", gap: "6px" }}>
                                   <PriorityBadge priority={source.priority || 0} />
-                                  <div style={{ display: "flex", flexDirection: "column", gap: "1px" }}>
+                                  {canEdit && <div style={{ display: "flex", flexDirection: "column", gap: "1px" }}>
                                     <button
                                       onClick={() => updatePriority(source.id, Math.min((source.priority || 0) + 1, 2))}
                                       disabled={(source.priority || 0) >= 2}
@@ -872,17 +935,31 @@ export default function KnowledgeBase() {
                                     >
                                       <ChevronDown size={14} />
                                     </button>
-                                  </div>
+                                  </div>}
                                 </div>
                               </td>
                               <td style={{ padding: "12px 20px" }}>
-                                <button onClick={() => toggleSource(source.id)} data-testid="toggle-source-btn"
-                                  style={{ background: "none", border: "none", cursor: "pointer", color: source.is_active ? colors.brand.success : colors.text.muted, padding: 0 }}>
-                                  {source.is_active ? <ToggleRight size={22} /> : <ToggleLeft size={22} />}
-                                </button>
+                                {canEdit ? (
+                                  <button onClick={() => toggleSource(source.id)} data-testid="toggle-source-btn"
+                                    style={{ background: "none", border: "none", cursor: "pointer", color: source.is_active ? colors.brand.success : colors.text.muted, padding: 0 }}>
+                                    {source.is_active ? <ToggleRight size={22} /> : <ToggleLeft size={22} />}
+                                  </button>
+                                ) : (
+                                  <span data-testid="source-active-status" style={{ fontFamily: fonts.mono, fontSize: "11px",
+                                    color: source.is_active ? colors.brand.success : colors.text.muted }}>{source.is_active ? "ACTIVE" : "OFF"}</span>
+                                )}
                               </td>
                               <td style={{ padding: "12px 20px" }}>
                                 <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
+                                  {!canEdit && (
+                                    <button onClick={() => setViewing(source)} data-testid="view-source-btn" title="View" aria-label={`View ${source.title}`}
+                                      style={{ background: "none", border: "none", cursor: "pointer", color: colors.text.secondary, padding: "4px", transition: "color 0.2s ease" }}
+                                      onMouseEnter={e => e.currentTarget.style.color = colors.brand.cyan}
+                                      onMouseLeave={e => e.currentTarget.style.color = colors.text.secondary}>
+                                      <Eye size={15} />
+                                    </button>
+                                  )}
+                                  {canEdit && (<>
                                   <MoveMenu source={source} categories={namedCategories} onMove={moveSource} onNew={setMovingToNew} />
                                   <button onClick={() => setEditing(source)} data-testid="edit-source-btn"
                                     style={{ background: "none", border: "none", cursor: "pointer", color: colors.text.secondary, padding: "4px", transition: "color 0.2s ease" }}
@@ -896,6 +973,7 @@ export default function KnowledgeBase() {
                                     onMouseLeave={e => e.currentTarget.style.color = colors.text.secondary}>
                                     <Trash2 size={15} />
                                   </button>
+                                  </>)}
                                 </div>
                               </td>
                             </tr>
@@ -912,16 +990,18 @@ export default function KnowledgeBase() {
       </div>
       )}
 
-      {categoryAction && (
+      {viewing && <ViewModal source={viewing} onClose={() => setViewing(null)} />}
+
+      {categoryAction && canEdit && (
         <CategoryDialog {...categoryAction} categories={namedCategories} onClose={() => setCategoryAction(null)} onDone={handleCategoryChanged} />
       )}
 
-      {movingToNew && (
+      {movingToNew && canEdit && (
         <NewCategoryModal source={movingToNew} categories={namedCategories} onClose={() => setMovingToNew(null)} onMove={moveSource} />
       )}
 
       {/* Edit Modal */}
-      {editing && (
+      {editing && canEdit && (
         <EditModal source={editing} categories={namedCategories} onClose={() => setEditing(null)} onSaved={handleEditSaved} />
       )}
      </div>
