@@ -730,11 +730,23 @@ async def backfill_knowledge_chunks() -> dict:
     return result
 
 
+def _pg_text(value):
+    """PostgreSQL text can't hold NUL characters (\\x00), which PDF text extraction often produces
+    (e.g. from embedded fonts); asyncpg then fails with 'invalid byte sequence for encoding "UTF8": 0x00'.
+    Strings and lists of strings have them removed; other values pass through."""
+    if isinstance(value, str):
+        return value.replace("\x00", "")
+    if isinstance(value, list):
+        return [v.replace("\x00", "") if isinstance(v, str) else v for v in value]
+    return value
+
+
 async def upsert_knowledge_source_to_paradedb(source: dict, embed: bool = True) -> None:
     """Write an entry and its parts. With embed=False the parts are searchable by BM25 only
     until _kb_embed_later (or the startup backfill) adds their embeddings."""
     if _paradedb_pool is None:
         raise RuntimeError("ParadeDB pool is not initialised — cannot write knowledge source")
+    source.update({k: _pg_text(v) for k, v in source.items()})  # in place: callers return this dict
     chunk_rows = await _prepare_source_chunks(source, embed)   # embedding is slow; no connection held
     async with _paradedb_pool.acquire() as conn:
         await conn.execute(
@@ -848,7 +860,7 @@ async def _pg_update_source(source_id: str, instance_id: str, fields: dict) -> d
     if not fields:
         return await _pg_fetch_source(source_id, instance_id)
     set_clauses = ", ".join(f"{k} = ${i+3}" for i, k in enumerate(fields))
-    values = list(fields.values())
+    values = [_pg_text(v) for v in fields.values()]
     async with _paradedb_pool.acquire() as conn:
         row = await conn.fetchrow(
             f"""
@@ -3601,6 +3613,13 @@ async def scrape_url_source(entry: URLEntry, instance_id: str = Depends(get_inst
         raise HTTPException(status_code=400, detail=f"URL scraping failed: {str(e)}")
 
 
+def _pdf_text(content_bytes: bytes) -> str:
+    import io
+    import PyPDF2
+    reader = PyPDF2.PdfReader(io.BytesIO(content_bytes))
+    return "\n".join([page.extract_text() or "" for page in reader.pages])
+
+
 @api_router.post("/knowledge/sources/upload")
 async def upload_document(
     file: UploadFile = File(...),
@@ -3619,15 +3638,14 @@ async def upload_document(
             text = content_bytes.decode("utf-8", errors="ignore")
         elif filename.lower().endswith(".pdf"):
             try:
-                import io
-                import PyPDF2
-                reader = PyPDF2.PdfReader(io.BytesIO(content_bytes))
-                text = "\n".join([page.extract_text() or "" for page in reader.pages])
+                # A long PDF takes seconds to parse; off the event loop so the Discord bot and
+                # other requests keep running.
+                text = await asyncio.to_thread(_pdf_text, content_bytes)
             except Exception as e:
                 raise HTTPException(status_code=400, detail=f"PDF parse error: {str(e)}")
         else:
             raise HTTPException(status_code=400, detail="Only .txt and .pdf files are supported")
-        text = re.sub(r'\n{3,}', '\n\n', text).strip()
+        text = re.sub(r'\n{3,}', '\n\n', _pg_text(text)).strip()
         original_chars = len(text)
         text = text[:KB_MAX_TEXT_CHARS]
         doc = {
@@ -3641,6 +3659,7 @@ async def upload_document(
     except HTTPException:
         raise
     except Exception as e:
+        logger.exception(f"Document upload failed instance={instance_id} file={file.filename!r}")
         raise HTTPException(status_code=500, detail=str(e))
 
 
