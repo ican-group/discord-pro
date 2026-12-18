@@ -114,3 +114,78 @@ def test_moving_to_a_category_changes_only_the_category(monkeypatch):
     asyncio.run(server.update_source("s1", server.SourceUpdate(category=""), instance_id="inst"))
     assert [sorted(c) for c in calls] == [["category", "updated_at"]] * 2
     assert calls[0]["category"] == "Wallets" and calls[1]["category"] == ""
+
+
+class _Conn:
+    def __init__(self, rows):
+        self.rows, self.calls = rows, []
+
+    async def execute(self, sql, *args):
+        self.calls.append((sql, args))
+        instance_id, old, new, _ = args
+        moved = [r for r in self.rows if r["instance_id"] == instance_id and r["category"].strip() == old]
+        for r in moved:
+            r["category"] = new
+        return f"UPDATE {len(moved)}"
+
+
+class _Pool:
+    def __init__(self, conn):
+        self.conn = conn
+
+    def acquire(self):
+        pool = self
+
+        class _Ctx:
+            async def __aenter__(self):
+                return pool.conn
+
+            async def __aexit__(self, *a):
+                return False
+        return _Ctx()
+
+
+def _rename(monkeypatch, rows, body):
+    conn = _Conn(rows)
+    monkeypatch.setattr(server, "_paradedb_pool", _Pool(conn))
+    return asyncio.run(server.rename_category(server.CategoryRename(**body), instance_id="inst")), conn
+
+
+def _rows():
+    return [{"id": "1", "instance_id": "inst", "category": "Guides"},
+            {"id": "2", "instance_id": "inst", "category": "Guides"},
+            {"id": "3", "instance_id": "inst", "category": "Wallets"},
+            {"id": "4", "instance_id": "other", "category": "Guides"}]
+
+
+def test_rename_category_moves_only_this_workspaces_entries(monkeypatch):
+    rows = _rows()
+    r, conn = _rename(monkeypatch, rows, {"from": "Guides", "to": "  How-to   guides "})
+    assert r == {"moved": 2, "from": "Guides", "to": "How-to guides"}
+    assert [x["category"] for x in rows] == ["How-to guides", "How-to guides", "Wallets", "Guides"]
+    sql = conn.calls[0][0]
+    assert "SET category" in sql and "title" not in sql and "content" not in sql  # no re-indexing
+
+
+def test_rename_into_an_existing_category_merges(monkeypatch):
+    rows = _rows()
+    r, _ = _rename(monkeypatch, rows, {"from": "Guides", "to": "Wallets"})
+    assert r["moved"] == 2 and [x["category"] for x in rows[:3]] == ["Wallets"] * 3
+
+
+def test_remove_category_makes_entries_uncategorized(monkeypatch):
+    rows = _rows()
+    r, _ = _rename(monkeypatch, rows, {"from": "Wallets", "to": ""})
+    assert r == {"moved": 1, "from": "Wallets", "to": ""} and rows[2]["category"] == ""
+
+
+def test_rename_unknown_or_same_category(monkeypatch):
+    with pytest.raises(server.HTTPException) as e:
+        _rename(monkeypatch, _rows(), {"from": "Nope", "to": "X"})
+    assert e.value.status_code == 404
+    r, conn = _rename(monkeypatch, _rows(), {"from": "Guides", "to": "Guides"})
+    assert r["moved"] == 0 and conn.calls == []
+    with pytest.raises(ValidationError):
+        server.CategoryRename(**{"from": "Guides", "to": "x" * 81})
+    with pytest.raises(ValidationError):
+        server.CategoryRename(**{"from": "", "to": "X"})

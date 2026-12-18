@@ -2,7 +2,7 @@ import { useState, useEffect, useRef, useCallback, useMemo } from "react";
 import api from "../utils/api";
 import { useAuth } from "../context/AuthContext";
 import { toast } from "sonner";
-import { Plus, Trash2, Globe, FileText, HelpCircle, ToggleLeft, ToggleRight, Loader2, ChevronUp, ChevronDown, ArrowUpCircle, Pencil, X, Save, Wrench, Download, Upload, BookOpen, Library, Type, AlignLeft, Flag, Link2, Paperclip, Folder, FolderOpen, ChevronRight, ChevronsUpDown, ChevronsDownUp, FolderInput, FolderPlus, GripVertical, Check } from "lucide-react";
+import { Plus, Trash2, Globe, FileText, HelpCircle, ToggleLeft, ToggleRight, Loader2, ChevronUp, ChevronDown, ArrowUpCircle, Pencil, X, Save, Wrench, Download, Upload, BookOpen, Library, Type, AlignLeft, Flag, Link2, Paperclip, Folder, FolderOpen, ChevronRight, ChevronsUpDown, ChevronsDownUp, FolderInput, FolderPlus, GripVertical, Check, FolderPen, FolderMinus, AlertTriangle } from "lucide-react";
 import { DropdownMenu, DropdownMenuTrigger, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator } from "../components/ui/dropdown-menu";
 import { colors, fonts, T, onFocus, onBlur, rowEnter, rowLeave } from "../theme";
 import { TAB_SCALE, PAGE_COLUMN, S, RadioCard, Row, PageHeader, TabBar, SummaryItem, SummaryDivider, SummaryBar, OutlineButton,
@@ -210,6 +210,74 @@ function NewCategoryModal({ source, categories, onClose, onMove }) {
   );
 }
 
+// Spec 045: rename a category (an existing name merges the two) or remove it (entries become Uncategorized).
+function CategoryDialog({ mode, name, count, categories, onClose, onDone }) {
+  const [value, setValue] = useState(name);
+  const [saving, setSaving] = useState(false);
+  const removing = mode === "remove";
+  const target = removing ? "" : resolveCategory(value, categories.filter(c => c !== name));
+  const mergeInto = !removing && target !== name && categories.includes(target) ? target : null;
+  const unchanged = !removing && target === name;
+  const submit = async (e) => {
+    e.preventDefault();
+    if (!removing && !target) { toast.error("Enter a category name"); return; }
+    if (unchanged) { onClose(); return; }
+    setSaving(true);
+    try {
+      const { data } = await api.post("/knowledge/categories/rename", { from: name, to: target });
+      onDone(name, data.to, data.moved);
+    } catch (err) {
+      toast.error(typeof err.response?.data?.detail === "string" ? err.response.data.detail
+        : removing ? "Couldn't remove the category" : "Couldn't rename the category");
+      setSaving(false);
+    }
+  };
+  const entries = `${count} ${count === 1 ? "entry" : "entries"}`;
+  return (
+    <div style={{ position: "fixed", inset: 0, zIndex: 1000, backgroundColor: "rgba(0,0,0,0.6)", backdropFilter: "blur(4px)",
+      display: "flex", alignItems: "center", justifyContent: "center" }} onClick={onClose}>
+      <form onSubmit={submit} onClick={e => e.stopPropagation()} data-testid={`category-${mode}-dialog`}
+        onKeyDown={e => { if (e.key === "Escape") onClose(); }}
+        style={{ width: "100%", maxWidth: "460px", backgroundColor: colors.bg.surface, border: `1px solid ${colors.border.default}`,
+          borderRadius: "14px", padding: "24px" }}>
+        <div style={{ display: "flex", alignItems: "center", gap: "10px", marginBottom: "14px" }}>
+          {removing ? <FolderMinus size={16} color={colors.brand.error} /> : <FolderPen size={16} color={colors.brand.cyan} />}
+          <h2 style={{ fontFamily: fonts.heading, fontSize: "16px", fontWeight: 600, color: colors.text.primary, margin: 0,
+            overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+            {removing ? `Remove category "${name}"?` : `Rename "${name}"`}
+          </h2>
+        </div>
+        {removing ? (
+          <p style={{ fontFamily: fonts.body, fontSize: "14px", color: colors.text.secondary, margin: 0, lineHeight: 1.5 }}>
+            Its {entries} move to {UNCATEGORIZED}. Nothing is deleted, and the bot is not affected.
+          </p>
+        ) : (
+          <>
+            <input style={T.input} value={value} onChange={e => setValue(e.target.value)} maxLength={80} autoFocus
+              aria-label="Category name" data-testid="category-rename-input" onFocus={e => { e.target.select(); onFocus(e); }} onBlur={onBlur} />
+            <p style={{ ...T.hint, marginTop: "8px" }}>
+              {mergeInto
+                ? <span data-testid="category-merge-warning" style={{ color: colors.brand.warning }}>
+                    <AlertTriangle size={12} style={{ verticalAlign: "-1px", marginRight: "5px" }} />
+                    "{mergeInto}" already exists. {count === 1 ? "This entry" : `These ${count} entries`} will be merged into it.
+                  </span>
+                : `Renames it on all ${entries}.`}
+            </p>
+          </>
+        )}
+        <div style={{ display: "flex", gap: "10px", marginTop: "20px", justifyContent: "flex-end" }}>
+          <button type="button" onClick={onClose} style={T.btnGhost}>Cancel</button>
+          <button type="submit" disabled={saving} data-testid={`category-${mode}-confirm`}
+            style={{ ...T.btnPrimary, ...(removing ? { background: colors.brand.error, boxShadow: "none" } : {}), opacity: saving ? 0.6 : 1 }}>
+            {saving ? <Loader2 size={14} className="animate-spin" /> : removing ? <FolderMinus size={14} /> : <FolderPen size={14} />}
+            {removing ? "Remove category" : mergeInto ? "Merge" : "Rename"}
+          </button>
+        </div>
+      </form>
+    </div>
+  );
+}
+
 function EditModal({ source, categories, onClose, onSaved }) {
   const [title, setTitle] = useState(source.title || "");
   const [category, setCategory] = useState(source.category || "");
@@ -332,6 +400,7 @@ export default function KnowledgeBase() {
   const [openCategories, setOpenCategories] = useState(() => new Set());
   const [dragOver, setDragOver] = useState(null);       // folder a row is being dragged over
   const [movingToNew, setMovingToNew] = useState(null); // row waiting for a new category name
+  const [categoryAction, setCategoryAction] = useState(null); // { mode: "rename" | "remove", name, count }
   const [exporting, setExporting] = useState(false);
   const [importing, setImporting] = useState(false);
   const fileRef = useRef(null);
@@ -502,6 +571,18 @@ export default function KnowledgeBase() {
       setSources(prev => prev.map(s => s.id === source.id ? { ...s, category: source.category } : s));
       toast.error(typeof e.response?.data?.detail === "string" ? e.response.data.detail : `Couldn't move it to ${label}`);
     }
+  };
+
+  // Spec 045: after a category was renamed, merged or removed on the server.
+  const handleCategoryChanged = (from, to, moved) => {
+    setSources(prev => prev.map(s => categoryOf(s) === from ? { ...s, category: to } : s));
+    setOpenCategories(prev => {
+      if (!prev.has(from)) return prev;
+      const next = new Set(prev); next.delete(from); next.add(to || UNCATEGORIZED); return next;
+    });
+    const entries = `${moved} ${moved === 1 ? "entry" : "entries"}`;
+    toast.success(to ? `Renamed "${from}" to "${to}" (${entries})` : `Removed "${from}"; ${entries} moved to ${UNCATEGORIZED}`);
+    setCategoryAction(null);
   };
 
   const handleEditSaved = (updated) => {
@@ -686,14 +767,16 @@ export default function KnowledgeBase() {
                     const src = sources.find(s => s.id === id);
                     if (src) { e.preventDefault(); moveSource(src, named ? group.name : ""); }
                   }}>
-                  <button onClick={() => toggleCategory(group.name)} aria-expanded={open} aria-controls={`kb-category-${i}`}
-                    data-testid={`kb-category-toggle-${group.name}`}
-                    onMouseEnter={rowEnter} onMouseLeave={rowLeave}
-                    style={{ width: "100%", display: "flex", alignItems: "center", gap: "10px", padding: "14px 20px",
+                  <div onMouseEnter={rowEnter} onMouseLeave={rowLeave}
+                    style={{ display: "flex", alignItems: "center",
                       backgroundColor: dragOver === group.name ? `${colors.brand.cyan}1A` : "transparent",
-                      border: "none", cursor: "pointer", textAlign: "left",
                       outline: dragOver === group.name ? `2px dashed ${colors.brand.cyan}` : "none", outlineOffset: "-4px",
                       transition: "background-color 0.2s ease" }}>
+                  <button onClick={() => toggleCategory(group.name)} aria-expanded={open} aria-controls={`kb-category-${i}`}
+                    data-testid={`kb-category-toggle-${group.name}`}
+                    style={{ flex: 1, minWidth: 0, display: "flex", alignItems: "center", gap: "10px",
+                      padding: named ? "14px 8px 14px 20px" : "14px 20px",
+                      backgroundColor: "transparent", border: "none", cursor: "pointer", textAlign: "left" }}>
                     <ChevronRight size={16} color={colors.text.secondary}
                       style={{ flexShrink: 0, transition: "transform 0.15s ease", transform: open ? "rotate(90deg)" : "none" }} />
                     <FolderIcon size={17} color={named ? colors.brand.cyan : colors.text.muted} style={{ flexShrink: 0 }} />
@@ -706,6 +789,26 @@ export default function KnowledgeBase() {
                       {active < group.sources.length ? ` · ${group.sources.length - active} off` : ""}
                     </span>
                   </button>
+                  {named && (
+                    <div style={{ display: "flex", gap: "2px", paddingRight: "14px" }}>
+                      <button title="Rename category" aria-label={`Rename category ${group.name}`} data-testid={`kb-category-rename-${group.name}`}
+                        onClick={() => setCategoryAction({ mode: "rename", name: group.name, count: group.sources.length })}
+                        style={{ background: "none", border: "none", cursor: "pointer", color: colors.text.secondary, padding: "6px", borderRadius: "6px", display: "inline-flex", transition: "color 0.2s ease" }}
+                        onMouseEnter={e => e.currentTarget.style.color = colors.brand.cyan}
+                        onMouseLeave={e => e.currentTarget.style.color = colors.text.secondary}>
+                        <FolderPen size={15} />
+                      </button>
+                      <button title="Remove category (entries move to Uncategorized)" aria-label={`Remove category ${group.name}`}
+                        data-testid={`kb-category-remove-${group.name}`}
+                        onClick={() => setCategoryAction({ mode: "remove", name: group.name, count: group.sources.length })}
+                        style={{ background: "none", border: "none", cursor: "pointer", color: colors.text.secondary, padding: "6px", borderRadius: "6px", display: "inline-flex", transition: "color 0.2s ease" }}
+                        onMouseEnter={e => e.currentTarget.style.color = colors.brand.error}
+                        onMouseLeave={e => e.currentTarget.style.color = colors.text.secondary}>
+                        <FolderMinus size={15} />
+                      </button>
+                    </div>
+                  )}
+                  </div>
                   {open && (
                     <div id={`kb-category-${i}`} style={{ borderTop: `1px solid ${colors.border.faint}`, backgroundColor: colors.bg.base }}>
                       <table style={{ width: "100%", borderCollapse: "collapse" }}>
@@ -807,6 +910,10 @@ export default function KnowledgeBase() {
           </div>
         )}
       </div>
+      )}
+
+      {categoryAction && (
+        <CategoryDialog {...categoryAction} categories={namedCategories} onClose={() => setCategoryAction(null)} onDone={handleCategoryChanged} />
       )}
 
       {movingToNew && (
