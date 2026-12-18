@@ -29,7 +29,7 @@ def _upload(monkeypatch, filename, data, pdf_text=None):
     saved, threads = [], []
 
     async def user(authorization):
-        return {"id": "u"}
+        return {"id": "u", "role": "superadmin"}
 
     async def access(x_instance_id, current_user):
         return "inst"
