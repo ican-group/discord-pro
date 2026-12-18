@@ -2,11 +2,11 @@ import { useState, useEffect, useRef, useCallback, useMemo } from "react";
 import api from "../utils/api";
 import { useAuth } from "../context/AuthContext";
 import { toast } from "sonner";
-import { Plus, Trash2, Globe, FileText, HelpCircle, ToggleLeft, ToggleRight, Loader2, ChevronUp, ChevronDown, ArrowUpCircle, Pencil, X, Save, Lock, Wrench, Download, Upload, BookOpen, Library, Type, AlignLeft, Flag, Link2, KeyRound, Paperclip, Folder, FolderOpen, ChevronRight, ChevronsUpDown, ChevronsDownUp, FolderInput, FolderPlus, GripVertical, Check } from "lucide-react";
+import { Plus, Trash2, Globe, FileText, HelpCircle, ToggleLeft, ToggleRight, Loader2, ChevronUp, ChevronDown, ArrowUpCircle, Pencil, X, Save, Wrench, Download, Upload, BookOpen, Library, Type, AlignLeft, Flag, Link2, Paperclip, Folder, FolderOpen, ChevronRight, ChevronsUpDown, ChevronsDownUp, FolderInput, FolderPlus, GripVertical, Check } from "lucide-react";
 import { DropdownMenu, DropdownMenuTrigger, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator } from "../components/ui/dropdown-menu";
 import { colors, fonts, T, onFocus, onBlur, rowEnter, rowLeave } from "../theme";
 import { TAB_SCALE, PAGE_COLUMN, S, RadioCard, Row, PageHeader, TabBar, SummaryItem, SummaryDivider, SummaryBar, OutlineButton,
-  textareaStyle, noteStyle } from "../components/SettingsUI";
+  textareaStyle } from "../components/SettingsUI";
 
 const formInput = { ...T.input, height: "46px", fontSize: "15px", padding: "0 16px" };
 const PRIORITY_DESCS = { 0: "Searched as usual", 1: "Preferred over Normal", 2: "Checked first" };
@@ -322,7 +322,7 @@ export default function KnowledgeBase() {
   const [sources, setSources] = useState([]);
   const [loading, setLoading] = useState(false);
   const [faq, setFaq] = useState({ type: "faq", title: "", content: "", priority: 0, category: "" });
-  const [urlEntry, setUrlEntry] = useState({ url: "", title: "", priority: 0, category: "", auth_username: "", auth_password: "" });
+  const [urlEntry, setUrlEntry] = useState({ url: "", title: "", priority: 0, category: "" });
   const [docTitle, setDocTitle] = useState("");
   const [docPriority, setDocPriority] = useState(0);
   const [docCategory, setDocCategory] = useState("");
@@ -429,12 +429,10 @@ export default function KnowledgeBase() {
     try {
       const payload = { url: urlEntry.url, title: urlEntry.title, priority: urlEntry.priority,
         category: resolveCategory(urlEntry.category, namedCategories) };
-      if (urlEntry.auth_username?.trim()) payload.auth_username = urlEntry.auth_username.trim();
-      if (urlEntry.auth_password?.trim()) payload.auth_password = urlEntry.auth_password.trim();
       const { data } = await api.post(`/knowledge/sources/url`, payload);
       toast.success(`URL scraped and saved to ${categoryOf(data)}${data.parts > 1 ? ` in ${data.parts} parts` : ""}`, cleaned(data));
       if (data.truncated) toast.warning(`Page text was cut to ${data.content.length.toLocaleString()} of ${data.original_chars.toLocaleString()} characters`);
-      setUrlEntry({ url: "", title: "", priority: 0, category: data.category || "", auth_username: "", auth_password: "" });
+      setUrlEntry({ url: "", title: "", priority: 0, category: data.category || "" });
       loadSources();
     } catch (e) { toast.error(e.response?.data?.detail || "Failed to scrape URL"); }
     finally { setScraping(false); }
@@ -603,15 +601,6 @@ export default function KnowledgeBase() {
           </Row>
           <Row icon={Flag} title="Priority" desc="High priority sources are checked first when answering questions.">
             <PriorityCards value={urlEntry.priority} onChange={v => setUrlEntry(p => ({ ...p, priority: v }))} />
-          </Row>
-          <Row icon={KeyRound} title="Authentication" desc="Optional: for pages behind a login (HTTP Basic Auth).">
-            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "14px" }}>
-              <input style={formInput} value={urlEntry.auth_username} onChange={e => setUrlEntry(p => ({ ...p, auth_username: e.target.value }))}
-                placeholder="Username / email" aria-label="Username / email" data-testid="url-auth-username" onFocus={onFocus} onBlur={onBlur} />
-              <input style={formInput} type="password" value={urlEntry.auth_password} onChange={e => setUrlEntry(p => ({ ...p, auth_password: e.target.value }))}
-                placeholder="Password" aria-label="Password" data-testid="url-auth-password" onFocus={onFocus} onBlur={onBlur} />
-            </div>
-            <p style={noteStyle}><Lock size={12} style={{ verticalAlign: "-1px" }} /> Used only to read the page.</p>
           </Row>
           <FormActions>
             <button onClick={scrapeUrl} disabled={scraping} data-testid="url-scrape-btn" style={{ ...actionButton, opacity: scraping ? 0.6 : 1 }}>
