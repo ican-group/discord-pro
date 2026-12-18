@@ -1958,8 +1958,10 @@ def _redemption_chat(instance_id: str, bot_config: dict):
 async def _redemption_step(instance_id: str, bot_config: dict, text: str, channel_id: str, author_id: str,
                            typing=None) -> dict:
     """Spec 036. {"reply"}: the member said yes to an open offer, so this is the check's result (with
-    the next offer, if any). {"offer"}: the message has a Cardano address, so the reply ends with an
-    offer to check it. "offer_update": the member's open offer after this reply (None clears it)."""
+    the next offer, if any). {"offer"}: the message has a Cardano address, a stake address or a
+    transaction hash, so the reply ends with an offer to check it. {"hint"}: what the bot's answer is
+    told about the identifiers in the message (for example that a "my address" is a block hash).
+    "offer_update": the member's open offer after this reply (None clears it)."""
     out: dict = {}
     try:
         now = datetime.now(timezone.utc).isoformat()
@@ -1972,19 +1974,25 @@ async def _redemption_step(instance_id: str, bot_config: dict, text: str, channe
                 if pending["stage"] == "address":
                     reply = redemption.address_report(await redemption.check_address(chat, pending["address"]))
                     following = redemption.wallet_offer(pending["address"]) if chat else None
-                elif chat:
-                    reply = redemption.wallet_report(await redemption.check_wallet(chat, pending["address"]))
+                elif not chat:
+                    reply = "I can't look that up right now, sorry: the lookup service isn't set up."
+                elif pending["stage"] == "stake":
+                    reply = redemption.stake_report(await redemption.check_stake(chat, pending["address"]))
+                elif pending["stage"] == "tx":
+                    reply = redemption.tx_report(await redemption.check_tx(chat, pending["address"]))
                 else:
-                    reply = "I can't look up the rest of the wallet right now, sorry: the lookup service isn't set up."
+                    reply = redemption.wallet_report(await redemption.check_wallet(chat, pending["address"]))
             if following:
                 reply = f"{reply}\n\n{redemption.offer_text(following)}"
             logger.info(f"[redemption] instance={instance_id[:12]} channel={channel_id} checked: {pending['stage']}")
             return {"reply": reply, "offer_update": following}
         if pending:
             out["offer_update"] = None          # anything but yes cancels the offer
-        addresses = redemption.find_addresses(text)
-        if addresses:
-            out["offer"] = redemption.address_offer(addresses[0])
+        offer, hint = await redemption.offer_for(text)
+        if offer:
+            out["offer"] = offer
+        if hint:
+            out["hint"] = hint
     except Exception as e:
         logger.warning(f"[redemption] instance={instance_id[:12]} failed: {type(e).__name__}: {e}")
     return out
@@ -2050,7 +2058,7 @@ async def _discord_reply(instance_id: str, live_cfg: dict, user_text: str, sessi
     passive_mode = bool(live_cfg.get("passive_mode", False))
     # In passive mode, allow the LLM to skip unless the user @mentioned the bot or DM'd it
     allow_skip = passive_mode and not is_mentioned and not is_dm
-    hint = " ".join(h for h in (looked.get("hint", ""), redemption.ADDRESS_HINT if offer else "") if h)
+    hint = " ".join(h for h in (looked.get("hint", ""), step.get("hint", "")) if h)
     system_prompt = build_system_prompt(bot_config, knowledge, tone, passive_mode=passive_mode, allow_skip=allow_skip, lookup_context=lookup, lookup_hint=hint)
     async with (typing() if typing else contextlib.nullcontext()):
         response = await call_claude(session_id, user_text, system_prompt, instance_id=instance_id, platform="discord", model=bot_config.get("model"), instance_api_key=key_usage.discord_key(live_cfg) or bot_config.get("api_key"), effort=bot_config.get("effort"), task=task, ref="DM" if is_dm else None, key_source="discord" if key_usage.discord_key(live_cfg) else None, remember=remember, seed=seed)

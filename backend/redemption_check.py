@@ -1,7 +1,8 @@
 """Redemption portal checks in Discord chat (spec 036).
 
 When a member's Discord message contains a Cardano mainnet address, the bot asks first, and checks
-nothing until the member says yes:
+nothing until the member says yes (a stake address or a transaction hash gets the same kind of offer:
+see "Other identifiers" below):
 
 1. The bot offers to check the address on the Midnight redemption portal.
 2. On "yes": the address's redemption (thaw) schedule from the Midnight redemption API, its latest
@@ -10,6 +11,12 @@ nothing until the member says yes:
 3. When the address has a stake key, the bot then offers to check other addresses in the same wallet.
 4. On "yes": up to WALLET_LIMIT other addresses of the wallet (found through the GridScan agent) get
    the same NIGHT receipt and redemption schedule check.
+
+Other identifiers: members often paste the wrong thing. A stake address (stake1…) stands for a whole
+wallet, so the offer is to check that wallet's addresses. A transaction hash gets an offer to check the
+addresses it sent to. A block hash, or an address that is mistyped or cut off, gets no offer: the bot's
+answer says what it is and what to send instead. Transaction and block hashes look the same, so GridScan
+Agent V2 looks the hash up to tell them apart (agent_connection.identify).
 
 Anything other than "yes" cancels an open offer, and the bot answers as usual. The address checks,
 the receipt question and the readings are ported from zendesk-kb-agent's ticket_agent (addresses.py and
@@ -81,18 +88,23 @@ def _convert(data, frm: int, to: int, pad: bool) -> Optional[List[int]]:
     return out
 
 
-def _payload(address: str) -> Optional[bytes]:
-    """The decoded bytes of a valid mainnet payment address (base or enterprise), else None."""
-    hrp, _, data = address.rpartition("1")
-    if hrp != "addr" or address != address.lower() or any(ch not in _BECH32 for ch in data):
+def _decode(value: str, want_hrp: str) -> Optional[bytes]:
+    """The payload of a valid lower-case bech32 string with this prefix, else None (checksum included)."""
+    hrp, _, data = value.rpartition("1")
+    if hrp != want_hrp or value != value.lower() or any(ch not in _BECH32 for ch in data):
         return None
     values = [_BECH32.index(ch) for ch in data]
     if len(values) < 7 or _polymod(_hrp_expand(hrp) + values) != 1:
         return None
     raw = _convert(values[:-6], 5, 8, False)
-    if not raw:
+    return bytes(raw) if raw else None
+
+
+def _payload(address: str) -> Optional[bytes]:
+    """The decoded bytes of a valid mainnet payment address (base or enterprise), else None."""
+    payload = _decode(address, "addr")
+    if not payload:
         return None
-    payload = bytes(raw)
     kind, network = payload[0] >> 4, payload[0] & 0x0F
     if network != 1 or _SIZES.get(kind) != len(payload):
         return None
@@ -111,6 +123,44 @@ def find_addresses(text: str) -> List[str]:
     for a in _ADDR_RE.findall(text or ""):
         if a not in out and _payload(a):
             out.append(a)
+    return out
+
+
+_STAKE_RE = re.compile(r"(?<![A-Za-z0-9_])(stake1[a-z0-9]{50,})")
+_HASH_RE = re.compile(r"(?<![A-Za-z0-9_#])([0-9a-fA-F]{64})(?![A-Za-z0-9_])")
+# Anything that starts like an address or a stake address, valid or not.
+_LOOKALIKE_RE = re.compile(r"(?<![A-Za-z0-9_])((?:addr|stake)1[0-9A-Za-z]{6,})")
+
+
+def is_stake_address(value: str) -> bool:
+    payload = _decode(value, "stake")
+    return bool(payload) and len(payload) == 29 and payload[0] in (0xE1, 0xF1)
+
+
+def find_stake_addresses(text: str) -> List[str]:
+    """Valid Cardano mainnet stake (reward) addresses in a message, first seen first."""
+    out: List[str] = []
+    for a in _STAKE_RE.findall(text or ""):
+        if a not in out and is_stake_address(a):
+            out.append(a)
+    return out
+
+
+def find_hashes(text: str) -> List[str]:
+    """64-hex hashes in a message (transaction or block hashes: they look the same), lower-cased."""
+    out: List[str] = []
+    for h in _HASH_RE.findall(text or ""):
+        if h.lower() not in out:
+            out.append(h.lower())
+    return out
+
+
+def broken_identifiers(text: str) -> List[str]:
+    """Values that start like an address or a stake address but aren't valid ones: mistyped or cut off."""
+    out: List[str] = []
+    for v in _LOOKALIKE_RE.findall(text or ""):
+        if v not in out and not _payload(v) and not is_stake_address(v):
+            out.append(v)
     return out
 
 
@@ -458,6 +508,13 @@ async def wallet_addresses(chat: Chat, stake: str) -> tuple:
     return out, None
 
 
+async def _check_many(chat: Chat, addresses: List[str], limit: int) -> Dict[str, Any]:
+    checked = addresses[:limit]
+    async with httpx.AsyncClient(timeout=THAW_TIMEOUT) as client:
+        results = list(await asyncio.gather(*(check_address(chat, a, client, with_source=False) for a in checked)))
+    return {"ok": True, "total": len(addresses), "results": results}
+
+
 async def check_wallet(chat: Chat, address: str, limit: int = WALLET_LIMIT) -> Dict[str, Any]:
     """The NIGHT receipt and redemption schedule of up to limit other addresses in the same wallet."""
     stake = stake_address(address)
@@ -466,11 +523,56 @@ async def check_wallet(chat: Chat, address: str, limit: int = WALLET_LIMIT) -> D
     found, error = await wallet_addresses(chat, stake)
     if error:
         return {"ok": False, "error": error}
-    others = [a for a in found if a != address and _payload(a)]
-    checked = others[:limit]
-    async with httpx.AsyncClient(timeout=THAW_TIMEOUT) as client:
-        results = list(await asyncio.gather(*(check_address(chat, a, client, with_source=False) for a in checked)))
-    return {"ok": True, "total": len(others), "results": results}
+    return await _check_many(chat, [a for a in found if a != address and _payload(a)], limit)
+
+
+async def check_stake(chat: Chat, stake: str, limit: int = WALLET_LIMIT) -> Dict[str, Any]:
+    """The same check for up to limit addresses of the wallet a stake address stands for."""
+    found, error = await wallet_addresses(chat, stake)
+    if error:
+        return {"ok": False, "error": error}
+    return await _check_many(chat, [a for a in found if _payload(a)], limit)
+
+
+async def tx_receivers(chat: Chat, tx: str) -> tuple:
+    """(addresses, error): the payment addresses a transaction sent to, leaving out change back to its
+    own inputs (unless it only sent to them)."""
+    result = await chat(SOURCE_QUESTION.format(tx=tx))
+    if not result.get("ok"):
+        return [], f"the GridScan agent didn't answer ({result.get('error') or 'failed'})"
+    data = _raw(result, f"/txs/{tx}/utxos")
+    if not isinstance(data, dict) or not isinstance(data.get("outputs"), list):
+        return [], "the transaction couldn't be read"
+    senders = {i.get("address") for i in data.get("inputs") or [] if isinstance(i, dict)}
+    outputs: List[str] = []
+    for o in data["outputs"]:
+        a = o.get("address") if isinstance(o, dict) else None
+        if isinstance(a, str) and _payload(a) and a not in outputs:
+            outputs.append(a)
+    return [a for a in outputs if a not in senders] or outputs, None
+
+
+async def check_tx(chat: Chat, tx: str, limit: int = WALLET_LIMIT) -> Dict[str, Any]:
+    """The check for up to limit addresses a transaction sent to."""
+    found, error = await tx_receivers(chat, tx)
+    if error:
+        return {"ok": False, "error": error}
+    return {**await _check_many(chat, found, limit), "tx": tx}
+
+
+def _plural_addresses(n: int) -> str:
+    return f"{n} address{'es' if n != 1 else ''}"
+
+
+def _results_report(head: str, wallet: Dict[str, Any]) -> str:
+    n = len(wallet["results"])
+    head += f" (of {wallet['total']})." if wallet["total"] > n else "."
+    blocks = [head]
+    for r in wallet["results"]:
+        blocks.append("\n".join([f"`{short_address(r['address'])}`", *schedule_lines(r), receipt_line(r)]))
+    if not any(r["schedule"].get("thaws") for r in wallet["results"]):
+        blocks.append(f"{'None of them has a' if n != 1 else 'It has no'} NIGHT allocation on the redemption portal.")
+    return "\n\n".join(blocks)
 
 
 def wallet_report(wallet: Dict[str, Any]) -> str:
@@ -478,14 +580,27 @@ def wallet_report(wallet: Dict[str, Any]) -> str:
         return f"I couldn't check the rest of the wallet: {wallet['error']}."
     if not wallet["results"]:
         return "This wallet has no other addresses with any activity, so there's nothing more to check."
-    head = f"I checked {len(wallet['results'])} other address{'es' if len(wallet['results']) != 1 else ''} in this wallet"
-    head += f" (of {wallet['total']})." if wallet["total"] > len(wallet["results"]) else "."
-    blocks = [head]
-    for r in wallet["results"]:
-        blocks.append("\n".join([f"`{short_address(r['address'])}`", *schedule_lines(r), receipt_line(r)]))
-    if not any(r["schedule"].get("thaws") for r in wallet["results"]):
-        blocks.append("None of them has a NIGHT allocation on the redemption portal.")
-    return "\n\n".join(blocks)
+    n = len(wallet["results"])
+    return _results_report(f"I checked {n} other address{'es' if n != 1 else ''} in this wallet", wallet)
+
+
+def stake_report(wallet: Dict[str, Any]) -> str:
+    if not wallet["ok"]:
+        return f"I couldn't check that wallet: {wallet['error']}."
+    if not wallet["results"]:
+        return "That stake address has no addresses with any activity, so there's nothing to check."
+    return _results_report(f"I checked {_plural_addresses(len(wallet['results']))} in that wallet", wallet)
+
+
+def tx_report(result: Dict[str, Any]) -> str:
+    if not result["ok"]:
+        return f"I couldn't check that transaction: {result['error']}."
+    if not result["results"]:
+        return "That transaction didn't send anything to a Cardano address I can check."
+    n, total = len(result["results"]), result["total"]
+    head = f"That transaction (`{_short_tx(result['tx'])}`) sent to {_plural_addresses(total)}"
+    head += f"; I checked the first {n}" if total > n else ""
+    return _results_report(head, {**result, "total": n})
 
 
 # ---------------------------------------------------------------- offers
@@ -494,10 +609,64 @@ ADDRESS_OFFER = ("Would you like me to check `{short}` on the Midnight redemptio
                  "redemption (thaw) schedule and any NIGHT it has received. Reply **yes** and I'll check.")
 WALLET_OFFER = ("Would you like me to check up to {limit} other addresses in this wallet for a NIGHT allocation? "
                 "Reply **yes** and I'll check.")
+STAKE_OFFER = ("Would you like me to check the addresses in the wallet with stake address `{short}` for a NIGHT "
+               "allocation? I'll look at up to {limit} of them on the Midnight redemption portal. "
+               "Reply **yes** and I'll check.")
+TX_OFFER = ("Would you like me to check the address that transaction `{short}` sent to on the Midnight redemption "
+            "portal? I'll look at its redemption (thaw) schedule and any NIGHT it has received. "
+            "Reply **yes** and I'll check.")
 OFFER_MARKER = "Reply **yes** and I'll check."
 ADDRESS_HINT = ("The member's message contains a Cardano address. Don't say you've checked it or describe its "
                 "balance, NIGHT or redemption status, and don't ask whether to check it: a question offering a "
                 "redemption portal check is added after your reply.")
+_MIXUP = (" If the member called it something else (for example their address), say in one short sentence what it "
+          "actually is.")
+STAKE_HINT = ("The member's message contains a stake address (stake1…), which stands for a whole wallet rather than "
+              "one address. Don't say you've checked it or describe its balance, NIGHT or redemption status, and "
+              "don't ask whether to check it: a question offering to check the wallet's addresses is added after "
+              "your reply." + _MIXUP)
+TX_HINT = ("The member's message contains a transaction hash, not an address. Don't say you've checked it or "
+           "describe it, and don't ask whether to check it: a question offering to check the address it sent to "
+           "is added after your reply." + _MIXUP)
+BLOCK_HINT = ("The member's message contains a block hash (`{short}`), not an address or a transaction. A "
+              "redemption portal check needs a Cardano payment address (addr1…) or a stake address (stake1…). "
+              "If they meant it as one of those, say in one short sentence what it actually is and ask for "
+              "their address.")
+UNKNOWN_HASH_HINT = ("The member's message contains a 64-character hash (`{short}`), but GridScan has no "
+                     "transaction or block with it, so it may be mistyped or from a testnet. Don't describe it; "
+                     "ask them to check it, and for a redemption check, to send their wallet address (addr1…).")
+BROKEN_HINT = ("The member's message contains `{short}`, which starts like a Cardano {kind} but isn't a valid "
+               "one: a character is wrong or missing, or it was cut off. Don't look it up or guess the rest; ask "
+               "them to copy it again in full.")
+MAX_HASHES = 3
+
+
+async def offer_for(text: str) -> tuple:
+    """(offer or None, hint for the bot's answer) for a message, by what its identifiers really are: an
+    address, then a stake address, then a transaction hash gets an offer; a block hash, an unknown hash
+    or a mistyped or cut-off address gets only a hint. Hashes are looked up through GridScan Agent V2;
+    when it can't answer, a hash gets neither."""
+    if addresses := find_addresses(text):
+        return address_offer(addresses[0]), ADDRESS_HINT
+    if stakes := find_stake_addresses(text):
+        return {"stage": "stake", "address": stakes[0]}, STAKE_HINT
+    hints: List[str] = []
+    if hashes := find_hashes(text)[:MAX_HASHES]:
+        import agent_connection as agentconn
+        r = await agentconn.identify(" ".join(hashes))
+        kinds = {i.get("value"): i.get("kind") for i in r["identifiers"]} if r["ok"] else {}
+        if tx := next((h for h in hashes if kinds.get(h) == "tx_hash"), None):
+            return {"stage": "tx", "address": tx}, TX_HINT
+        if block := next((h for h in hashes if kinds.get(h) == "block_hash"), None):
+            hints.append(BLOCK_HINT.format(short=_short_tx(block)))
+        elif r["ok"]:
+            hints.append(UNKNOWN_HASH_HINT.format(short=_short_tx(hashes[0])))
+        else:
+            logger.warning(f"[redemption] couldn't identify a hash: {r.get('error')}")
+    if broken := broken_identifiers(text):
+        kind = "stake address" if broken[0].startswith("stake") else "address"
+        hints.append(BROKEN_HINT.format(short=short_address(broken[0]), kind=kind))
+    return None, " ".join(hints)
 _YES = re.compile(r"^(y|ya|yes|yeah|yea|yep|yup|sure|ok|okay|k|please|pls|go|go ahead|do it|check|check it|"
                   r"yes please|yes pls|please do|sounds good|absolutely|of course|definitely)$")
 
@@ -510,6 +679,10 @@ def is_yes(text: str) -> bool:
 def offer_text(offer: Dict[str, Any]) -> str:
     if offer["stage"] == "address":
         return ADDRESS_OFFER.format(short=short_address(offer["address"]))
+    if offer["stage"] == "stake":
+        return STAKE_OFFER.format(short=short_address(offer["address"]), limit=WALLET_LIMIT)
+    if offer["stage"] == "tx":
+        return TX_OFFER.format(short=_short_tx(offer["address"]))
     return WALLET_OFFER.format(limit=WALLET_LIMIT)
 
 

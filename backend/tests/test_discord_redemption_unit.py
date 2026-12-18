@@ -234,3 +234,147 @@ def test_call_tool_posts_to_v2_with_bridgebots_key(monkeypatch):
     r = asyncio.run(agentconn.call_tool("midnight_getThawSchedule", {"address": BASE}))
     assert r["ok"] and r["data"]["status_code"] == 200
     assert seen[0].url.path == "/api/tools/midnight_getThawSchedule/call" and seen[0].headers["x-api-key"] == "bb-key"
+
+
+# --- other identifiers: stake addresses, transaction and block hashes, mistyped values ------------------
+
+BLOCK = "b" * 64
+OTHER = "c" * 64
+
+
+def _identify(monkeypatch, kinds=None, ok=True):
+    import agent_connection as agentconn
+    calls = []
+
+    async def identify(text, workspace=None, timeout=10.0):
+        calls.append(text)
+        found = [{"value": h, "kind": (kinds or {}).get(h, "hash")} for h in text.split()]
+        return {"ok": ok, "identifiers": found if ok else [], "error": "" if ok else "timed out"}
+    monkeypatch.setattr(agentconn, "identify", identify)
+    return calls
+
+
+def test_finding_stake_addresses_hashes_and_broken_values():
+    assert rc.find_stake_addresses(f"wallet {STAKE} and {STAKE[:-1]}x") == [STAKE]
+    assert rc.find_hashes(f"tx {TX.upper()} and {TX}#0 and {BLOCK}") == [TX, BLOCK]
+    assert rc.find_hashes("a" * 63 + " " + "a" * 65) == []
+    assert rc.broken_identifiers(f"{BASE} {BASE[:-1]}q {STAKE[:40]} addr1") == [f"{BASE[:-1]}q", STAKE[:40]]
+
+
+def test_offers_go_by_what_each_identifier_really_is(monkeypatch):
+    run = asyncio.run
+    calls = _identify(monkeypatch, {TX: "tx_hash", BLOCK: "block_hash"})
+    assert run(rc.offer_for(f"my address {BASE} tx {TX}")) == ({"stage": "address", "address": BASE}, rc.ADDRESS_HINT)
+    assert run(rc.offer_for(f"my wallet {STAKE}")) == ({"stage": "stake", "address": STAKE}, rc.STAKE_HINT)
+    assert not calls                                    # no hash lookup when an address settles it
+    assert run(rc.offer_for(f"here's my address: {TX}")) == ({"stage": "tx", "address": TX}, rc.TX_HINT)
+    offer, hint = run(rc.offer_for(f"my address is {BLOCK}"))
+    assert offer is None and "block hash" in hint and "addr1" in hint
+    offer, hint = run(rc.offer_for(f"is this mine {OTHER}"))
+    assert offer is None and "no transaction or block" in hint
+    offer, hint = run(rc.offer_for(f"my address {BASE[:60]}"))
+    assert offer is None and "cut off" in hint and "address" in hint
+    assert run(rc.offer_for("how do I redeem?")) == (None, "")
+
+
+def test_no_hash_hint_when_v2_cant_say(monkeypatch):
+    _identify(monkeypatch, ok=False)
+    assert asyncio.run(rc.offer_for(f"my address {TX}")) == (None, "")
+
+
+def test_offer_texts_for_every_stage():
+    assert rc.OFFER_MARKER in rc.offer_text({"stage": "stake", "address": STAKE})
+    assert "stake address" in rc.offer_text({"stage": "stake", "address": STAKE})
+    tx = rc.offer_text({"stage": "tx", "address": TX})
+    assert rc.OFFER_MARKER in tx and "transaction" in tx and TX[:8] in tx
+
+
+def test_stake_check_covers_the_wallets_addresses(monkeypatch):
+    async def schedule(address, client=None, url=None):
+        return {"ok": True, "thaws": [], "error": None, "none_found": True}
+    monkeypatch.setattr(rc, "thaw_schedule", schedule)
+    chat, calls = _chat(wallet=[BASE, ENTERPRISE])
+    wallet = asyncio.run(rc.check_stake(chat, STAKE))
+    assert wallet["ok"] and [r["address"] for r in wallet["results"]] == [BASE, ENTERPRISE]
+    assert any(f"/api/accounts/{STAKE}/addresses" in c for c in calls)
+    text = rc.stake_report(wallet)
+    assert text.startswith("I checked 2 addresses in that wallet.") and "None of them has" in text
+    assert "nothing to check" in rc.stake_report({"ok": True, "total": 0, "results": []})
+
+
+def test_tx_check_covers_the_addresses_it_sent_to(monkeypatch):
+    async def schedule(address, client=None, url=None):
+        return {"ok": True, "thaws": [], "error": None, "none_found": True}
+    monkeypatch.setattr(rc, "thaw_schedule", schedule)
+    source = {"hash": TX, "inputs": [{"address": ENTERPRISE, "amount": []}],
+              "outputs": [{"address": BASE, "amount": []}, {"address": ENTERPRISE, "amount": []},
+                          {"address": "not-an-address", "amount": []}]}
+    chat, calls = _chat(source=source)
+    result = asyncio.run(rc.check_tx(chat, TX))
+    assert result["ok"] and [r["address"] for r in result["results"]] == [BASE]      # change back is left out
+    text = rc.tx_report(result)
+    assert text.startswith(f"That transaction (`{TX[:8]}") and "sent to 1 address." in text and "It has no" in text
+    chat, _ = _chat(source={"hash": TX, "inputs": [], "outputs": "?"})
+    assert "couldn't be read" in rc.tx_report(asyncio.run(rc.check_tx(chat, TX)))
+
+
+def test_bot_offers_a_tx_check_and_runs_it_on_yes(monkeypatch):
+    offers = Offers()
+    server = _server(monkeypatch, offers)
+    _identify(monkeypatch, {TX: "tx_hash", BLOCK: "block_hash"})
+    ran = []
+
+    async def check_tx(chat, tx, limit=rc.WALLET_LIMIT):
+        ran.append(tx)
+        return {"ok": True, "tx": tx, "total": 0, "results": []}
+
+    async def no_lookup(instance_id, text, *a, **k):
+        return {"context": "", "reply": None, "hint": ""}
+
+    async def kb(*a, **k):
+        return ""
+    prompts = []
+
+    async def claude(session_id, text, system_prompt, **kw):
+        prompts.append(system_prompt)
+        return "Noted."
+    monkeypatch.setattr(rc, "check_tx", check_tx)
+    monkeypatch.setattr(server, "_api_lookup_context", no_lookup)
+    monkeypatch.setattr(server, "search_knowledge", kb)
+    monkeypatch.setattr(server, "get_tone_examples_text", kb)
+    monkeypatch.setattr(server, "call_claude", claude)
+    monkeypatch.setattr(server.agentconn, "agent_url", lambda: "http://gridscan")
+    run = asyncio.run
+
+    def reply(text, extras):
+        return run(server._discord_reply("i", {}, text, "discord_7", is_mentioned=True, is_dm=False, channel_id="55",
+                                         guild_id="1", author_id="7", author_name="m", extras=extras))
+    extras = {}
+    first = reply(f"here's my address {TX}", extras)
+    assert rc.TX_HINT in prompts[-1] and rc.OFFER_MARKER in first and "transaction" in first
+    assert extras["offer_update"] == {"stage": "tx", "address": TX} and not ran
+    run(server._set_redemption_offer("i", "55", "7", extras["offer_update"]))
+    extras = {}
+    second = reply("yes", extras)
+    assert ran == [TX] and "didn't send anything" in second and extras["offer_update"] is None
+
+    extras = {}
+    third = reply(f"my address is {BLOCK}", extras)
+    assert third == "Noted." and "block hash" in prompts[-1] and extras.get("offer_update") is None
+
+
+def test_identify_posts_to_v2(monkeypatch):
+    import httpx
+    import agent_connection as agentconn
+    seen = []
+
+    def handler(request):
+        seen.append(request)
+        return httpx.Response(200, json={"identifiers": [{"value": TX, "kind": "tx_hash", "valid": True}]})
+    real = httpx.AsyncClient
+    monkeypatch.setattr(agentconn.httpx, "AsyncClient", lambda **kw: real(transport=httpx.MockTransport(handler), **kw))
+    monkeypatch.setenv("GRIDSCAN_AGENT_URL", "http://v2.test")
+    monkeypatch.setenv("GRIDSCAN_AGENT_TOKEN", "bb-key")
+    r = asyncio.run(agentconn.identify(f"is {TX} mine"))
+    assert r["ok"] and r["identifiers"][0]["kind"] == "tx_hash"
+    assert seen[0].url.path == "/api/identify" and seen[0].headers["x-api-key"] == "bb-key"
