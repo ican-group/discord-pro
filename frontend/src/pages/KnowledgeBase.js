@@ -2,7 +2,8 @@ import { useState, useEffect, useRef, useCallback, useMemo } from "react";
 import api from "../utils/api";
 import { useAuth } from "../context/AuthContext";
 import { toast } from "sonner";
-import { Plus, Trash2, Globe, FileText, HelpCircle, ToggleLeft, ToggleRight, Loader2, ChevronUp, ChevronDown, ArrowUpCircle, Pencil, X, Save, Lock, Wrench, Download, Upload, BookOpen, Library, Type, AlignLeft, Flag, Link2, KeyRound, Paperclip, Folder, FolderOpen, ChevronRight, ChevronsUpDown, ChevronsDownUp } from "lucide-react";
+import { Plus, Trash2, Globe, FileText, HelpCircle, ToggleLeft, ToggleRight, Loader2, ChevronUp, ChevronDown, ArrowUpCircle, Pencil, X, Save, Lock, Wrench, Download, Upload, BookOpen, Library, Type, AlignLeft, Flag, Link2, KeyRound, Paperclip, Folder, FolderOpen, ChevronRight, ChevronsUpDown, ChevronsDownUp, FolderInput, FolderPlus, GripVertical, Check } from "lucide-react";
+import { DropdownMenu, DropdownMenuTrigger, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator } from "../components/ui/dropdown-menu";
 import { colors, fonts, T, onFocus, onBlur, rowEnter, rowLeave } from "../theme";
 import { TAB_SCALE, PAGE_COLUMN, S, RadioCard, Row, PageHeader, TabBar, SummaryItem, SummaryDivider, SummaryBar, OutlineButton,
   textareaStyle, noteStyle } from "../components/SettingsUI";
@@ -141,6 +142,74 @@ function PrioritySelector({ value, onChange, style }) {
   );
 }
 
+// Spec 044: drag-and-drop payload type, so only Knowledge Base rows can be dropped on a folder.
+const KB_DRAG_TYPE = "application/x-kb-source";
+
+// Spec 044: "Move to…" on a Sources row: another category, Uncategorized, or a new category.
+function MoveMenu({ source, categories, onMove, onNew }) {
+  const current = (source.category || "").trim();
+  const itemStyle = { cursor: "pointer", fontFamily: fonts.body, fontSize: "13px", gap: "8px" };
+  const entry = (name, label) => (
+    <DropdownMenuItem key={label} style={itemStyle} disabled={name === current} onSelect={() => onMove(source, name)}
+      data-testid={`move-to-${label}`}>
+      {name === current ? <Check size={14} /> : <Folder size={14} />}{label}
+    </DropdownMenuItem>
+  );
+  return (
+    <DropdownMenu modal={false}>
+      <DropdownMenuTrigger asChild>
+        <button title="Move to…" aria-label="Move to another category" data-testid="move-source-btn"
+          style={{ background: "none", border: "none", cursor: "pointer", color: colors.text.secondary, padding: "4px", transition: "color 0.2s ease" }}
+          onMouseEnter={e => e.currentTarget.style.color = colors.brand.cyan}
+          onMouseLeave={e => e.currentTarget.style.color = colors.text.secondary}>
+          <FolderInput size={15} />
+        </button>
+      </DropdownMenuTrigger>
+      <DropdownMenuContent align="end" style={{ minWidth: "220px", maxHeight: "320px", overflowY: "auto" }} data-testid="move-menu">
+        <DropdownMenuLabel style={{ fontFamily: fonts.body, fontSize: "12px", color: colors.text.muted, fontWeight: 500 }}>Move to</DropdownMenuLabel>
+        {categories.map(c => entry(c, c))}
+        {entry("", UNCATEGORIZED)}
+        <DropdownMenuSeparator />
+        <DropdownMenuItem style={itemStyle} onSelect={() => onNew(source)} data-testid="move-to-new">
+          <FolderPlus size={14} />New category…
+        </DropdownMenuItem>
+      </DropdownMenuContent>
+    </DropdownMenu>
+  );
+}
+
+// Spec 044: name a new category and move the entry into it.
+function NewCategoryModal({ source, categories, onClose, onMove }) {
+  const [name, setName] = useState("");
+  const submit = (e) => {
+    e.preventDefault();
+    if (!name.trim()) { toast.error("Enter a category name"); return; }
+    onMove(source, resolveCategory(name, categories));
+    onClose();
+  };
+  return (
+    <div style={{ position: "fixed", inset: 0, zIndex: 1000, backgroundColor: "rgba(0,0,0,0.6)", backdropFilter: "blur(4px)",
+      display: "flex", alignItems: "center", justifyContent: "center" }} onClick={onClose}>
+      <form onSubmit={submit} onClick={e => e.stopPropagation()} data-testid="new-category-modal"
+        onKeyDown={e => { if (e.key === "Escape") onClose(); }}
+        style={{ width: "100%", maxWidth: "440px", backgroundColor: colors.bg.surface, border: `1px solid ${colors.border.default}`,
+          borderRadius: "14px", padding: "24px" }}>
+        <div style={{ display: "flex", alignItems: "center", gap: "10px", marginBottom: "6px" }}>
+          <FolderPlus size={16} color={colors.brand.cyan} />
+          <h2 style={{ fontFamily: fonts.heading, fontSize: "16px", fontWeight: 600, color: colors.text.primary, margin: 0 }}>Move to a new category</h2>
+        </div>
+        <p style={{ ...T.hint, marginBottom: "14px", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{source.title}</p>
+        <input style={T.input} value={name} onChange={e => setName(e.target.value)} maxLength={80} autoFocus
+          placeholder="New category name" aria-label="New category name" data-testid="new-category-input" onFocus={onFocus} onBlur={onBlur} />
+        <div style={{ display: "flex", gap: "10px", marginTop: "18px", justifyContent: "flex-end" }}>
+          <button type="button" onClick={onClose} style={T.btnGhost}>Cancel</button>
+          <button type="submit" style={T.btnPrimary} data-testid="new-category-move-btn"><FolderInput size={14} />Move</button>
+        </div>
+      </form>
+    </div>
+  );
+}
+
 function EditModal({ source, categories, onClose, onSaved }) {
   const [title, setTitle] = useState(source.title || "");
   const [category, setCategory] = useState(source.category || "");
@@ -261,6 +330,8 @@ export default function KnowledgeBase() {
   const [uploading, setUploading] = useState(false);
   const [editing, setEditing] = useState(null);
   const [openCategories, setOpenCategories] = useState(() => new Set());
+  const [dragOver, setDragOver] = useState(null);       // folder a row is being dragged over
+  const [movingToNew, setMovingToNew] = useState(null); // row waiting for a new category name
   const [exporting, setExporting] = useState(false);
   const [importing, setImporting] = useState(false);
   const fileRef = useRef(null);
@@ -417,6 +488,22 @@ export default function KnowledgeBase() {
       const label = PRIORITY_LEVELS.find(p => p.value === newPriority)?.label || "Normal";
       toast.success(`Priority set to ${label}`);
     } catch { toast.error("Failed to update priority"); }
+  };
+
+  // Spec 044: file an entry under another category (drag-and-drop or Move to…). Only the category
+  // changes, so the entry's search parts are left as they are.
+  const moveSource = async (source, category) => {
+    const target = (category || "").trim();
+    if (target === (source.category || "").trim()) return;
+    const label = target || UNCATEGORIZED;
+    setSources(prev => prev.map(s => s.id === source.id ? { ...s, category: target } : s));
+    try {
+      await api.put(`/knowledge/sources/${source.id}`, { category: target });
+      toast.success(`Moved "${source.title}" to ${label}`);
+    } catch (e) {
+      setSources(prev => prev.map(s => s.id === source.id ? { ...s, category: source.category } : s));
+      toast.error(typeof e.response?.data?.detail === "string" ? e.response.data.detail : `Couldn't move it to ${label}`);
+    }
   };
 
   const handleEditSaved = (updated) => {
@@ -597,12 +684,26 @@ export default function KnowledgeBase() {
               const named = group.name !== UNCATEGORIZED;
               const FolderIcon = open ? FolderOpen : Folder;
               return (
-                <section key={group.name} data-testid="kb-category" style={{ borderBottom: `1px solid ${colors.border.subtle}` }}>
+                <section key={group.name} data-testid="kb-category" style={{ borderBottom: `1px solid ${colors.border.subtle}` }}
+                  onDragOver={e => {
+                    if (!e.dataTransfer.types.includes(KB_DRAG_TYPE)) return;
+                    e.preventDefault(); e.dataTransfer.dropEffect = "move";
+                    if (dragOver !== group.name) setDragOver(group.name);
+                  }}
+                  onDragLeave={e => { if (!e.currentTarget.contains(e.relatedTarget)) setDragOver(d => d === group.name ? null : d); }}
+                  onDrop={e => {
+                    const id = e.dataTransfer.getData(KB_DRAG_TYPE);
+                    setDragOver(null);
+                    const src = sources.find(s => s.id === id);
+                    if (src) { e.preventDefault(); moveSource(src, named ? group.name : ""); }
+                  }}>
                   <button onClick={() => toggleCategory(group.name)} aria-expanded={open} aria-controls={`kb-category-${i}`}
                     data-testid={`kb-category-toggle-${group.name}`}
                     onMouseEnter={rowEnter} onMouseLeave={rowLeave}
                     style={{ width: "100%", display: "flex", alignItems: "center", gap: "10px", padding: "14px 20px",
-                      backgroundColor: "transparent", border: "none", cursor: "pointer", textAlign: "left",
+                      backgroundColor: dragOver === group.name ? `${colors.brand.cyan}1A` : "transparent",
+                      border: "none", cursor: "pointer", textAlign: "left",
+                      outline: dragOver === group.name ? `2px dashed ${colors.brand.cyan}` : "none", outlineOffset: "-4px",
                       transition: "background-color 0.2s ease" }}>
                     <ChevronRight size={16} color={colors.text.secondary}
                       style={{ flexShrink: 0, transition: "transform 0.15s ease", transform: open ? "rotate(90deg)" : "none" }} />
@@ -628,9 +729,17 @@ export default function KnowledgeBase() {
                         </thead>
                         <tbody>
                           {group.sources.map(source => (
-                            <tr key={source.id} style={{ borderBottom: `1px solid ${colors.border.faint}`, transition: "background-color 0.2s ease" }}
-                              onMouseEnter={rowEnter} onMouseLeave={rowLeave} data-testid="knowledge-source-row">
-                              <td style={{ padding: "12px 20px" }}><TypeBadge type={source.type} /></td>
+                            <tr key={source.id} style={{ borderBottom: `1px solid ${colors.border.faint}`, transition: "background-color 0.2s ease", cursor: "grab" }}
+                              onMouseEnter={rowEnter} onMouseLeave={rowLeave} data-testid="knowledge-source-row"
+                              draggable title="Drag onto a category to move it"
+                              onDragStart={e => { e.dataTransfer.setData(KB_DRAG_TYPE, source.id); e.dataTransfer.effectAllowed = "move"; }}
+                              onDragEnd={() => setDragOver(null)}>
+                              <td style={{ padding: "12px 20px" }}>
+                                <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
+                                  <GripVertical size={14} color={colors.text.muted} aria-hidden="true" />
+                                  <TypeBadge type={source.type} />
+                                </div>
+                              </td>
                               <td style={{ padding: "12px 20px", fontFamily: fonts.body, fontSize: "13px", color: colors.text.primary, maxWidth: "300px" }}>
                                 <div style={{ fontWeight: 500 }}>
                                   {source.title}
@@ -682,6 +791,7 @@ export default function KnowledgeBase() {
                               </td>
                               <td style={{ padding: "12px 20px" }}>
                                 <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
+                                  <MoveMenu source={source} categories={namedCategories} onMove={moveSource} onNew={setMovingToNew} />
                                   <button onClick={() => setEditing(source)} data-testid="edit-source-btn"
                                     style={{ background: "none", border: "none", cursor: "pointer", color: colors.text.secondary, padding: "4px", transition: "color 0.2s ease" }}
                                     onMouseEnter={e => e.currentTarget.style.color = colors.brand.cyan}
@@ -708,6 +818,10 @@ export default function KnowledgeBase() {
           </div>
         )}
       </div>
+      )}
+
+      {movingToNew && (
+        <NewCategoryModal source={movingToNew} categories={namedCategories} onClose={() => setMovingToNew(null)} onMove={moveSource} />
       )}
 
       {/* Edit Modal */}

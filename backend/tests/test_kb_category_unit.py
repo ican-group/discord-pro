@@ -99,3 +99,18 @@ def test_category_never_reaches_the_bots_search_parts(monkeypatch):
     filed = asyncio.run(server._prepare_source_chunks({**base, "category": "Secret folder"}, embed=False))
     assert plain == filed and "Secret folder" not in repr(filed)
     assert server._kb_fingerprint(base) == server._kb_fingerprint({**base, "category": "Secret folder"})
+
+
+def test_moving_to_a_category_changes_only_the_category(monkeypatch):
+    """Spec 044: drag-and-drop / Move to… sends only the category, including "" (Uncategorized),
+    so the entry's title and content, and therefore its search parts, are not touched."""
+    calls = []
+
+    async def update(source_id, instance_id, fields):
+        calls.append(dict(fields))
+        return {"id": source_id, **fields}
+    monkeypatch.setattr(server, "_pg_update_source", update)
+    asyncio.run(server.update_source("s1", server.SourceUpdate(category=" Wallets "), instance_id="inst"))
+    asyncio.run(server.update_source("s1", server.SourceUpdate(category=""), instance_id="inst"))
+    assert [sorted(c) for c in calls] == [["category", "updated_at"]] * 2
+    assert calls[0]["category"] == "Wallets" and calls[1]["category"] == ""
