@@ -2,7 +2,7 @@ import { useState, useEffect, useRef, useCallback, useMemo } from "react";
 import api from "../utils/api";
 import { useAuth } from "../context/AuthContext";
 import { toast } from "sonner";
-import { Plus, Trash2, Globe, FileText, HelpCircle, ToggleLeft, ToggleRight, Loader2, ChevronUp, ChevronDown, ArrowUpCircle, Pencil, X, Save, Lock, Wrench, Download, Upload, BookOpen, Library, Type, AlignLeft, Flag, Link2, KeyRound, Paperclip } from "lucide-react";
+import { Plus, Trash2, Globe, FileText, HelpCircle, ToggleLeft, ToggleRight, Loader2, ChevronUp, ChevronDown, ArrowUpCircle, Pencil, X, Save, Lock, Wrench, Download, Upload, BookOpen, Library, Type, AlignLeft, Flag, Link2, KeyRound, Paperclip, Folder, FolderOpen, ChevronRight, ChevronsUpDown, ChevronsDownUp } from "lucide-react";
 import { colors, fonts, T, onFocus, onBlur, rowEnter, rowLeave } from "../theme";
 import { TAB_SCALE, PAGE_COLUMN, S, RadioCard, Row, PageHeader, TabBar, SummaryItem, SummaryDivider, SummaryBar, OutlineButton,
   textareaStyle, noteStyle } from "../components/SettingsUI";
@@ -34,6 +34,41 @@ const typeColor = { faq: colors.brand.blue, tech_note: colors.brand.warning, url
 const typeLabel = { faq: "FAQ", tech_note: "Tech Note" };
 const UNCATEGORIZED = "Uncategorized";
 const categoryOf = (source) => (source.category || "").trim() || UNCATEGORIZED;
+const NEW_CATEGORY = "__new_category__";
+// A typed name that matches an existing category apart from case or spaces goes into that category.
+const resolveCategory = (name, categories) => {
+  const n = (name || "").trim().replace(/\s+/g, " ");
+  return categories.find(c => c.toLowerCase() === n.toLowerCase()) || n;
+};
+
+// Spec 043: choose the category (folder) an entry is filed under, or create a new one.
+// Housekeeping for the Sources list only: the bot and the agents never see it.
+function CategoryPicker({ value, onChange, categories, inputStyle, testId = "category" }) {
+  const [creating, setCreating] = useState(() => !!value && !categories.includes(value));
+  // Once a new category is saved it appears in the list; show it selected there.
+  useEffect(() => { if (creating && value && categories.includes(value)) setCreating(false); }, [categories]); // eslint-disable-line react-hooks/exhaustive-deps
+  const optionStyle = { backgroundColor: colors.bg.surface, color: colors.text.primary };
+  return (
+    <div style={{ display: "grid", gap: "10px" }}>
+      <select style={{ ...inputStyle, cursor: "pointer", colorScheme: "dark" }} aria-label="Category"
+        value={creating ? NEW_CATEGORY : (categories.includes(value) ? value : "")}
+        onChange={e => {
+          const v = e.target.value;
+          if (v === NEW_CATEGORY) { setCreating(true); onChange(""); } else { setCreating(false); onChange(v); }
+        }}
+        data-testid={`${testId}-select`} onFocus={onFocus} onBlur={onBlur}>
+        <option value="" style={optionStyle}>{UNCATEGORIZED}</option>
+        {categories.map(c => <option key={c} value={c} style={optionStyle}>{c}</option>)}
+        <option value={NEW_CATEGORY} style={optionStyle}>+ New category…</option>
+      </select>
+      {creating && (
+        <input style={inputStyle} value={value} onChange={e => onChange(e.target.value)} maxLength={80} autoFocus
+          placeholder="New category name" aria-label="New category name" data-testid={`${testId}-new-input`}
+          onFocus={onFocus} onBlur={onBlur} />
+      )}
+    </div>
+  );
+}
 
 // Manual entry types: same storage, editing, chunking and search; only the label differs.
 const MANUAL_TYPES = {
@@ -118,7 +153,7 @@ function EditModal({ source, categories, onClose, onSaved }) {
     if (!title.trim()) { toast.error("Title is required"); return; }
     setSaving(true);
     try {
-      const payload = { title: title.trim(), content: content.trim(), priority, category: category.trim() };
+      const payload = { title: title.trim(), content: content.trim(), priority, category: resolveCategory(category, categories) };
       if (source.type === "url" && url.trim()) payload.url = url.trim();
       const res = await api.put(`/knowledge/sources/${source.id}`, payload);
       toast.success("Source updated");
@@ -167,14 +202,8 @@ function EditModal({ source, categories, onClose, onSaved }) {
 
           <div>
             <label style={T.label}>Category</label>
-            <input
-              style={T.input} value={category} onChange={e => setCategory(e.target.value)} maxLength={80}
-              placeholder="Leave blank for Uncategorized" data-testid="edit-category-input" list="kb-categories"
-              onFocus={onFocus} onBlur={onBlur}
-            />
-            <datalist id="kb-categories">
-              {categories.map(c => <option key={c} value={c} />)}
-            </datalist>
+            <CategoryPicker value={category} onChange={setCategory} categories={categories} inputStyle={T.input} testId="edit-category" />
+            <p style={T.hint}>For your own filing in the Sources list. The bot never sees it.</p>
           </div>
 
           {source.type === "url" && (
@@ -223,14 +252,15 @@ export default function KnowledgeBase() {
   const [activeTab, setActiveTab] = useState("sources");
   const [sources, setSources] = useState([]);
   const [loading, setLoading] = useState(false);
-  const [faq, setFaq] = useState({ type: "faq", title: "", content: "", priority: 0 });
-  const [urlEntry, setUrlEntry] = useState({ url: "", title: "", priority: 0, auth_username: "", auth_password: "" });
+  const [faq, setFaq] = useState({ type: "faq", title: "", content: "", priority: 0, category: "" });
+  const [urlEntry, setUrlEntry] = useState({ url: "", title: "", priority: 0, category: "", auth_username: "", auth_password: "" });
   const [docTitle, setDocTitle] = useState("");
   const [docPriority, setDocPriority] = useState(0);
+  const [docCategory, setDocCategory] = useState("");
   const [scraping, setScraping] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [editing, setEditing] = useState(null);
-  const [categoryTab, setCategoryTab] = useState("all");
+  const [openCategories, setOpenCategories] = useState(() => new Set());
   const [exporting, setExporting] = useState(false);
   const [importing, setImporting] = useState(false);
   const fileRef = useRef(null);
@@ -241,22 +271,23 @@ export default function KnowledgeBase() {
   }, [instanceId]);
 
   useEffect(() => { loadSources(); }, [loadSources, instanceId]);
-  useEffect(() => { setCategoryTab("all"); }, [instanceId]);
+  useEffect(() => { setOpenCategories(new Set()); }, [instanceId]);
 
-  // Category tabs: All, named categories (A-Z), then Uncategorized. One article per row.
-  const categoryTabs = useMemo(() => {
-    const counts = {};
-    sources.forEach(s => { const c = categoryOf(s); counts[c] = (counts[c] || 0) + 1; });
-    const named = Object.keys(counts).filter(c => c !== UNCATEGORIZED).sort((a, b) => a.localeCompare(b));
-    return [
-      { id: "all", label: "All", count: sources.length },
-      ...named.map(c => ({ id: c, label: c, count: counts[c] })),
-      ...(counts[UNCATEGORIZED] ? [{ id: UNCATEGORIZED, label: UNCATEGORIZED, count: counts[UNCATEGORIZED] }] : []),
-    ];
+  // Spec 043: the Sources list as expandable categories: named ones A-Z, then Uncategorized.
+  // Within a category entries keep the list order (priority, highest first).
+  const categoryGroups = useMemo(() => {
+    const groups = {};
+    sources.forEach(s => { (groups[categoryOf(s)] ||= []).push(s); });
+    const named = Object.keys(groups).filter(c => c !== UNCATEGORIZED).sort((a, b) => a.localeCompare(b));
+    return [...named, ...(groups[UNCATEGORIZED] ? [UNCATEGORIZED] : [])].map(name => ({ name, sources: groups[name] }));
   }, [sources]);
-  const namedCategories = categoryTabs.slice(1).map(t => t.id).filter(c => c !== UNCATEGORIZED);
-  const activeCategory = categoryTabs.some(t => t.id === categoryTab) ? categoryTab : "all";
-  const visibleSources = activeCategory === "all" ? sources : sources.filter(s => categoryOf(s) === activeCategory);
+  const namedCategories = categoryGroups.map(g => g.name).filter(c => c !== UNCATEGORIZED);
+  const allOpen = categoryGroups.length > 0 && categoryGroups.every(g => openCategories.has(g.name));
+  const toggleCategory = (name) => setOpenCategories(prev => {
+    const next = new Set(prev);
+    if (next.has(name)) next.delete(name); else next.add(name);
+    return next;
+  });
 
   const handleExport = async () => {
     setExporting(true);
@@ -309,9 +340,10 @@ export default function KnowledgeBase() {
     if (!faq.title.trim() || !faq.content.trim()) { toast.error("Title and content are required"); return; }
     setLoading(true);
     try {
-      const { data } = await api.post(`/knowledge/sources/faq`, faq);
-      toast.success(`${MANUAL_TYPES[faq.type].label} added successfully`, cleaned(data));
-      setFaq((p) => ({ type: p.type, title: "", content: "", priority: 0 }));
+      const { data } = await api.post(`/knowledge/sources/faq`, { ...faq, category: resolveCategory(faq.category, namedCategories) });
+      toast.success(`${MANUAL_TYPES[faq.type].label} added to ${categoryOf(data)}`, cleaned(data));
+      // Type and category stay selected for the next entry.
+      setFaq((p) => ({ type: p.type, title: "", content: "", priority: 0, category: data.category || "" }));
       loadSources();
     } catch (e) {
       const detail = e.response?.data?.detail;
@@ -324,13 +356,14 @@ export default function KnowledgeBase() {
     if (!urlEntry.url.trim()) { toast.error("URL is required"); return; }
     setScraping(true);
     try {
-      const payload = { url: urlEntry.url, title: urlEntry.title, priority: urlEntry.priority };
+      const payload = { url: urlEntry.url, title: urlEntry.title, priority: urlEntry.priority,
+        category: resolveCategory(urlEntry.category, namedCategories) };
       if (urlEntry.auth_username?.trim()) payload.auth_username = urlEntry.auth_username.trim();
       if (urlEntry.auth_password?.trim()) payload.auth_password = urlEntry.auth_password.trim();
       const { data } = await api.post(`/knowledge/sources/url`, payload);
-      toast.success(`URL scraped and saved${data.parts > 1 ? ` in ${data.parts} parts` : ""}`, cleaned(data));
+      toast.success(`URL scraped and saved to ${categoryOf(data)}${data.parts > 1 ? ` in ${data.parts} parts` : ""}`, cleaned(data));
       if (data.truncated) toast.warning(`Page text was cut to ${data.content.length.toLocaleString()} of ${data.original_chars.toLocaleString()} characters`);
-      setUrlEntry({ url: "", title: "", priority: 0, auth_username: "", auth_password: "" });
+      setUrlEntry({ url: "", title: "", priority: 0, category: data.category || "", auth_username: "", auth_password: "" });
       loadSources();
     } catch (e) { toast.error(e.response?.data?.detail || "Failed to scrape URL"); }
     finally { setScraping(false); }
@@ -344,13 +377,15 @@ export default function KnowledgeBase() {
     form.append("file", file);
     form.append("title", docTitle);
     form.append("priority", docPriority);
+    form.append("category", resolveCategory(docCategory, namedCategories));
     setUploading(true);
     try {
       const { data } = await api.post(`/knowledge/sources/upload`, form);
-      toast.success(`Document uploaded${data.parts > 1 ? ` in ${data.parts} parts` : ""}`, cleaned(data));
+      toast.success(`Document uploaded to ${categoryOf(data)}${data.parts > 1 ? ` in ${data.parts} parts` : ""}`, cleaned(data));
       if (data.truncated) toast.warning(`Document text was cut to ${data.content.length.toLocaleString()} of ${data.original_chars.toLocaleString()} characters`);
       setDocTitle("");
       setDocPriority(0);
+      setDocCategory(data.category || "");
       if (fileRef.current) fileRef.current.value = "";
       loadSources();
     } catch (e) { toast.error(e.response?.data?.detail || "Upload failed"); }
@@ -450,6 +485,9 @@ export default function KnowledgeBase() {
               onChange={e => setFaq(p => ({ ...p, content: e.target.value }))}
               placeholder={MANUAL_TYPES[faq.type].contentPlaceholder} data-testid="faq-content-input" onFocus={onFocus} onBlur={onBlur} />
           </Row>
+          <Row icon={Folder} title="Category" desc="Optional: the folder it's filed under in Sources. Only for you; the bot never sees it.">
+            <CategoryPicker value={faq.category} onChange={v => setFaq(p => ({ ...p, category: v }))} categories={namedCategories} inputStyle={formInput} testId="faq-category" />
+          </Row>
           <Row icon={Flag} title="Priority" desc="High priority sources are checked first when answering questions.">
             <PriorityCards value={faq.priority} onChange={v => setFaq(p => ({ ...p, priority: v }))} />
           </Row>
@@ -472,6 +510,9 @@ export default function KnowledgeBase() {
           <Row icon={Type} title="Title" desc="Optional: detected from the page when blank.">
             <input style={formInput} value={urlEntry.title} onChange={e => setUrlEntry(p => ({ ...p, title: e.target.value }))}
               placeholder="Auto-detected from page title" data-testid="url-title-input" onFocus={onFocus} onBlur={onBlur} />
+          </Row>
+          <Row icon={Folder} title="Category" desc="Optional: the folder it's filed under in Sources. Only for you; the bot never sees it.">
+            <CategoryPicker value={urlEntry.category} onChange={v => setUrlEntry(p => ({ ...p, category: v }))} categories={namedCategories} inputStyle={formInput} testId="url-category" />
           </Row>
           <Row icon={Flag} title="Priority" desc="High priority sources are checked first when answering questions.">
             <PriorityCards value={urlEntry.priority} onChange={v => setUrlEntry(p => ({ ...p, priority: v }))} />
@@ -505,6 +546,9 @@ export default function KnowledgeBase() {
             <input ref={fileRef} type="file" accept=".txt,.pdf" data-testid="doc-file-input"
               style={{ ...T.input, padding: "11px 14px", fontSize: "14px", cursor: "pointer" }} />
           </Row>
+          <Row icon={Folder} title="Category" desc="Optional: the folder it's filed under in Sources. Only for you; the bot never sees it.">
+            <CategoryPicker value={docCategory} onChange={setDocCategory} categories={namedCategories} inputStyle={formInput} testId="doc-category" />
+          </Row>
           <Row icon={Flag} title="Priority" desc="High priority sources are checked first when answering questions.">
             <PriorityCards value={docPriority} onChange={setDocPriority} />
           </Row>
@@ -529,116 +573,139 @@ export default function KnowledgeBase() {
             <p style={{ fontFamily: fonts.body, fontSize: "11px", color: colors.text.muted, margin: 0 }}>
               Sorted by priority (highest first)
             </p>
+            {categoryGroups.length > 0 && (
+              <button data-testid="kb-category-toggle-all"
+                onClick={() => setOpenCategories(allOpen ? new Set() : new Set(categoryGroups.map(g => g.name)))}
+                style={{ display: "inline-flex", alignItems: "center", gap: "5px", marginLeft: "8px", padding: "5px 10px",
+                  borderRadius: "8px", border: `1px solid ${colors.border.default}`, background: "none", cursor: "pointer",
+                  color: colors.text.secondary, fontFamily: fonts.body, fontSize: "12px" }}>
+                {allOpen ? <ChevronsDownUp size={13} /> : <ChevronsUpDown size={13} />}
+                {allOpen ? "Collapse all" : "Expand all"}
+              </button>
+            )}
           </div>
         </div>
-        {sources.length > 0 && (
-          <div role="tablist" aria-label="Categories" data-testid="kb-category-tabs"
-            style={{ display: "flex", gap: "4px", padding: "0 12px", overflowX: "auto", borderBottom: `1px solid ${colors.border.subtle}` }}>
-            {categoryTabs.map(({ id, label, count }) => (
-              <button key={id} role="tab" aria-selected={activeCategory === id} onClick={() => setCategoryTab(id)}
-                data-testid={`kb-category-tab-${id}`} style={{
-                  padding: "10px 12px", backgroundColor: "transparent", border: "none", whiteSpace: "nowrap",
-                  borderBottom: activeCategory === id ? `2px solid ${colors.brand.cyan}` : "2px solid transparent",
-                  color: activeCategory === id ? colors.text.primary : colors.text.secondary, cursor: "pointer",
-                  fontFamily: fonts.body, fontSize: "12px", fontWeight: 500, marginBottom: "-1px",
-                }}>
-                {label}<span style={{ marginLeft: "6px", fontFamily: fonts.mono, fontSize: "11px", color: colors.text.muted }}>{count}</span>
-              </button>
-            ))}
-          </div>
-        )}
         {sources.length === 0 ? (
           <div style={{ padding: "48px", textAlign: "center" }}>
             <p style={{ fontFamily: fonts.body, color: colors.text.secondary, fontSize: "14px" }}>No knowledge sources yet. Add your first one with the Add FAQ / Tech Note, Scrape URL or Upload document tab.</p>
           </div>
         ) : (
-          <table style={{ width: "100%", borderCollapse: "collapse" }}>
-            <thead>
-              <tr style={{ borderBottom: `1px solid ${colors.border.subtle}` }}>
-                {["Type", "Title", "Priority", "Active", "Actions"].map(h => (
-                  <th key={h} style={T.th}>{h}</th>
-                ))}
-              </tr>
-            </thead>
-            <tbody>
-              {visibleSources.map(source => (
-                <tr key={source.id} style={{ borderBottom: `1px solid ${colors.border.faint}`, transition: "background-color 0.2s ease" }}
-                  onMouseEnter={rowEnter} onMouseLeave={rowLeave} data-testid="knowledge-source-row">
-                  <td style={{ padding: "12px 20px" }}><TypeBadge type={source.type} /></td>
-                  <td style={{ padding: "12px 20px", fontFamily: fonts.body, fontSize: "13px", color: colors.text.primary, maxWidth: "300px" }}>
-                    <div style={{ fontWeight: 500 }}>
-                      {source.title}
-                      {source.parts > 1 && (
-                        <span data-testid="parts-badge" title="Stored and searched as separate parts" style={{
-                          marginLeft: "8px", padding: "1px 6px", borderRadius: "10px", fontSize: "11px",
-                          fontFamily: fonts.mono, color: colors.text.accent, border: `1px solid ${colors.text.accent}55`,
-                        }}>{source.parts} parts</span>
-                      )}
+          <div data-testid="kb-categories">
+            {categoryGroups.map((group, i) => {
+              const open = openCategories.has(group.name);
+              const active = group.sources.filter(src => src.is_active).length;
+              const named = group.name !== UNCATEGORIZED;
+              const FolderIcon = open ? FolderOpen : Folder;
+              return (
+                <section key={group.name} data-testid="kb-category" style={{ borderBottom: `1px solid ${colors.border.subtle}` }}>
+                  <button onClick={() => toggleCategory(group.name)} aria-expanded={open} aria-controls={`kb-category-${i}`}
+                    data-testid={`kb-category-toggle-${group.name}`}
+                    onMouseEnter={rowEnter} onMouseLeave={rowLeave}
+                    style={{ width: "100%", display: "flex", alignItems: "center", gap: "10px", padding: "14px 20px",
+                      backgroundColor: "transparent", border: "none", cursor: "pointer", textAlign: "left",
+                      transition: "background-color 0.2s ease" }}>
+                    <ChevronRight size={16} color={colors.text.secondary}
+                      style={{ flexShrink: 0, transition: "transform 0.15s ease", transform: open ? "rotate(90deg)" : "none" }} />
+                    <FolderIcon size={17} color={named ? colors.brand.cyan : colors.text.muted} style={{ flexShrink: 0 }} />
+                    <span style={{ flex: 1, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap",
+                      fontFamily: fonts.heading, fontSize: "14px", fontWeight: 600, color: named ? colors.text.primary : colors.text.secondary }}>
+                      {group.name}
+                    </span>
+                    <span style={{ fontFamily: fonts.mono, fontSize: "11px", color: colors.text.muted, whiteSpace: "nowrap" }}>
+                      {group.sources.length} {group.sources.length === 1 ? "entry" : "entries"}
+                      {active < group.sources.length ? ` · ${group.sources.length - active} off` : ""}
+                    </span>
+                  </button>
+                  {open && (
+                    <div id={`kb-category-${i}`} style={{ borderTop: `1px solid ${colors.border.faint}`, backgroundColor: colors.bg.base }}>
+                      <table style={{ width: "100%", borderCollapse: "collapse" }}>
+                        <thead>
+                          <tr style={{ borderBottom: `1px solid ${colors.border.subtle}` }}>
+                            {["Type", "Title", "Priority", "Active", "Actions"].map(h => (
+                              <th key={h} style={T.th}>{h}</th>
+                            ))}
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {group.sources.map(source => (
+                            <tr key={source.id} style={{ borderBottom: `1px solid ${colors.border.faint}`, transition: "background-color 0.2s ease" }}
+                              onMouseEnter={rowEnter} onMouseLeave={rowLeave} data-testid="knowledge-source-row">
+                              <td style={{ padding: "12px 20px" }}><TypeBadge type={source.type} /></td>
+                              <td style={{ padding: "12px 20px", fontFamily: fonts.body, fontSize: "13px", color: colors.text.primary, maxWidth: "300px" }}>
+                                <div style={{ fontWeight: 500 }}>
+                                  {source.title}
+                                  {source.parts > 1 && (
+                                    <span data-testid="parts-badge" title="Stored and searched as separate parts" style={{
+                                      marginLeft: "8px", padding: "1px 6px", borderRadius: "10px", fontSize: "11px",
+                                      fontFamily: fonts.mono, color: colors.text.accent, border: `1px solid ${colors.text.accent}55`,
+                                    }}>{source.parts} parts</span>
+                                  )}
+                                </div>
+                                {source.url && <div style={{ fontSize: "11px", color: colors.text.secondary, marginTop: "2px", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{source.url}</div>}
+                              </td>
+                              <td style={{ padding: "12px 20px" }}>
+                                <div style={{ display: "flex", alignItems: "center", gap: "6px" }}>
+                                  <PriorityBadge priority={source.priority || 0} />
+                                  <div style={{ display: "flex", flexDirection: "column", gap: "1px" }}>
+                                    <button
+                                      onClick={() => updatePriority(source.id, Math.min((source.priority || 0) + 1, 2))}
+                                      disabled={(source.priority || 0) >= 2}
+                                      data-testid="priority-up-btn"
+                                      style={{
+                                        background: "none", border: "none", cursor: (source.priority || 0) >= 2 ? "default" : "pointer",
+                                        color: (source.priority || 0) >= 2 ? colors.border.subtle : colors.text.secondary,
+                                        padding: "0", lineHeight: 1,
+                                      }}
+                                    >
+                                      <ChevronUp size={14} />
+                                    </button>
+                                    <button
+                                      onClick={() => updatePriority(source.id, Math.max((source.priority || 0) - 1, 0))}
+                                      disabled={(source.priority || 0) <= 0}
+                                      data-testid="priority-down-btn"
+                                      style={{
+                                        background: "none", border: "none", cursor: (source.priority || 0) <= 0 ? "default" : "pointer",
+                                        color: (source.priority || 0) <= 0 ? colors.border.subtle : colors.text.secondary,
+                                        padding: "0", lineHeight: 1,
+                                      }}
+                                    >
+                                      <ChevronDown size={14} />
+                                    </button>
+                                  </div>
+                                </div>
+                              </td>
+                              <td style={{ padding: "12px 20px" }}>
+                                <button onClick={() => toggleSource(source.id)} data-testid="toggle-source-btn"
+                                  style={{ background: "none", border: "none", cursor: "pointer", color: source.is_active ? colors.brand.success : colors.text.muted, padding: 0 }}>
+                                  {source.is_active ? <ToggleRight size={22} /> : <ToggleLeft size={22} />}
+                                </button>
+                              </td>
+                              <td style={{ padding: "12px 20px" }}>
+                                <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
+                                  <button onClick={() => setEditing(source)} data-testid="edit-source-btn"
+                                    style={{ background: "none", border: "none", cursor: "pointer", color: colors.text.secondary, padding: "4px", transition: "color 0.2s ease" }}
+                                    onMouseEnter={e => e.currentTarget.style.color = colors.brand.cyan}
+                                    onMouseLeave={e => e.currentTarget.style.color = colors.text.secondary}>
+                                    <Pencil size={14} />
+                                  </button>
+                                  <button onClick={() => deleteSource(source.id)} data-testid="delete-source-btn"
+                                    style={{ background: "none", border: "none", cursor: "pointer", color: colors.text.secondary, padding: "4px", transition: "color 0.2s ease" }}
+                                    onMouseEnter={e => e.currentTarget.style.color = colors.brand.error}
+                                    onMouseLeave={e => e.currentTarget.style.color = colors.text.secondary}>
+                                    <Trash2 size={15} />
+                                  </button>
+                                </div>
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
                     </div>
-                    {activeCategory === "all" && (
-                      <div data-testid="kb-row-category" style={{ fontSize: "11px", color: source.category ? colors.text.accent : colors.text.muted, marginTop: "2px" }}>
-                        {categoryOf(source)}
-                      </div>
-                    )}
-                    {source.url && <div style={{ fontSize: "11px", color: colors.text.secondary, marginTop: "2px", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{source.url}</div>}
-                  </td>
-                  <td style={{ padding: "12px 20px" }}>
-                    <div style={{ display: "flex", alignItems: "center", gap: "6px" }}>
-                      <PriorityBadge priority={source.priority || 0} />
-                      <div style={{ display: "flex", flexDirection: "column", gap: "1px" }}>
-                        <button
-                          onClick={() => updatePriority(source.id, Math.min((source.priority || 0) + 1, 2))}
-                          disabled={(source.priority || 0) >= 2}
-                          data-testid="priority-up-btn"
-                          style={{
-                            background: "none", border: "none", cursor: (source.priority || 0) >= 2 ? "default" : "pointer",
-                            color: (source.priority || 0) >= 2 ? colors.border.subtle : colors.text.secondary,
-                            padding: "0", lineHeight: 1,
-                          }}
-                        >
-                          <ChevronUp size={14} />
-                        </button>
-                        <button
-                          onClick={() => updatePriority(source.id, Math.max((source.priority || 0) - 1, 0))}
-                          disabled={(source.priority || 0) <= 0}
-                          data-testid="priority-down-btn"
-                          style={{
-                            background: "none", border: "none", cursor: (source.priority || 0) <= 0 ? "default" : "pointer",
-                            color: (source.priority || 0) <= 0 ? colors.border.subtle : colors.text.secondary,
-                            padding: "0", lineHeight: 1,
-                          }}
-                        >
-                          <ChevronDown size={14} />
-                        </button>
-                      </div>
-                    </div>
-                  </td>
-                  <td style={{ padding: "12px 20px" }}>
-                    <button onClick={() => toggleSource(source.id)} data-testid="toggle-source-btn"
-                      style={{ background: "none", border: "none", cursor: "pointer", color: source.is_active ? colors.brand.success : colors.text.muted, padding: 0 }}>
-                      {source.is_active ? <ToggleRight size={22} /> : <ToggleLeft size={22} />}
-                    </button>
-                  </td>
-                  <td style={{ padding: "12px 20px" }}>
-                    <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
-                      <button onClick={() => setEditing(source)} data-testid="edit-source-btn"
-                        style={{ background: "none", border: "none", cursor: "pointer", color: colors.text.secondary, padding: "4px", transition: "color 0.2s ease" }}
-                        onMouseEnter={e => e.currentTarget.style.color = colors.brand.cyan}
-                        onMouseLeave={e => e.currentTarget.style.color = colors.text.secondary}>
-                        <Pencil size={14} />
-                      </button>
-                      <button onClick={() => deleteSource(source.id)} data-testid="delete-source-btn"
-                        style={{ background: "none", border: "none", cursor: "pointer", color: colors.text.secondary, padding: "4px", transition: "color 0.2s ease" }}
-                        onMouseEnter={e => e.currentTarget.style.color = colors.brand.error}
-                        onMouseLeave={e => e.currentTarget.style.color = colors.text.secondary}>
-                        <Trash2 size={15} />
-                      </button>
-                    </div>
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
+                  )}
+                </section>
+              );
+            })}
+          </div>
         )}
       </div>
       )}

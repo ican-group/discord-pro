@@ -45,7 +45,7 @@ def _upload(monkeypatch, filename, data, pdf_text=None):
     monkeypatch.setattr(server, "upsert_knowledge_source_to_paradedb", upsert)
     monkeypatch.setattr(server, "_pdf_text", fake_pdf_text)
     result = asyncio.run(server.upload_document(
-        file=UploadFile(file=io.BytesIO(data), filename=filename), title="Guide", priority=0,
+        file=UploadFile(file=io.BytesIO(data), filename=filename), title="Guide", priority=0, category="",
         x_instance_id="inst", authorization="Bearer t"))
     return result, saved, threads
 

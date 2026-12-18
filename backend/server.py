@@ -269,11 +269,14 @@ class FAQEntry(BaseModel):
     type: Literal["faq", "tech_note"] = "faq"
     tags: Optional[List[str]] = []
     priority: Optional[int] = 0
+    # Housekeeping folder for the admin's Sources list (spec 043); never shown to the bot or agents.
+    category: Optional[str] = Field("", max_length=80)  # = KB_CATEGORY_CHARS
 
 class URLEntry(BaseModel):
     url: str
     title: Optional[str] = None
     priority: Optional[int] = 0
+    category: Optional[str] = Field("", max_length=80)  # = KB_CATEGORY_CHARS (spec 043)
     auth_username: Optional[str] = None
     auth_password: Optional[str] = None
 
@@ -3551,6 +3554,7 @@ async def add_faq(entry: FAQEntry, instance_id: str = Depends(get_instance_acces
         "id": str(uuid.uuid4()), "type": entry.type, "title": kb_clean.clean_manual(entry.title)[0],
         "content": content, "tags": entry.tags or [],
         "instance_id": instance_id, "priority": entry.priority or 0,
+        "category": (entry.category or "").strip(),
         "is_active": True, "created_at": datetime.now(timezone.utc).isoformat()
     }
     await upsert_knowledge_source_to_paradedb(doc)
@@ -3636,6 +3640,7 @@ async def scrape_url_source(entry: URLEntry, instance_id: str = Depends(get_inst
             "id": str(uuid.uuid4()), "type": "url", "title": str(title)[:150],
             "content": text, "url": entry.url, "canonical_url": canonical,
             "instance_id": instance_id, "priority": entry.priority or 0,
+            "category": (entry.category or "").strip(),
             "is_active": True, "created_at": datetime.now(timezone.utc).isoformat()
         }
         await upsert_knowledge_source_to_paradedb(doc)
@@ -3661,6 +3666,7 @@ async def upload_document(
     file: UploadFile = File(...),
     title: str = Form(...),
     priority: int = Form(0),
+    category: str = Form("", max_length=80),  # = KB_CATEGORY_CHARS (spec 043)
     x_instance_id: Optional[str] = Header(None, alias="X-Instance-ID"),
     authorization: Optional[str] = Header(None)
 ):
@@ -3690,7 +3696,7 @@ async def upload_document(
         doc = {
             "id": str(uuid.uuid4()), "type": "document", "title": title or filename,
             "content": text, "filename": filename, "instance_id": instance_id,
-            "priority": priority,
+            "priority": priority, "category": category.strip(),
             "is_active": True, "created_at": datetime.now(timezone.utc).isoformat()
         }
         await upsert_knowledge_source_to_paradedb(doc)

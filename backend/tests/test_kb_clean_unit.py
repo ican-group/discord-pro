@@ -237,7 +237,7 @@ def test_upload_pdf_is_cleaned(monkeypatch):
     with open(GUIDE_PDF, "rb") as f:
         data = f.read()
     result = asyncio.run(server.upload_document(
-        file=UploadFile(file=io.BytesIO(data), filename="guide.pdf"), title="Guide", priority=0,
+        file=UploadFile(file=io.BytesIO(data), filename="guide.pdf"), title="Guide", priority=0, category="",
         x_instance_id="inst", authorization="Bearer t"))
     content = saved[0]["content"]
     assert "Page " not in content and TX in content and result["truncated"] is False
@@ -248,7 +248,7 @@ def test_upload_without_text_says_why(monkeypatch):
     _auth(monkeypatch, [])
     with pytest.raises(HTTPException) as e:
         asyncio.run(server.upload_document(
-            file=UploadFile(file=io.BytesIO(b"\n12\n\n"), filename="empty.txt"), title="t", priority=0,
+            file=UploadFile(file=io.BytesIO(b"\n12\n\n"), filename="empty.txt"), title="t", priority=0, category="",
             x_instance_id="inst", authorization="Bearer t"))
     assert e.value.status_code == 400 and "No text" in e.value.detail
 
