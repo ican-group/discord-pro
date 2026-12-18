@@ -378,3 +378,37 @@ def test_identify_posts_to_v2(monkeypatch):
     r = asyncio.run(agentconn.identify(f"is {TX} mine"))
     assert r["ok"] and r["identifiers"][0]["kind"] == "tx_hash"
     assert seen[0].url.path == "/api/identify" and seen[0].headers["x-api-key"] == "bb-key"
+
+
+# --- addresses that have never been used -------------------------------------------------------------
+
+def test_an_unused_address_has_no_history_not_an_error():
+    assert rc.parse_receipt("NIGHT receipts: no history") == ({"received": False, "no_history": True}, None)
+
+    async def chat(message):
+        return {"ok": True, "reply": "The address has no transactions.",
+                "tool_calls": [{"endpoint": "GET /api/addresses/x/transactions", "status_code": 404,
+                                "success": True, "no_history": True}]}
+    receipt = asyncio.run(rc.night_receipt(chat, BASE))
+    assert receipt["ok"] and receipt["night"]["no_history"]
+    line = rc.receipt_line({"receipt": receipt})
+    assert "no transactions on chain yet" in line and "404" not in line
+
+
+def test_an_unused_address_still_gets_its_schedule(monkeypatch):
+    async def schedule(address, client=None, url=None):
+        return {"ok": True, "thaws": [{"date": "2026-12-10", "amount": "2,858.868785 NIGHT", "raw": 2858868785,
+                                       "status": "redeemable", "tx": None}], "error": None}
+    monkeypatch.setattr(rc, "thaw_schedule", schedule)
+    chat, _ = _chat("NIGHT receipts: no history")
+    report = rc.address_report(asyncio.run(rc.check_address(chat, BASE)))
+    assert "2026-12-10: 2,858.868785 NIGHT, redeemable" in report and "never been used" in report
+
+
+def test_an_unused_stake_address_has_nothing_to_check():
+    async def chat(message):
+        return {"ok": True, "reply": "done", "raw_json": [{"endpoint": f"/api/accounts/{STAKE}/addresses",
+                                                           "data": {"no_history": True, "stake_address": STAKE}}]}
+    assert asyncio.run(rc.wallet_addresses(chat, STAKE)) == ([], None)
+    wallet = asyncio.run(rc.check_stake(chat, STAKE))
+    assert "nothing to check" in rc.stake_report(wallet)
