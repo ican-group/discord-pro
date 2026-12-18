@@ -299,15 +299,24 @@ export default function KnowledgeBase() {
     }
   };
 
+  // Spec 042: what content cleaning removed, shown under the success message.
+  const cleaned = (data) => {
+    const summary = data?.cleaning?.summary;
+    return summary ? { description: `Cleaned: removed ${summary}.` } : undefined;
+  };
+
   const addFaq = async () => {
     if (!faq.title.trim() || !faq.content.trim()) { toast.error("Title and content are required"); return; }
     setLoading(true);
     try {
-      await api.post(`/knowledge/sources/faq`, faq);
-      toast.success(`${MANUAL_TYPES[faq.type].label} added successfully`);
+      const { data } = await api.post(`/knowledge/sources/faq`, faq);
+      toast.success(`${MANUAL_TYPES[faq.type].label} added successfully`, cleaned(data));
       setFaq((p) => ({ type: p.type, title: "", content: "", priority: 0 }));
       loadSources();
-    } catch { toast.error(`Failed to add ${MANUAL_TYPES[faq.type].label}`); }
+    } catch (e) {
+      const detail = e.response?.data?.detail;
+      toast.error(typeof detail === "string" ? detail : `Failed to add ${MANUAL_TYPES[faq.type].label}`);
+    }
     finally { setLoading(false); }
   };
 
@@ -319,7 +328,7 @@ export default function KnowledgeBase() {
       if (urlEntry.auth_username?.trim()) payload.auth_username = urlEntry.auth_username.trim();
       if (urlEntry.auth_password?.trim()) payload.auth_password = urlEntry.auth_password.trim();
       const { data } = await api.post(`/knowledge/sources/url`, payload);
-      toast.success(`URL scraped and saved${data.parts > 1 ? ` in ${data.parts} parts` : ""}`);
+      toast.success(`URL scraped and saved${data.parts > 1 ? ` in ${data.parts} parts` : ""}`, cleaned(data));
       if (data.truncated) toast.warning(`Page text was cut to ${data.content.length.toLocaleString()} of ${data.original_chars.toLocaleString()} characters`);
       setUrlEntry({ url: "", title: "", priority: 0, auth_username: "", auth_password: "" });
       loadSources();
@@ -338,7 +347,7 @@ export default function KnowledgeBase() {
     setUploading(true);
     try {
       const { data } = await api.post(`/knowledge/sources/upload`, form);
-      toast.success(`Document uploaded${data.parts > 1 ? ` in ${data.parts} parts` : ""}`);
+      toast.success(`Document uploaded${data.parts > 1 ? ` in ${data.parts} parts` : ""}`, cleaned(data));
       if (data.truncated) toast.warning(`Document text was cut to ${data.content.length.toLocaleString()} of ${data.original_chars.toLocaleString()} characters`);
       setDocTitle("");
       setDocPriority(0);

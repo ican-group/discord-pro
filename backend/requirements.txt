@@ -30,6 +30,15 @@ resend>=0.7.0
 beautifulsoup4==4.14.3
 discord.py==2.7.1
 httpx==0.28.1
-PyPDF2==3.0.1
+# Knowledge Base content cleaning (spec 042): PDF text and web-page main content.
+pypdf==7.4.1
+trafilatura==2.4.0
+lxml==6.2.1
+courlan==1.5.0
+htmldate==1.11.0
+dateparser==1.5.1
+pytz==2026.6
+regex==2026.11.30
+tzlocal==5.4.5
 asyncpg>=0.29.0
 fastembed==0.9.1
