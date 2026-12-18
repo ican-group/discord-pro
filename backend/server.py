@@ -742,12 +742,23 @@ def _pg_text(value):
     return value
 
 
+def _kb_light_clean(fields: dict) -> dict:
+    """Safety net for every KB write (spec 042): whatever path adds or edits an entry (FAQ, upload, scrape,
+    import, Zendesk saves, edits, future paths), its title and content lose invisible characters, embedded
+    images and runs of blank lines. Paths with a richer source (PDF pages, HTML) clean further before this."""
+    for key in ("title", "content"):
+        if isinstance(fields.get(key), str):
+            fields[key] = kb_clean.clean_manual(fields[key])[0]
+    return fields
+
+
 async def upsert_knowledge_source_to_paradedb(source: dict, embed: bool = True) -> None:
     """Write an entry and its parts. With embed=False the parts are searchable by BM25 only
     until _kb_embed_later (or the startup backfill) adds their embeddings."""
     if _paradedb_pool is None:
         raise RuntimeError("ParadeDB pool is not initialised — cannot write knowledge source")
     source.update({k: _pg_text(v) for k, v in source.items()})  # in place: callers return this dict
+    _kb_light_clean(source)
     chunk_rows = await _prepare_source_chunks(source, embed)   # embedding is slow; no connection held
     async with _paradedb_pool.acquire() as conn:
         await conn.execute(
@@ -860,6 +871,7 @@ async def _pg_count_sources(instance_id: str, is_active: bool | None = None) -> 
 async def _pg_update_source(source_id: str, instance_id: str, fields: dict) -> dict | None:
     if not fields:
         return await _pg_fetch_source(source_id, instance_id)
+    fields = _kb_light_clean(dict(fields))
     set_clauses = ", ".join(f"{k} = ${i+3}" for i, k in enumerate(fields))
     values = [_pg_text(v) for v in fields.values()]
     async with _paradedb_pool.acquire() as conn:

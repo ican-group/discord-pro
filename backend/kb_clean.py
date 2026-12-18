@@ -281,8 +281,10 @@ _BOILERPLATE_TAGS = ["script", "style", "noscript", "template", "nav", "footer",
                      "button", "input", "select", "textarea", "label", "iframe", "svg", "canvas", "img",
                      "picture", "video", "audio", "source", "track", "map", "object", "embed", "dialog",
                      "menu", "link", "meta"]
+# Not "tablist" or hidden elements: docs sites put alternative code examples in tabs (cardano-cli / Mesh / Lucid),
+# and every tab but the first is hidden in the HTML. The tab labels and all panels are content.
 _BOILERPLATE_ROLES = {"navigation", "banner", "contentinfo", "search", "dialog", "alertdialog", "menu",
-                      "menubar", "toolbar", "complementary", "tablist"}
+                      "menubar", "toolbar", "complementary"}
 _BOILERPLATE_NAMES = re.compile(
     r"(?:^|[\s_-])(?:cookie|consent|gdpr|newsletter|subscribe|signup|share|sharing|social|breadcrumbs?|"
     r"sidebar|toc|table-of-contents|skip|skiplink|modal|popup|banner|advert|ads?|sponsor|promo|related|"
@@ -314,8 +316,9 @@ def _drop_boilerplate(root) -> int:
         attrs = getattr(tag, "attrs", None) or {}
         role = (attrs.get("role") or "").lower()
         names = " ".join([attrs.get("id") or ""] + list(attrs.get("class") or []))
-        hidden = attrs.get("aria-hidden") == "true" or "hidden" in attrs or \
-            re.search(r"display\s*:\s*none", attrs.get("style") or "")
+        # aria-hidden marks decoration (icons, anchor symbols). Content that is merely not shown yet (other tabs,
+        # collapsed sections: the hidden attribute or display:none) is kept.
+        hidden = attrs.get("aria-hidden") == "true"
         by_name = names and _BOILERPLATE_NAMES.search(names) and tag.name not in _HEADINGS \
             and not tag.find(_HEADINGS)
         if role in _BOILERPLATE_ROLES or hidden or by_name:
@@ -330,6 +333,17 @@ def _main_root(soup):
     if articles:
         return max(articles, key=lambda a: len(a.get_text(" ", strip=True)))
     return soup.find("main") or soup.find(attrs={"role": "main"})
+
+
+def _code_text(pre) -> str:
+    """Code with its line breaks. Highlighters such as Prism (Docusaurus) draw each line as its own element
+    (<div class="token-line">) without newline characters, and some use <br>."""
+    for br in pre.find_all("br"):
+        br.replace_with("\n")
+    lines = pre.select(".token-line, .code-line, .line")
+    if lines:
+        return "\n".join(line.get_text().rstrip() for line in lines).strip("\n")
+    return pre.get_text().strip("\n")
 
 
 def _to_text(root) -> str:
@@ -369,7 +383,7 @@ def _to_text(root) -> str:
                         out.append(" | ".join(cells))
                 out.append("")
             elif name == "pre":
-                code = child.get_text().strip("\n")
+                code = _code_text(child)
                 if code.strip():
                     out.extend(["", code, ""])
             elif name in ("p", "blockquote", "dd", "dt", "figcaption", "summary", "caption"):

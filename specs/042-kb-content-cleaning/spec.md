@@ -57,3 +57,23 @@ by deleting them and scraping them again. A one-off re-clean of stored text is p
 `backend/tests/test_kb_clean_unit.py` covers each cleaner, a real PDF fixture with a header, a footer, page
 numbers, a contents page, a table, lists and an image, and the three endpoints. The fixture was generated with
 headless Chrome by `tests/fixtures/make_kb_clean_guide.py`.
+
+## Follow-up: tabs, highlighted code, and a safety net on every write
+
+An integrity check of the re-cleaned KB against its backup found two gaps on documentation sites:
+
+- **Hidden tabs dropped.** Docusaurus shows alternative examples in tabs (Mesh / cardano-cli) and marks every
+  tab but the first `hidden`. Elements with the `hidden` attribute or `display:none` were removed as clutter,
+  which dropped real code.
+  - Now only `aria-hidden` elements (decoration) are dropped for being hidden.
+  - Tab panels, collapsed `<details>` and their labels (`role=tablist`) are kept.
+- **Code lines glued together.** Prism draws each code line as `<div class="token-line">` without a newline
+  character, so whole code blocks came out as one line.
+  - `.token-line`, `.code-line`, `.line` elements and `<br>` inside `<pre>` now end lines.
+
+A **safety net** in the two functions every KB write goes through (`upsert_knowledge_source_to_paradedb` and
+`_pg_update_source`) runs the light cleaning (`clean_manual`) on the title and content. That covers KB import,
+Zendesk "Save to KB" and ticket-solution entries, edits, and any path added later.
+
+Writes made directly to the database, for example by the external agent's `kb_agent` login, bypass BridgeBot and
+aren't cleaned. Adding entries through BridgeBot's API keeps them clean.

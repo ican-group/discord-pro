@@ -282,3 +282,105 @@ def test_scraped_json_is_kept_as_is(monkeypatch):
     body = '{\n  "openapi": "3.0.0",\n  "paths": {"/api/tip": {"get": {}}}\n}'
     result, saved = _scrape(monkeypatch, body, "application/json")
     assert saved[0]["content"] == body and saved[0]["title"] == "https://example.com/fees?utm_source=x"
+
+
+# ── follow-up: tabbed content, highlighted code, and the safety net on every KB write ──
+
+TABS = """<html><body><article><h1>Your first transaction</h1>
+<p>Generate a key and an address, then submit a transaction with either tool below.</p>
+<div class="tabs-container"><ul role="tablist"><li role="tab">Mesh</li><li role="tab">cardano-cli</li></ul>
+<div role="tabpanel"><pre class="prism-code"><code><div class="token-line"><span>const tx = await builder.complete();</span></div><div class="token-line"><span>await wallet.submitTx(tx);</span></div></code></pre></div>
+<div role="tabpanel" hidden><pre class="prism-code"><code><div class="token-line"><span>cardano-cli address key-gen --verification-key-file payment.vkey</span></div><div class="token-line"><span>cardano-cli address build --out-file payment.addr</span></div></code></pre></div>
+</div>
+<details><summary>Troubleshooting</summary><div style="display:none"><p>If the node is still syncing, wait until it reaches the tip before you submit.</p></div></details>
+<span aria-hidden="true">#</span>
+</article></body></html>"""
+
+
+def test_hidden_tabs_and_collapsed_sections_are_content():
+    text, _, _ = kb_clean.clean_html(TABS)
+    assert "- Mesh\n- cardano-cli" in text  # the tab labels say which example is which
+    assert "const tx = await builder.complete();\nawait wallet.submitTx(tx);" in text
+    assert ("cardano-cli address key-gen --verification-key-file payment.vkey\n"
+            "cardano-cli address build --out-file payment.addr") in text  # the hidden tab
+    assert "Troubleshooting" in text and "wait until it reaches the tip" in text
+
+
+def test_code_with_br_line_breaks():
+    text, _, _ = kb_clean.clean_html("<article><h1>T</h1><p>" + "Words for length. " * 15 +
+                                     "</p><pre>line one<br>line two</pre></article>")
+    assert "line one\nline two" in text
+
+
+class _Conn:
+    def __init__(self, calls):
+        self.calls = calls
+
+    async def execute(self, sql, *args):
+        self.calls.append(args)
+
+
+class _Pool:
+    def __init__(self):
+        self.calls = []
+
+    def acquire(self):
+        pool = self
+
+        class _Ctx:
+            async def __aenter__(self):
+                return _Conn(pool.calls)
+
+            async def __aexit__(self, *exc):
+                return False
+        return _Ctx()
+
+
+class _UpdateConn:
+    def __init__(self, calls):
+        self.calls = calls
+
+    async def fetchrow(self, sql, *args):
+        self.calls.append(args)
+        return None
+
+
+def test_every_write_path_gets_the_light_cleaning(monkeypatch):
+    """Import, Zendesk saves and any future path go through upsert/_pg_update_source, which clean title and
+    content; formatting stays."""
+    pool, chunked = _Pool(), []
+
+    async def prepare(source, embed=True):
+        chunked.append(source["content"])
+        return []
+
+    async def write_chunks(conn, source_id, rows):
+        return 0
+
+    monkeypatch.setattr(server, "_paradedb_pool", pool)
+    monkeypatch.setattr(server, "_prepare_source_chunks", prepare)
+    monkeypatch.setattr(server, "_write_source_chunks", write_chunks)
+    content = ("Ticket summary:\nWallet​ shows 0 ADA.\n\n\n\n![s](x.png)"
+               + server._ZENDESK_SOLUTION_SEPARATOR + "1. Resync.\n   - wait for the tip  ")
+    source = {"id": "z1", "instance_id": "inst", "type": "ticket_solution", "title": "Ticket﻿ 42", "content": content}
+    asyncio.run(server.upsert_knowledge_source_to_paradedb(source))
+    assert source["title"] == "Ticket 42"
+    assert source["content"] == ("Ticket summary:\nWallet shows 0 ADA."
+                                 + server._ZENDESK_SOLUTION_SEPARATOR + "1. Resync.\n   - wait for the tip")
+    assert chunked == [source["content"]]
+
+    calls = []
+
+    class _UpdatePool(_Pool):
+        def acquire(self):
+            class _Ctx:
+                async def __aenter__(self_inner):
+                    return _UpdateConn(calls)
+
+                async def __aexit__(self_inner, *exc):
+                    return False
+            return _Ctx()
+
+    monkeypatch.setattr(server, "_paradedb_pool", _UpdatePool())
+    asyncio.run(server._pg_update_source("z1", "inst", {"title": "New​ title", "priority": 2}))
+    assert calls[0][2:] == ("New title", 2)
