@@ -224,6 +224,19 @@ async def call_tool(tool: str, arguments: Dict[str, Any], workspace: Optional[st
     return await _get_json(f"/api/tools/{tool}/call", workspace, timeout, "POST", {"arguments": arguments})
 
 
+IDENTIFY_TIMEOUT = 10.0
+
+
+async def identify(text: str, workspace: Optional[str] = None, timeout: float = IDENTIFY_TIMEOUT) -> Dict[str, Any]:
+    """What each Cardano identifier in text really is, from GridScan Agent V2 (POST /api/identify): the agent
+    checks prefixes and checksums and looks a 64-hex hash up to tell a transaction from a block. No model.
+    ``{ok, identifiers: [{value, kind, valid, problem, label, details}], error}``."""
+    r = await _get_json("/api/identify", workspace, timeout, "POST", {"text": (text or "")[:4000]})
+    found = (r.get("data") or {}).get("identifiers")
+    ok = bool(r["ok"]) and isinstance(found, list)
+    return {"ok": ok, "identifiers": [i for i in found if isinstance(i, dict)] if ok else [], "error": r["error"]}
+
+
 async def evidence(query: str, workspace: str, limit: int = 12, groups: Optional[List[str]] = None) -> Dict[str, Any]:
     """Knowledge for a bot answer from GridScan Agent V2 (POST /api/evidence): the agent chooses the
     search, limited to the workspace and the knowledge classes BridgeBot's key may see.
