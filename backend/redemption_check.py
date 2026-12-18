@@ -203,6 +203,8 @@ NIGHT receipt: block_time=<raw block_time integer> | <NIGHT amount this address 
 quantity_display> | <full tx hash>
 - or, if there are none:
 NIGHT receipts: none
+- or, if the API says the address has no transaction history (no_history):
+NIGHT receipts: no history
 - or, if something couldn't be fetched:
 Lookup problem: <what couldn't be fetched>
 Write the raw block_time integer from the API, not a date; this system converts it."""
@@ -212,6 +214,7 @@ WALLET_QUESTION = ("/raw Make exactly one API call, GET /api/accounts/{stake}/ad
 
 _RECEIPT = re.compile(r"^\W*NIGHT receipt:\s*(.+)$", re.I | re.M)
 _NONE = re.compile(r"^\W*NIGHT receipts:\s*none\W*$", re.I | re.M)
+_NO_HISTORY = re.compile(r"^\W*NIGHT receipts:\s*no history\W*$", re.I | re.M)
 _PROBLEM = re.compile(r"Lookup problem:\s*(.+)", re.I)
 _DATE = re.compile(r"^(\d{4}-\d{2}-\d{2})(?: (\d{2}:\d{2})(?::(\d{2}))?)?(?: UTC)?$")
 _TX = re.compile(r"^`?([0-9a-f]{64})`?$")
@@ -235,6 +238,8 @@ def _when(text: str) -> Optional[datetime]:
 def parse_receipt(reply: str) -> tuple:
     """(night, error): night is {"received": False} or the latest receipt {"received": True, "date",
     "amount", "tx", "receipts"}, chosen here in code by date."""
+    if _NO_HISTORY.search(reply) and not _RECEIPT.search(reply):
+        return {"received": False, "no_history": True}, None
     receipts, bad = [], 0
     for value in _RECEIPT.findall(reply):
         parts = [p.strip().strip("`*").strip() for p in value.split("|")]
@@ -254,11 +259,18 @@ def parse_receipt(reply: str) -> tuple:
     return None, "the GridScan agent's answer wasn't in the expected form"
 
 
+def _no_history(result: Dict[str, Any]) -> bool:
+    """GridScan Agent V2 found the address valid but never used (it marks such calls no_history)."""
+    return any(isinstance(c, dict) and c.get("no_history") for c in result.get("tool_calls") or [])
+
+
 async def night_receipt(chat: Chat, address: str) -> Dict[str, Any]:
     result = await chat(QUESTION.format(address=address, night_unit=NIGHT_UNIT, window=TX_WINDOW))
     if not result.get("ok"):
         return {"ok": False, "error": f"the GridScan agent didn't answer ({result.get('error') or 'failed'})"}
     night, error = parse_receipt(with_dates((result.get("reply") or "").strip()))
+    if error and _no_history(result):       # the reply wasn't in form, but the API's answer is clear
+        night, error = {"received": False, "no_history": True}, None
     return {"ok": error is None, "night": night, "error": error}
 
 
@@ -433,6 +445,8 @@ def receipt_line(result: Dict[str, Any]) -> str:
     if not receipt.get("ok"):
         return f"NIGHT receipts: not checked ({receipt.get('error')})."
     night = receipt["night"]
+    if night.get("no_history"):
+        return "NIGHT receipts: none. This address has no transactions on chain yet (it has never been used)."
     if not night["received"]:
         return f"NIGHT receipts: none in its last {TX_WINDOW} transactions."
     return f"Latest NIGHT receipt: {night['amount']} on {night['date']} (tx `{_short_tx(night['tx'])}`)."
@@ -498,6 +512,8 @@ async def wallet_addresses(chat: Chat, stake: str) -> tuple:
     if not result.get("ok"):
         return [], f"the GridScan agent didn't answer ({result.get('error') or 'failed'})"
     data = _raw(result, f"/accounts/{stake}/addresses")
+    if isinstance(data, dict) and data.get("no_history"):
+        return [], None                     # a valid stake address that has never been used
     if not isinstance(data, list):
         return [], "the wallet's addresses couldn't be read"
     out = []
