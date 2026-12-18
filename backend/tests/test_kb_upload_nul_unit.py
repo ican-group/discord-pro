@@ -39,7 +39,7 @@ def _upload(monkeypatch, filename, data, pdf_text=None):
 
     def fake_pdf_text(content_bytes):
         threads.append(threading.current_thread())
-        return pdf_text
+        return server.kb_clean.clean_pdf_pages([pdf_text])  # _pdf_text returns (cleaned text, report)
     monkeypatch.setattr(server, "get_current_user", user)
     monkeypatch.setattr(server, "_verify_instance_access", access)
     monkeypatch.setattr(server, "upsert_knowledge_source_to_paradedb", upsert)

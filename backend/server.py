@@ -31,6 +31,7 @@ import httpx
 import embed_loader
 import agent_connection as agentconn
 import ticket_agent_connection as ticketagent
+import kb_clean
 import key_usage
 import discord_draft_agent_connection as draftagent
 import redemption_check as redemption
@@ -3531,14 +3532,23 @@ async def get_knowledge_sources(instance_id: str = Depends(get_instance_access))
 
 @api_router.post("/knowledge/sources/faq")
 async def add_faq(entry: FAQEntry, instance_id: str = Depends(get_instance_access)):
+    content, report = kb_clean.clean_manual(entry.content)  # spec 042
+    if not content:
+        raise HTTPException(status_code=400, detail="The content is empty after removing images and blank space.")
     doc = {
-        "id": str(uuid.uuid4()), "type": entry.type, "title": entry.title,
-        "content": entry.content, "tags": entry.tags or [],
+        "id": str(uuid.uuid4()), "type": entry.type, "title": kb_clean.clean_manual(entry.title)[0],
+        "content": content, "tags": entry.tags or [],
         "instance_id": instance_id, "priority": entry.priority or 0,
         "is_active": True, "created_at": datetime.now(timezone.utc).isoformat()
     }
     await upsert_knowledge_source_to_paradedb(doc)
-    return doc
+    return {**doc, "cleaning": _cleaning_view(report)}
+
+
+def _cleaning_view(report: dict) -> dict:
+    """What KB content cleaning removed (spec 042), for the admin's confirmation message."""
+    return {"summary": kb_clean.summary(report), "chars_before": report.get("chars_before", 0),
+            "chars_after": report.get("chars_after", 0), "extractor": report.get("extractor")}
 
 
 # Tracking-parameter prefixes stripped when computing a canonical URL for dedup.
@@ -3598,15 +3608,18 @@ async def scrape_url_source(entry: URLEntry, instance_id: str = Depends(get_inst
                 raise
         if resp is None or resp.status_code == 429:
             raise HTTPException(status_code=429, detail="Website is rate limiting requests. Try again in a few minutes.")
-        from bs4 import BeautifulSoup
-        soup = BeautifulSoup(resp.text, "html.parser")
-        for tag in soup(["script", "style", "nav", "footer", "header", "aside", "noscript"]):
-            tag.decompose()
-        text = soup.get_text(separator="\n", strip=True)
-        text = re.sub(r'\n{3,}', '\n\n', text).strip()
+        # Spec 042: only the page's main content, without menus, banners, footers, images or scripts.
+        # JSON, plain text and other non-HTML responses are kept as they are (only invisible junk removed).
+        content_type = (resp.headers.get("content-type") or "").lower()
+        if "html" in content_type or (not content_type and resp.text.lstrip()[:1] == "<"):
+            text, page_title, report = await asyncio.to_thread(kb_clean.clean_html, resp.text, entry.url)
+        else:
+            (text, report), page_title = kb_clean.clean_manual(resp.text), ""
+        if not text:
+            raise HTTPException(status_code=400, detail="No readable content was found on this page.")
         original_chars = len(text)
         text = text[:KB_MAX_TEXT_CHARS]
-        title = entry.title or (soup.title.string.strip() if soup.title and soup.title.string else entry.url)
+        title = entry.title or page_title or entry.url
         doc = {
             "id": str(uuid.uuid4()), "type": "url", "title": str(title)[:150],
             "content": text, "url": entry.url, "canonical_url": canonical,
@@ -3614,18 +3627,21 @@ async def scrape_url_source(entry: URLEntry, instance_id: str = Depends(get_inst
             "is_active": True, "created_at": datetime.now(timezone.utc).isoformat()
         }
         await upsert_knowledge_source_to_paradedb(doc)
-        return {**doc, "truncated": original_chars > len(text), "original_chars": original_chars}
+        return {**doc, "truncated": original_chars > len(text), "original_chars": original_chars,
+                "cleaning": _cleaning_view(report)}
     except HTTPException:
         raise
     except Exception as e:
         raise HTTPException(status_code=400, detail=f"URL scraping failed: {str(e)}")
 
 
-def _pdf_text(content_bytes: bytes) -> str:
+def _pdf_text(content_bytes: bytes) -> tuple[str, dict]:
+    """Text of a PDF, page by page, cleaned (spec 042): running headers and footers, page numbers, contents
+    dot leaders and layout line breaks removed. Images in a PDF never become text."""
     import io
-    import PyPDF2
-    reader = PyPDF2.PdfReader(io.BytesIO(content_bytes))
-    return "\n".join([page.extract_text() or "" for page in reader.pages])
+    import pypdf
+    reader = pypdf.PdfReader(io.BytesIO(content_bytes))
+    return kb_clean.clean_pdf_pages([page.extract_text() or "" for page in reader.pages])
 
 
 @api_router.post("/knowledge/sources/upload")
@@ -3643,17 +3659,20 @@ async def upload_document(
         filename = file.filename or ""
         text = ""
         if filename.lower().endswith(".txt"):
-            text = content_bytes.decode("utf-8", errors="ignore")
+            text, report = kb_clean.clean_text_file(content_bytes.decode("utf-8", errors="ignore"))
         elif filename.lower().endswith(".pdf"):
             try:
                 # A long PDF takes seconds to parse; off the event loop so the Discord bot and
                 # other requests keep running.
-                text = await asyncio.to_thread(_pdf_text, content_bytes)
+                text, report = await asyncio.to_thread(_pdf_text, content_bytes)
             except Exception as e:
                 raise HTTPException(status_code=400, detail=f"PDF parse error: {str(e)}")
         else:
             raise HTTPException(status_code=400, detail="Only .txt and .pdf files are supported")
-        text = re.sub(r'\n{3,}', '\n\n', _pg_text(text)).strip()
+        text = _pg_text(text)
+        if not text:
+            raise HTTPException(status_code=400, detail="No text was found in this file. A scanned PDF "
+                                "(pictures of pages) has no text to extract.")
         original_chars = len(text)
         text = text[:KB_MAX_TEXT_CHARS]
         doc = {
@@ -3663,7 +3682,8 @@ async def upload_document(
             "is_active": True, "created_at": datetime.now(timezone.utc).isoformat()
         }
         await upsert_knowledge_source_to_paradedb(doc)
-        return {**doc, "truncated": original_chars > len(text), "original_chars": original_chars}
+        return {**doc, "truncated": original_chars > len(text), "original_chars": original_chars,
+                "cleaning": _cleaning_view(report)}
     except HTTPException:
         raise
     except Exception as e:
@@ -3712,6 +3732,8 @@ async def update_source_priority(source_id: str, body: PriorityUpdate, instance_
 @api_router.put("/knowledge/sources/{source_id}")
 async def update_source(source_id: str, body: SourceUpdate, instance_id: str = Depends(get_instance_access)):
     fields = {k: v for k, v in body.dict().items() if v is not None}
+    if "content" in fields:  # spec 042: same light cleaning as a new FAQ; the admin's formatting is kept
+        fields["content"] = kb_clean.clean_manual(fields["content"])[0]
     if "category" in fields:
         fields["category"] = fields["category"].strip()
     if not fields:
