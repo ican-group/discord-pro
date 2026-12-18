@@ -3763,6 +3763,38 @@ async def update_source(source_id: str, body: SourceUpdate, instance_id: str = D
     return updated
 
 
+
+class CategoryRename(BaseModel):
+    # Spec 045: rename a category, or remove it with to="" (its entries become Uncategorized).
+    from_: str = Field(..., alias="from", min_length=1, max_length=KB_CATEGORY_CHARS)
+    to: str = Field("", max_length=KB_CATEGORY_CHARS)
+
+
+async def _pg_rename_category(instance_id: str, old: str, new: str) -> int:
+    """Move every entry in category `old` to `new` ("" = Uncategorized). Category only: titles and
+    content are untouched, so no search parts are rebuilt. Returns the number of entries moved."""
+    async with _paradedb_pool.acquire() as conn:
+        result = await conn.execute(
+            "UPDATE knowledge_sources_index SET category = $3, updated_at = $4 "
+            "WHERE instance_id = $1 AND btrim(category) = $2",
+            instance_id, old, new, datetime.now(timezone.utc).isoformat())
+    return int(result.split()[-1])
+
+
+@api_router.post("/knowledge/categories/rename")
+async def rename_category(body: CategoryRename, instance_id: str = Depends(get_instance_access)):
+    """Spec 045: rename a category (an existing name merges the two) or remove it (to="")."""
+    old, new = body.from_.strip(), _pg_text(" ".join(body.to.split()))
+    if not old:
+        raise HTTPException(status_code=400, detail="Choose a category to rename")
+    if new == old:
+        return {"moved": 0, "from": old, "to": new}
+    moved = await _pg_rename_category(instance_id, old, new)
+    if not moved:
+        raise HTTPException(status_code=404, detail=f'No entries are in the category "{old}"')
+    logger.info(f"KB category renamed instance={instance_id} from={old!r} to={new!r} entries={moved}")
+    return {"moved": moved, "from": old, "to": new}
+
 # ── KB export / import (spec 014) ──
 # Version 1 file format from BitBotPro (aa55976^ /knowledge/export): one row per stored part,
 # grouped by group_id, with "(part N/M)" titles and parts of up to 8,000 characters.
