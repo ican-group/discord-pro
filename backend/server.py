@@ -3641,7 +3641,20 @@ async def scrape_url_source(entry: URLEntry, instance_id: str = Depends(get_kb_a
         # Spec 042: only the page's main content, without menus, banners, footers, images or scripts.
         # JSON, plain text and other non-HTML responses are kept as they are (only invisible junk removed).
         content_type = (resp.headers.get("content-type") or "").lower()
-        if "html" in content_type or (not content_type and resp.text.lstrip()[:1] == "<"):
+        if _is_pdf_response(content_type, resp.content):
+            # Spec 047: a PDF link is read like an uploaded PDF, never saved as its raw bytes.
+            try:
+                (text, report), page_title = await asyncio.to_thread(_pdf_text_and_title, resp.content)
+            except Exception as e:
+                raise HTTPException(status_code=400, detail=f"PDF parse error: {str(e)}")
+            if not text:
+                raise HTTPException(status_code=400, detail="No text was found in this PDF. A scanned PDF "
+                                    "(pages saved as pictures) has no text to read.")
+        elif _is_binary_response(content_type, resp.content):
+            raise HTTPException(status_code=415, detail="This link is a file the knowledge base can't read "
+                                f"({content_type.split(';')[0] or 'binary data'}). Web pages, PDFs, JSON and "
+                                "plain text can be scraped.")
+        elif "html" in content_type or (not content_type and resp.text.lstrip()[:1] == "<"):
             text, page_title, report = await asyncio.to_thread(kb_clean.clean_html, resp.text, entry.url)
         else:
             (text, report), page_title = kb_clean.clean_manual(resp.text), ""
@@ -3664,6 +3677,36 @@ async def scrape_url_source(entry: URLEntry, instance_id: str = Depends(get_kb_a
         raise
     except Exception as e:
         raise HTTPException(status_code=400, detail=f"URL scraping failed: {str(e)}")
+
+
+_BINARY_TYPES = ("image/", "audio/", "video/", "font/", "application/zip", "application/gzip",
+                 "application/x-tar", "application/x-7z-compressed", "application/x-rar",
+                 "application/octet-stream", "application/msword", "application/vnd.")
+
+
+def _is_pdf_response(content_type: str, body: bytes) -> bool:
+    """A scraped URL is a PDF when the server says so or the file starts with the PDF signature (spec 047)."""
+    return "application/pdf" in content_type or body[:1024].lstrip().startswith(b"%PDF-")
+
+
+def _is_binary_response(content_type: str, body: bytes) -> bool:
+    """Files that aren't text (images, archives, Office files...) are refused rather than saved as junk.
+    JSON/XML vendor types (application/vnd.*+json, +xml) are text and are allowed."""
+    ct = content_type.split(";")[0].strip()
+    if ct.endswith("+json") or ct.endswith("+xml"):
+        return False
+    return ct.startswith(_BINARY_TYPES) or b"\x00" in body[:4096]
+
+
+def _pdf_text_and_title(content_bytes: bytes) -> tuple[tuple[str, dict], str]:
+    """The cleaned text of a PDF and the title stored in the file, if it has one."""
+    import io
+    import pypdf
+    try:
+        title = (pypdf.PdfReader(io.BytesIO(content_bytes)).metadata or {}).get("/Title") or ""
+    except Exception:
+        title = ""
+    return _pdf_text(content_bytes), str(title).strip()
 
 
 def _pdf_text(content_bytes: bytes) -> tuple[str, dict]:
