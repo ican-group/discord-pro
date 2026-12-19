@@ -23,7 +23,7 @@ run the same function (`run_lookup`).
    `{"endpoints": [...]}`). Up to 500 endpoints; only GET endpoints can be selected.
 3. **Lookup**: name, one GET endpoint, and for each parameter its source:
    - *Transaction hash from the message* — with a value template (`$input`, e.g. `{$input}`
-     for Koios' array syntax);
+     for APIs that take an array);
    - *Fixed value*;
    - *Not sent*.
    Then the response **fields**: path (`0.fee`, `outputs[0].amount`), label, unit, decimal shift
@@ -47,8 +47,8 @@ an enabled transaction lookup:
   questions keep the normal knowledge-base rules.
 - Results are kept apart so the bot never implies a real transaction doesn't exist:
   - **not found** — the API answered successfully with an empty result (`[]`, `{}`, `null`), or
-    HTTP 404 only when the lookup is set to "empty result or HTTP 404" (APIs such as Blockfrost
-    that report unknown ids that way). The bot says the service has no transaction with that hash.
+    HTTP 404 only when the lookup is set to "empty result or HTTP 404" (APIs that report
+    unknown ids that way). The bot says the service has no transaction with that hash.
   - **lookup unavailable** — anything else: a missing or misconfigured endpoint (404 by default,
     400), auth errors (401/403), rate limiting, server errors, redirects, non-JSON, a response with
     none of the configured fields, network failures, blocked destinations, invalid configuration.
@@ -72,13 +72,8 @@ Mongo: `api_integrations` (with imported `endpoints` and `secret_enc`), `api_loo
 `api_lookup_log`; `bot_config.api_lookups_enabled`. All scoped by `instance_id`; deleting a
 workspace removes them.
 
-## Data provider used in testing: Koios (experimental example)
+## Data provider used in testing
 
-`koios-tx-reference.json` describes `GET https://api.koios.rest/api/v1/tx_info?_tx_hashes={hash}`.
-This is **experimental**: Koios's OpenAPI document (`koiosapi.yaml`, v1.4.2) lists `tx_info` only
-as POST with a JSON body, and its documentation and SDKs use POST. The GET form works because Koios
-is served by PostgREST, which also accepts GET for read-only functions, but Koios doesn't document
-or promise it, so it may change. Koios documents no GET endpoint keyed by transaction hash. For
-production, prefer a provider with a documented GET transaction endpoint (for example Blockfrost
-`GET /txs/{hash}`, which needs a project key and reports unknown hashes as HTTP 404, so set "empty
-result or HTTP 404").
+Lookups were tested against mock hosts and GridScan's API. For production, use an API with a
+documented GET endpoint keyed by transaction hash; if it reports unknown hashes as HTTP 404, set
+"empty result or HTTP 404".

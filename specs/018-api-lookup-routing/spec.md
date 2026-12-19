@@ -133,7 +133,6 @@ skipped. The only addition is that direct lookup replies are sent as they are.
 ## Testing
 
 - **Unit tests:** `tests/test_api_routing_unit.py`, with fixtures `gridscan-openapi-subset.json`
-  (a subset of GridScan's public document) and `blockfrost-style-mock.json` (a preprod mock written
-  for these tests).
+  (a subset of GridScan's public document) and a preprod mock written for these tests.
 - **End to end:** isolated database copies, with mock hosts serving GridScan's real document and
   documented examples, plus the preprod mock.
