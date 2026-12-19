@@ -61,6 +61,7 @@ def test_upload_saves_the_chosen_category(saved):
 def test_scraped_page_saves_the_chosen_category(saved, monkeypatch):
     class Resp:
         status_code, headers, text = 200, {"content-type": "text/plain"}, "Plain page text."
+        content = b"Plain page text."
 
         def raise_for_status(self):
             pass
