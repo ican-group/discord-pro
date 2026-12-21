@@ -60,3 +60,16 @@ def test_ticket_agent_payload_carries_the_rule_ahead_of_the_list():
     assert text.startswith(HEADING) and text.endswith("Workspace rules:\n" + APPROVED)
     empty = ta.build_payload("inst", {"id": 1}, [], {}, [], "", None)["custom_instructions"]
     assert empty.startswith(HEADING) and "Workspace rules:" not in empty
+
+
+def test_project_components_are_not_third_parties():
+    """Spec 049: components listed in the instructions (e.g. cardano-node, cardano-db-sync) are named freely."""
+    rule = third_party_policy.rule("ADDITIONAL INSTRUCTIONS")
+    assert "Project components are NOT third parties" in rule
+    assert "as listed in the ADDITIONAL INSTRUCTIONS" in rule
+    assert '"Project components: X, Y"' in rule
+    assert "never describe them as third parties" in rule
+    assert "resembles the project's name does not by itself" in rule   # e.g. a third-party explorer named after the chain
+    assert "its concepts" in rule and "are never third parties" in rule
+    # the components clause comes before the approved-list clause
+    assert rule.index("Project components are NOT") < rule.index("Name, recommend or link a third party only")

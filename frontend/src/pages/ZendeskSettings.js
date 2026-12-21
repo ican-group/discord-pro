@@ -179,7 +179,7 @@ export default function ZendeskSettings() {
                   placeholder="Never promise a date for redemption fixes. Always ask for the full destination address..."
                   data-testid="zendesk-custom-instructions-input" onFocus={onFocus} onBlur={onBlur} />
                 <p style={noteStyle}>Apply to suggested replies and solutions, not to ticket summaries (those follow the Summary Instructions). Starts as the Discord custom instructions until you save them here.</p>
-                <p style={noteStyle}>Third parties: summaries, solutions and suggested replies only name, recommend or link third-party companies, APIs, explorers, wallets or tools approved here by name, for example <code>Approved third parties: GridScan</code>. With no list, they name none.</p>
+                <p style={noteStyle}>Third parties: summaries, solutions and suggested replies only name, recommend or link third-party companies, APIs, explorers, wallets or tools approved here by name, for example <code>Approved third parties: GridScan</code>. With no list, they name none. List the project's own software as <code>Project components: cardano-node, cardano-db-sync</code> so it is never treated as a third party.</p>
               </Row>
               <Row icon={Signature} title="Reply sign-off" desc="The team name under “Best Regards,” in suggested replies to customers." testId="zendesk-reply-signoff">
                 <input style={T.input} value={replySignoff} maxLength={200} onChange={(e) => setReplySignoff(e.target.value)}
