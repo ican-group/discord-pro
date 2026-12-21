@@ -1612,7 +1612,7 @@ def build_system_prompt(bot_config: dict, knowledge_context: str = "", tone_exam
     elif tone_instructions:
         parts.append(f"COMMUNICATION STYLE:\n{tone_instructions}")
 
-    # Built in (spec 048): third parties only from the approved list in the ADDITIONAL INSTRUCTIONS.
+    # Built in (spec 048/050): any third party except those the ADDITIONAL INSTRUCTIONS say not to mention.
     parts.append(third_party_policy.rule("ADDITIONAL INSTRUCTIONS"))
     if custom_instructions:
         parts.append(f"ADDITIONAL INSTRUCTIONS:\n{custom_instructions}")
@@ -5960,11 +5960,11 @@ def _zendesk_bot_settings_prompt(config: dict, task: str) -> str:
     rules = (ticketagent.zendesk_setting(config, field) if field == "custom_instructions"
              else config.get(field) or "").strip()
     parts = ["\n\nWORKSPACE BOT SETTINGS (set by the workspace admin; these are trusted):"]
-    # Built in (spec 048): the approved list is in the Zendesk custom instructions, for every task.
+    # Built in (spec 048/050): the do-not-mention list is in the Zendesk custom instructions, for every task.
     parts.append(third_party_policy.rule("Zendesk workspace rules"))
-    approved = ticketagent.zendesk_setting(config, "custom_instructions").strip()
-    if field != "custom_instructions" and approved:
-        parts.append(f"Zendesk workspace rules (for the approved third parties only):\n{approved}")
+    zendesk_rules = ticketagent.zendesk_setting(config, "custom_instructions").strip()
+    if field != "custom_instructions" and zendesk_rules:
+        parts.append(f"Zendesk workspace rules (only for which third parties not to mention):\n{zendesk_rules}")
     if persona:
         name = (config.get("name") or "").strip()
         parts.append("Bot persona" + (f" ({name})" if name else "") + ": use it for domain knowledge, "
@@ -6312,7 +6312,7 @@ def _zendesk_reply_settings_prompt(config: dict) -> str:
     persona = ticketagent.zendesk_setting(config, "persona").strip()
     rules = ticketagent.zendesk_setting(config, "custom_instructions").strip()
     parts = ["\n\nWORKSPACE BOT SETTINGS (set by the workspace admin; these are trusted):"]
-    # Built in (spec 048): third parties only from the approved list in the workspace rules.
+    # Built in (spec 048/050): any third party except those the workspace rules say not to mention.
     parts.append(third_party_policy.rule("Zendesk workspace rules"))
     if persona:
         parts.append(f"Persona: use it for domain knowledge, terminology and the voice of the reply.\n{persona}")

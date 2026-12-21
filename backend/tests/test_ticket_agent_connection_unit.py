@@ -79,8 +79,8 @@ def test_zendesk_prompt_uses_the_zendesk_persona_and_instructions():
     assert "Chat persona" not in draft and "Chat rules" not in draft
     summary = server._zendesk_bot_settings_prompt(config, "summary")
     assert "Zendesk persona" in summary and "Summary rules" in summary
-    # the Zendesk rules reach summaries only as the approved third-party list (spec 048)
-    assert "Zendesk workspace rules (for the approved third parties only):\nZendesk rules" in summary
+    # the Zendesk rules reach summaries only as the do-not-mention list (spec 048/050)
+    assert "Zendesk workspace rules (only for which third parties not to mention):\nZendesk rules" in summary
 
 
 def test_payload_carries_thread_roles_and_settings():

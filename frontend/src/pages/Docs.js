@@ -351,7 +351,7 @@ After registration, a verification code is sent to their email. Users can log in
 
 **Custom Instructions** — Additional rules the bot should follow. Example: "Always recommend users open a support ticket for transaction issues."
 
-**Approved third parties** — The bot never names, recommends or links a third party (another company's API, explorer, wallet, exchange or tool) unless your Custom Instructions approve it by name, even when the knowledge base mentions it. Add a line such as "Approved third parties: GridScan, Cardanoscan". With no list, the bot names none. Zendesk uses the list in its own custom instructions on Zendesk Settings.
+**Third parties not to mention** — The bot may name, recommend or link any third party (another company's API, explorer, wallet, exchange or tool), except those your Custom Instructions list, even when the knowledge base mentions them. Add a line such as "Do not mention: CompanyA, CompanyB". With no list, everything is allowed. Zendesk uses the list in its own custom instructions on Zendesk Settings.
 
 **Tone Instructions** — Guide the bot's communication style. Example: "Be professional but approachable. Use simple language. Avoid jargon."
 

@@ -58,7 +58,7 @@ export default function ChatPersonaSettings({ instanceId }) {
     config.tone_instructions || config.manual_tone_examples?.length
       ? `COMMUNICATION STYLE \u2014 MATCH THIS PRECISELY\n${config.tone_instructions ? `Tone guide: ${config.tone_instructions}\n` : ""}[${config.manual_tone_examples?.length || 0} crafted examples + ${approvedCount} approved conversations injected here]`
       : null,
-    `THIRD-PARTY REFERENCES \u2014 APPROVED LIST ONLY\n[Built in: the bot names, recommends or links a third party only if these instructions approve it by name]`,
+    `THIRD-PARTY REFERENCES \u2014 DO-NOT-MENTION LIST\n[Built in: the bot may name any third party except those these instructions say not to mention]`,
     config.custom_instructions ? `ADDITIONAL INSTRUCTIONS:\n${config.custom_instructions}` : null,
   ].filter(Boolean).join("\n\n");
 
@@ -87,7 +87,7 @@ export default function ChatPersonaSettings({ instanceId }) {
           placeholder="Always respond in English. Never share pricing without directing to sales..."
           data-testid="bot-instructions-input" onFocus={onFocus} onBlur={onBlur} />
         <p style={T.hint}>These rules override everything else. They apply to chat replies (Discord, web chat and the External API). Zendesk has its own on Zendesk Settings.</p>
-        <p style={T.hint}>Third parties: the bot only names, recommends or links third-party companies, APIs, explorers, wallets or tools approved here by name, even when the knowledge base mentions others. Add a line such as <code>Approved third parties: GridScan, Cardanoscan</code>. With no list, it names none.</p>
+        <p style={T.hint}>Third parties: the bot may name, recommend or link any third-party company, API, explorer, wallet or tool, except those you list here, even when the knowledge base mentions them. Add a line such as <code>Do not mention: CompanyA, CompanyB</code>. With no list, everything is allowed.</p>
       </div>
       <div style={{ ...T.card, marginBottom: "20px" }}>
         <p style={T.sectionTitle}>Tone Training</p>

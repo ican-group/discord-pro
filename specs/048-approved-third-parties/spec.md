@@ -1,5 +1,7 @@
 # Spec 048: Approved third-party references
 
+> **Superseded by spec 050:** every third party is now allowed except those the custom instructions say not to mention.
+
 ## Problem
 The knowledge base is filled from public documentation, which names many third parties: API providers, indexers, explorers, wallets, exchanges and tools. The bot repeats whatever the knowledge base says, so it names and links third parties the workspace has not chosen to recommend. Until now the only way to stop that was a hand-written rule in the custom instructions, which every workspace had to think of and word correctly.
 
