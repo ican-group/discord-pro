@@ -23,6 +23,8 @@ from typing import Any, Awaitable, Callable, Dict, List, Optional
 
 import httpx
 
+import third_party_policy
+
 ENGINE_FIELD = "zendesk_ticket_engine"
 ENGINE_BUILTIN = "builtin"
 ENGINE_EXTERNAL = "external"
@@ -74,6 +76,14 @@ def zendesk_setting(config: Optional[Dict[str, Any]], field: str) -> str:
     return str((config.get(field) if value is None else value) or "")
 
 
+def with_third_party_rule(instructions: str) -> str:
+    """The Zendesk custom instructions with the built-in approved-third-parties rule ahead of them
+    (spec 048), so the Ticket Analysis Agent applies it too. The approved list is in the instructions."""
+    rule = third_party_policy.rule("workspace rules that follow")
+    instructions = (instructions or "").strip()
+    return f"{rule}\n\nWorkspace rules:\n{instructions}" if instructions else rule
+
+
 def _comment(comment: Dict[str, Any]) -> Dict[str, Any]:
     out = {k: comment.get(k) for k in ("id", "author_id", "created_at", "public", "body")}
     out["attachments"] = list(comment.get("attachments") or [])
@@ -98,7 +108,7 @@ def build_payload(instance_id: str, ticket: Dict[str, Any], history: List[Dict[s
         },
         "persona": zendesk_setting(config, "persona"),
         "bot_name": config.get("name") or "",
-        "custom_instructions": zendesk_setting(config, "custom_instructions"),
+        "custom_instructions": with_third_party_rule(zendesk_setting(config, "custom_instructions")),
         "summary_instructions": config.get("zendesk_summary_instructions") or "",
         "linked_source_ids": list(linked_source_ids),
     }

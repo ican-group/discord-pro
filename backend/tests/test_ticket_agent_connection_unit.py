@@ -15,6 +15,7 @@ for k, v in {"MONGO_URL": "mongodb://127.0.0.1:9/none", "DB_NAME": "none", "JWT_
              "ADMIN_EMAIL": "a@example.com", "ADMIN_PASSWORD": "x", "APP_MODE": "api"}.items():
     os.environ.setdefault(k, v)
 import server  # noqa: E402
+import third_party_policy  # noqa: E402
 import ticket_agent_connection as ta  # noqa: E402
 from fastapi import HTTPException  # noqa: E402
 
@@ -60,10 +61,11 @@ def test_zendesk_always_uses_the_agent_when_the_server_has_one(agent_env):
 def test_zendesk_persona_and_instructions_fall_back_to_the_chat_bot_until_saved():
     chat = {"persona": "Chat P", "custom_instructions": "Chat C"}
     payload = ta.build_payload("inst", TICKET, HISTORY, chat, [], "", None)
-    assert (payload["persona"], payload["custom_instructions"]) == ("Chat P", "Chat C")
+    assert payload["persona"] == "Chat P" and payload["custom_instructions"].endswith("Workspace rules:\nChat C")
     own = {**chat, "zendesk_persona": "ZD P", "zendesk_custom_instructions": ""}
     payload = ta.build_payload("inst", TICKET, HISTORY, own, [], "", None)
-    assert (payload["persona"], payload["custom_instructions"]) == ("ZD P", "")  # saved empty stays empty
+    # saved empty stays empty: only the built-in third-party rule is sent (spec 048)
+    assert payload["persona"] == "ZD P" and payload["custom_instructions"] == third_party_policy.rule("workspace rules that follow")
     assert ta.zendesk_setting(None, "persona") == ""
 
 
@@ -76,7 +78,9 @@ def test_zendesk_prompt_uses_the_zendesk_persona_and_instructions():
     assert "Zendesk persona" in draft and "Zendesk rules" in draft
     assert "Chat persona" not in draft and "Chat rules" not in draft
     summary = server._zendesk_bot_settings_prompt(config, "summary")
-    assert "Zendesk persona" in summary and "Summary rules" in summary and "Zendesk rules" not in summary
+    assert "Zendesk persona" in summary and "Summary rules" in summary
+    # the Zendesk rules reach summaries only as the approved third-party list (spec 048)
+    assert "Zendesk workspace rules (for the approved third parties only):\nZendesk rules" in summary
 
 
 def test_payload_carries_thread_roles_and_settings():
@@ -85,7 +89,7 @@ def test_payload_carries_thread_roles_and_settings():
     assert payload["instance_id"] == "inst" and payload["model"] == "claude-opus-5-5"
     assert payload["api_key"] == "sk-x" and payload["linked_source_ids"] == ["s1"]
     assert (payload["persona"], payload["bot_name"], payload["custom_instructions"],
-            payload["summary_instructions"]) == ("P", "Bot", "C", "S")
+            payload["summary_instructions"]) == ("P", "Bot", ta.with_third_party_rule("C"), "S")
     assert payload["ticket"]["requester_id"] == 7
     assert [c["role"] for c in payload["ticket"]["comments"]] == ["end-user", "agent"]
     assert payload["ticket"]["comments"][0]["attachments"] == ["shot.png"]
