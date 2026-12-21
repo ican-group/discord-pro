@@ -78,7 +78,7 @@ def zendesk_setting(config: Optional[Dict[str, Any]], field: str) -> str:
 
 def with_third_party_rule(instructions: str) -> str:
     """The Zendesk custom instructions with the built-in approved-third-parties rule ahead of them
-    (spec 048), so the Ticket Analysis Agent applies it too. The approved list is in the instructions."""
+    (spec 048/050), so the Ticket Analysis Agent applies it too. The do-not-mention list is in the instructions."""
     rule = third_party_policy.rule("workspace rules that follow")
     instructions = (instructions or "").strip()
     return f"{rule}\n\nWorkspace rules:\n{instructions}" if instructions else rule
