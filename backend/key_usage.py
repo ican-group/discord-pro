@@ -194,6 +194,7 @@ def activity_row(row: Dict[str, Any], labels: Dict[str, str]) -> Dict[str, Any]:
         "key_source": row.get("key_source"),
         "key_last4": row.get("key_last4"),
         "key_label": labels.get(kid) if kid else None,
+        "user_id": row.get("user_id"),
     }
 
 
@@ -221,6 +222,24 @@ def totals(rows: Iterable[Dict[str, Any]], now: Optional[datetime] = None) -> Di
                 else:
                     t["cost"] = round(t["cost"] + r["cost"], 6)
     return out
+
+
+def totals_by(rows: Iterable[Dict[str, Any]], field: str, now: Optional[datetime] = None) -> List[Dict[str, Any]]:
+    """totals() for each value of field (model: spec 054; user_id: spec 055). Most expensive over
+    30 days first; rows without a value are grouped under None."""
+    rows = list(rows)
+    out = [{field: v, **totals([r for r in rows if r.get(field) == v], now)} for v in {r.get(field) for r in rows}]
+    return sorted(out, key=lambda t: (-t["days_30"]["cost"], -t["days_30"]["requests"], str(t[field] or "~")))
+
+
+def totals_by_model(rows: Iterable[Dict[str, Any]], now: Optional[datetime] = None) -> List[Dict[str, Any]]:
+    """Spec 054: totals() for each model, so the cost of Haiku, Sonnet and Opus can be told apart."""
+    return totals_by(rows, "model", now)
+
+
+def without_cost(row: Dict[str, Any]) -> Dict[str, Any]:
+    """Spec 055: a regular user's view shows tokens but no cost for now: every cost is 0."""
+    return {**row, "cost": 0.0}
 
 
 def key_summary(source: str, api_key: Optional[str], label: Optional[str]) -> Dict[str, Any]:

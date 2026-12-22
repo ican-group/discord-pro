@@ -149,7 +149,8 @@ def _rows(now):
 
 def test_key_activity_gives_a_regular_user_only_their_own_calls(monkeypatch):
     now = server.datetime.now(server.timezone.utc).isoformat()
-    monkeypatch.setattr(server, "db", FakeDb(llm_usage=Collection(_rows(now)), bot_config=Config(), discord_config=Config()))
+    monkeypatch.setattr(server, "db", FakeDb(llm_usage=Collection(_rows(now)), bot_config=Config(), discord_config=Config(),
+                                             users=Collection()))
 
     async def labels():
         return {}
