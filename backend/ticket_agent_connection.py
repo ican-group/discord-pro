@@ -125,9 +125,11 @@ def build_payload(instance_id: str, ticket: Dict[str, Any], history: List[Dict[s
     return payload
 
 
-def cache_key(payload: Dict[str, Any]) -> str:
-    """Same ticket thread, settings, linked entries and key → same analysis."""
+def cache_key(payload: Dict[str, Any], kb_revision: int = 0) -> str:
+    """Same ticket thread, settings, linked entries, key and Knowledge Base revision (spec 056)
+    → same analysis. The revision is cache material only; it isn't sent to the agent."""
     material = {k: v for k, v in payload.items() if k != "api_key"}
+    material["kb_revision"] = kb_revision
     material["api_key_hash"] = hashlib.sha256((payload.get("api_key") or "").encode()).hexdigest()
     return hashlib.sha256(json.dumps(material, sort_keys=True, default=str).encode()).hexdigest()
 
@@ -146,15 +148,26 @@ class AnalysisCache:
         while len(self._results) > self.max_entries:
             del self._results[min(self._results, key=lambda k: self._results[k][0])]
 
-    async def get_or_run(self, key: str, run: Callable[[], Awaitable[Dict[str, Any]]]) -> tuple[Dict[str, Any], bool]:
-        """Returns (result, fresh): fresh is False when served from cache or a shared run."""
+    async def get_or_run(self, key: str, run: Callable[[], Awaitable[Dict[str, Any]]],
+                         fresh: bool = False) -> tuple[Dict[str, Any], bool]:
+        """Returns (result, fresh): fresh is False when served from cache or a shared run.
+        With fresh=True (spec 056) the cached result is ignored and the agent runs again; the new
+        result replaces it. A run already in progress is waited for first, never duplicated: if
+        another fresh request started it, its result is shared."""
         now = time.monotonic()
         self._prune(now)
-        if key in self._results:
+        while key in self._running:
+            running = self._running[key]
+            if not fresh or getattr(running, "fresh", False):
+                return await asyncio.shield(running), False
+            try:  # a fresh request behind a normal run: let it finish, then run again
+                await asyncio.shield(running)
+            except Exception:
+                pass
+        if not fresh and key in self._results:
             return self._results[key][1], False
-        if key in self._running:
-            return await asyncio.shield(self._running[key]), False
         future = asyncio.get_running_loop().create_future()
+        future.fresh = fresh
         self._running[key] = future
         try:
             result = await run()

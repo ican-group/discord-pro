@@ -276,6 +276,7 @@ def test_summary_and_draft_share_one_agent_run(zendesk):
                                     server.zendesk_draft_note(42, instance_id="inst"))
 
     summary, draft = asyncio.run(main())
+    assert summary.pop("analyzed_at")  # spec 056: when the analysis was made
     assert summary == {"summary": "The customer is missing a deposit.", "partial": False, "solution": "",
                        "requester_comment_id": 1, "engine": "external"}
     assert draft["draft"] == "Check the explorer." and draft["engine"] == "external"
