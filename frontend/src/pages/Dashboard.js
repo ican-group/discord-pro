@@ -72,6 +72,7 @@ export default function Dashboard() {
   const [usage, setUsage] = useState(null);
   const [checkedAt, setCheckedAt] = useState(null);
   const [reload, setReload] = useState(0);
+  const admin = user?.role === "superadmin";  // spec 053: a regular user sees only their own spend and calls
 
   const check = useCallback(() => {
     const failed = { error: true };
@@ -120,18 +121,19 @@ export default function Dashboard() {
     <div style={{ ...T.page, padding: "32px 40px" }}>
      <div style={PAGE_COLUMN}>
       <PageHeader icon={<LayoutDashboard size={40} color={colors.brand.lighter} />} title="Dashboard"
-        subtitle="Whether every agent is up and responding, and what the API keys are spending." />
+        subtitle={admin ? "Whether every agent is up and responding, and what the API keys are spending."
+          : "Whether every agent is up and responding, and what your own work with the bot has cost."} />
 
       <SummaryBar testId="dashboard-summary">
         <SummaryItem icon={<Activity size={24} color={colors.brand.lighter} />} label="Agents"
           value={checking ? "…" : `${healthy} of ${setUp.length} up`} extra={allPill} />
         <SummaryDivider />
-        <SummaryItem icon={<Coins size={24} color={colors.text.primary} />} label="Spend today" value={spend("today")} />
+        <SummaryItem icon={<Coins size={24} color={colors.text.primary} />} label={admin ? "Spend today" : "My spend today"} value={spend("today")} />
         <SummaryDivider />
-        <SummaryItem icon={<Coins size={24} color={colors.text.primary} />} label="Last 7 days" value={spend("days_7")} />
+        <SummaryItem icon={<Coins size={24} color={colors.text.primary} />} label={admin ? "Last 7 days" : "My last 7 days"} value={spend("days_7")} />
         <SummaryDivider />
         <div style={{ flex: 1, minWidth: 0 }}>
-          <SummaryItem icon={<Coins size={24} color={colors.text.primary} />} label="Last 30 days" value={spend("days_30")} />
+          <SummaryItem icon={<Coins size={24} color={colors.text.primary} />} label={admin ? "Last 30 days" : "My last 30 days"} value={spend("days_30")} />
         </div>
         <OutlineButton icon={RefreshCw} onClick={() => { check(); setReload((n) => n + 1); }} testId="dashboard-refresh">Check again</OutlineButton>
       </SummaryBar>
@@ -169,8 +171,8 @@ export default function Dashboard() {
         </div>
       </div>
 
-      <div style={{ marginTop: "34px" }}>
-        <h2 style={{ ...sectionTitle, marginBottom: "14px" }}>API key usage</h2>
+      <div style={{ marginTop: "34px" }} data-testid="dashboard-key-usage">
+        <h2 style={{ ...sectionTitle, marginBottom: "14px" }}>{admin ? "API key usage" : "My usage"}</h2>
         <div style={TAB_SCALE}>
           <KeyActivity key={`activity-${id}-${reload}`} instanceId={id} />
         </div>

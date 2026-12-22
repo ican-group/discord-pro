@@ -87,9 +87,11 @@ function ZendeskConnection({ status, instanceId }) {
 // Settings and this page don't overwrite each other.
 export default function ZendeskSettings() {
   const { selectedInstance } = useAuth();
+  // Spec 053: everyone sees Usage & activity; a regular user sees only the calls they started.
+  const tabs = TABS;
   const id = selectedInstance?.id;
   const [searchParams, setSearchParams] = useSearchParams();
-  const [tab, setTabState] = useState(() => (TABS.some(t => t.id === searchParams.get("tab")) ? searchParams.get("tab")
+  const [tab, setTabState] = useState(() => (tabs.some(t => t.id === searchParams.get("tab")) ? searchParams.get("tab")
     : searchParams.get("oauth") ? "connection" : "writing"));
   const setTab = (t) => { setTabState(t); setSearchParams(t === "writing" ? {} : { tab: t }, { replace: true }); };
   const [connection, setConnection] = useState(null);
@@ -162,7 +164,7 @@ export default function ZendeskSettings() {
         <OutlineButton icon={Plug} onClick={() => setTab("connection")} testId="manage-zendesk-connection-btn">Manage connection</OutlineButton>
       </SummaryBar>
 
-      <TabBar label="Zendesk Settings" tabs={TABS} value={tab} onChange={setTab} testPrefix="zendesk-tab" />
+      <TabBar label="Zendesk Settings" tabs={tabs} value={tab} onChange={setTab} testPrefix="zendesk-tab" />
 
       {tab === "writing" && (
         <div style={{ marginTop: "30px" }}>

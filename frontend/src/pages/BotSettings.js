@@ -25,10 +25,13 @@ const note = { fontFamily: fonts.body, fontSize: "14px", color: colors.text.seco
 const fieldLabel = { display: "block", fontFamily: fonts.body, fontSize: "15px", fontWeight: 600, color: colors.text.primary, margin: "0 0 8px" };
 
 export default function BotSettings() {
-  const { selectedInstance } = useAuth();
+  const { user, selectedInstance } = useAuth();
+  // Spec 053: everyone sees Usage & activity; a regular user sees only the calls they started.
+  const tabs = TABS;
+  const admin = user?.role === "superadmin";
   const instanceId = selectedInstance?.id;
   const [searchParams, setSearchParams] = useSearchParams();
-  const [tab, setTabState] = useState(() => (TABS.some(t => t.id === searchParams.get("tab")) ? searchParams.get("tab") : "config"));
+  const [tab, setTabState] = useState(() => (tabs.some(t => t.id === searchParams.get("tab")) ? searchParams.get("tab") : "config"));
   const setTab = (id) => { setTabState(id); setSearchParams(id === "config" ? {} : { tab: id }, { replace: true }); };
   const [keyOpen, setKeyOpen] = useState(false);
   const [config, setConfig] = useState({ name: "", model: "claude-sonnet-5-5", effort: null, kb_focus: null });
@@ -108,11 +111,11 @@ export default function BotSettings() {
         <button type="button" onClick={() => setTab("usage")} data-testid="view-usage-btn"
           style={{ display: "flex", alignItems: "center", gap: "10px", padding: "12px 22px", background: "none", cursor: "pointer",
             border: `1.5px solid ${ACCENT}`, borderRadius: "10px", color: colors.brand.light, fontFamily: fonts.body, fontSize: "17px", fontWeight: 600 }}>
-          <Activity size={20} /> View usage
+          <Activity size={20} /> {admin ? "View usage" : "View my usage"}
         </button>
       </div>
 
-      <TabBar label="Bot Settings" tabs={TABS} value={tab} onChange={setTab} testPrefix="bot-settings-tab" />
+      <TabBar label="Bot Settings" tabs={tabs} value={tab} onChange={setTab} testPrefix="bot-settings-tab" />
 
       {tab === "config" && (
         <div style={{ marginTop: "30px" }}>

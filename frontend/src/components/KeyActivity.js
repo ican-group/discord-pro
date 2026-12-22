@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { useAuth } from "@/context/AuthContext";
 import api from "@/utils/api";
 import { RefreshCw } from "lucide-react";
 import { colors, fonts, T } from "@/theme";
@@ -52,7 +53,7 @@ function Totals({ totals }) {
   );
 }
 
-export function ActivityTable({ rows, showWorkspace = false }) {
+export function ActivityTable({ rows, showWorkspace = false, showKey = true }) {
   if (!rows?.length) return <p style={T.sectionSub}>No Claude calls in the last 30 days.</p>;
   return (
     <div style={{ overflowX: "auto", maxHeight: "520px", overflowY: "auto" }}>
@@ -65,7 +66,7 @@ export function ActivityTable({ rows, showWorkspace = false }) {
             <th style={T.th}>Model</th>
             <th style={{ ...T.th, textAlign: "right" }}>Tokens in / out</th>
             <th style={{ ...T.th, textAlign: "right" }}>Est. cost</th>
-            <th style={T.th}>Key</th>
+            {showKey && <th style={T.th}>Key</th>}
           </tr>
         </thead>
         <tbody>
@@ -81,7 +82,7 @@ export function ActivityTable({ rows, showWorkspace = false }) {
               <td style={{ ...T.td, whiteSpace: "nowrap" }}>{MODEL_NAMES[r.model] || r.model || "—"}</td>
               <td style={{ ...T.td, textAlign: "right", whiteSpace: "nowrap", fontFamily: fonts.mono, fontSize: "11px" }}>{num(r.input_tokens)} / {num(r.output_tokens)}</td>
               <td style={{ ...T.td, textAlign: "right", fontFamily: fonts.mono, fontSize: "11px" }}>{money(r.cost)}</td>
-              <td style={{ ...T.td, whiteSpace: "nowrap", color: r.key_source ? colors.text.primary : colors.text.muted }}>{rowKey(r)}</td>
+              {showKey && <td style={{ ...T.td, whiteSpace: "nowrap", color: r.key_source ? colors.text.primary : colors.text.muted }}>{rowKey(r)}</td>}
             </tr>
           ))}
         </tbody>
@@ -92,7 +93,12 @@ export function ActivityTable({ rows, showWorkspace = false }) {
 
 // This workspace's Claude calls in the last 30 days, and which Anthropic key paid for each.
 // scope="discord": Discord work only (replies and drafts), with the keys Discord uses.
-export default function KeyActivity({ instanceId, scope = "", style }) {
+// mine: the signed-in user's own calls in every workspace they can access (My profile, spec 053); no key details.
+export default function KeyActivity({ instanceId, scope = "", style, mine = false }) {
+  const { user } = useAuth();
+  // Spec 053: administrators see every call; a regular user sees only the calls they started (the server
+  // filters them), without key details. mine: the user's own calls in every workspace (My profile).
+  const own = mine || user?.role !== "superadmin";
   const [data, setData] = useState(null);
   const [error, setError] = useState("");
   const [task, setTask] = useState("");
@@ -105,28 +111,30 @@ export default function KeyActivity({ instanceId, scope = "", style }) {
     if (model) params.set("model", model);
     if (scope) params.set("scope", scope);
     setError("");
-    api.get(`/admin/key-activity?${params}`).then(({ data }) => setData(data))
-      .catch(() => setError("Couldn’t load the API key activity."));
-  }, [instanceId, task, model, reload, scope]);
+    api.get(`${mine ? "/me/usage" : "/admin/key-activity"}?${params}`).then(({ data }) => setData(data))
+      .catch(() => setError(mine ? "Couldn’t load your usage." : "Couldn’t load the API key activity."));
+  }, [instanceId, task, model, reload, scope, mine]);
   const discord = scope === "discord";
   const zendesk = scope === "zendesk";
   const gridscan = scope === "gridscan";
 
   return (
-    <div style={{ ...T.card, ...style }} data-testid={scope ? `${scope}-key-activity` : "key-activity"}>
+    <div style={{ ...T.card, ...style }} data-testid={mine ? "my-activity" : scope ? `${scope}-key-activity` : "key-activity"}>
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: "12px" }}>
         <div>
-          <p style={T.sectionTitle}>{discord ? "Discord API Key Activity" : zendesk ? "Zendesk API Key Activity" : gridscan ? "API Integrations Key Activity" : "API Key Activity"}</p>
+          <p style={T.sectionTitle}>{own ? (discord ? "My Discord usage & activity" : zendesk ? "My Zendesk usage & activity"
+            : gridscan ? "My API Integrations usage & activity" : "My usage & activity") : discord ? "Discord API Key Activity" : zendesk ? "Zendesk API Key Activity" : gridscan ? "API Integrations Key Activity" : "API Key Activity"}</p>
           <p style={T.sectionSub}>
-            {discord ? "Every Discord reply and draft (Answer this) in the last 30 days, and the key that paid for it."
+            {own ? `The Claude calls you started${mine ? "" : discord ? " for Discord in this workspace" : zendesk ? " for Zendesk in this workspace" : gridscan ? " for lookups in this workspace" : " in this workspace"} in the last 30 days${scope ? "" : ", such as Zendesk summaries and suggested replies and Discord drafts (Answer this)"}.`
+              : discord ? "Every Discord reply and draft (Answer this) in the last 30 days, and the key that paid for it."
               : zendesk ? "Every ZD agent analysis and Zendesk spam check in the last 30 days, and the key that paid for it."
               : gridscan ? "Every GridScan agent lookup the bot made in the last 30 days, the API calls it made, and the key that paid for it."
               : "Every Claude call this workspace made in the last 30 days, and the key that paid for it."}
-            {gridscan && data?.gridscan_keys && <> Lookups now use <strong style={{ color: colors.text.primary }}>{keyText(data.gridscan_keys.key)}</strong>.</>}
-            {zendesk && data?.zendesk_keys && <> Zendesk now uses <strong style={{ color: colors.text.primary }}>{keyText(data.zendesk_keys.key)}</strong>.</>}
-            {!scope && data?.key && <> Calls now use <strong style={{ color: colors.text.primary }}>{keyText(data.key)}</strong>
+            {!own && gridscan && data?.gridscan_keys && <> Lookups now use <strong style={{ color: colors.text.primary }}>{keyText(data.gridscan_keys.key)}</strong>.</>}
+            {!own && zendesk && data?.zendesk_keys && <> Zendesk now uses <strong style={{ color: colors.text.primary }}>{keyText(data.zendesk_keys.key)}</strong>.</>}
+            {!own && !scope && data?.key && <> Calls now use <strong style={{ color: colors.text.primary }}>{keyText(data.key)}</strong>
               {data.key.source === "server" ? " (the server-wide key, because this workspace has no key of its own)." : " (this workspace's own key)."}</>}
-            {discord && data?.discord_keys && <> Replies now use <strong style={{ color: colors.text.primary }}>{keyText(data.discord_keys.replies)}</strong>;
+            {!own && discord && data?.discord_keys && <> Replies now use <strong style={{ color: colors.text.primary }}>{keyText(data.discord_keys.replies)}</strong>;
               drafts use <strong style={{ color: colors.text.primary }}>{keyText(data.discord_keys.drafts)}</strong>.</>}
           </p>
         </div>
@@ -147,14 +155,15 @@ export default function KeyActivity({ instanceId, scope = "", style }) {
             {data.models.map((m) => <option key={m} value={m}>{MODEL_NAMES[m] || m}</option>)}
           </select>
         </div>
-        <ActivityTable rows={data.rows} />
+        <ActivityTable rows={data.rows} showWorkspace={mine} showKey={!own} />
         <p style={T.hint}>
           Costs are estimates from token counts and each model's price; the Anthropic Console has the actual bill.
-          Calls made before key tracking was added show the key as "Not recorded".{" "}
+          {own ? " Replies the bot writes by itself (in Discord, web chat and the API) aren't yours and aren't listed; calls from before 22 December 2026 weren't linked to a user."
+            : <> Calls made before key tracking was added show the key as "Not recorded".{" "}
           {discord ? "Drafts use the same key as the bot's live replies. Older drafts made by the retired Drafts agent show as \"Drafts agent's own key (before Draft Mode)\"."
             : gridscan ? "Answers the agent gives from its memory of the conversation make no model call and aren't listed."
             : zendesk ? "A ZD agent result is reused for a few minutes when the same ticket is opened again; reused results aren't charged and don't appear here."
-            : data.own_key_agents_note}
+            : data.own_key_agents_note}</>}
         </p>
       </>}
     </div>
