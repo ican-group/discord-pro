@@ -288,7 +288,9 @@ export default function AdminLayout() {
             display: "flex", alignItems: "center", justifyContent: "space-between",
             padding: "10px 0",
           }}>
-            <div style={{ minWidth: 0, flex: 1 }}>
+            <NavLink to="/admin/profile" data-testid="profile-link" title="My profile"
+              style={({ isActive }) => ({ minWidth: 0, flex: 1, textDecoration: "none", borderRadius: radius.sm, padding: "4px 6px", margin: "-4px -6px",
+                backgroundColor: isActive ? colors.bg.panel : "transparent" })}>
               <p style={{
                 fontFamily: fonts.body, fontSize: "12px", fontWeight: "500",
                 color: colors.text.primary, margin: 0,
@@ -298,8 +300,8 @@ export default function AdminLayout() {
                 fontFamily: fonts.mono, fontSize: "9px",
                 color: user?.role === "superadmin" ? colors.brand.light : colors.text.muted,
                 margin: "2px 0 0", textTransform: "uppercase", letterSpacing: "0.12em",
-              }}>{user?.role === "superadmin" ? "Admin" : "User"}</p>
-            </div>
+              }}>{user?.role === "superadmin" ? "Admin" : "User"} · My profile</p>
+            </NavLink>
             <button
               data-testid="logout-btn" onClick={handleLogout} title="Sign out"
               style={{

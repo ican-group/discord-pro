@@ -23,6 +23,7 @@ import base64
 import hmac
 import json
 import contextlib
+import contextvars
 from cryptography.fernet import Fernet, InvalidToken
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
@@ -331,6 +332,11 @@ def create_access_token(user_id: str, email: str, role: str) -> str:
     return jwt.encode(payload, JWT_SECRET, algorithm=JWT_ALGORITHM)
 
 
+# Spec 053: the dashboard user whose request is being answered, so a Claude call it makes is logged
+# against them (My profile). Set by get_current_user; None for the bot's own work.
+_usage_user: contextvars.ContextVar = contextvars.ContextVar("usage_user", default=None)
+
+
 async def get_current_user(
     authorization: Optional[str] = Header(None),
     bf_access_token: Optional[str] = Cookie(None)
@@ -345,6 +351,7 @@ async def get_current_user(
         raise HTTPException(status_code=401, detail="Not authenticated")
     try:
         payload = jwt.decode(token, JWT_SECRET, algorithms=[JWT_ALGORITHM])
+        _usage_user.set(payload["sub"])
         return {"id": payload["sub"], "email": payload["email"], "role": payload["role"]}
     except jwt.ExpiredSignatureError:
         raise HTTPException(status_code=401, detail="Token expired")
@@ -375,6 +382,19 @@ async def get_instance_access(
     x_instance_id: Optional[str] = Header(None, alias="X-Instance-ID"),
     current_user: dict = Depends(get_current_user)
 ) -> str:
+    return await _verify_instance_access(x_instance_id, current_user)
+
+
+USAGE_ADMIN_ONLY = "Only an administrator can see usage and activity."
+
+
+async def get_admin_instance_access(
+    x_instance_id: Optional[str] = Header(None, alias="X-Instance-ID"),
+    current_user: dict = Depends(get_current_user)
+) -> str:
+    """Spec 053: a workspace's overall usage and activity are for administrators only."""
+    if current_user["role"] != "superadmin":
+        raise HTTPException(status_code=403, detail=USAGE_ADMIN_ONLY)
     return await _verify_instance_access(x_instance_id, current_user)
 
 
@@ -1808,6 +1828,7 @@ async def _log_llm_usage(instance_id: str, session_id: str, platform: str,
             "key_source": key_source,
             "key_id": key_id,
             "key_last4": key_last4,
+            "user_id": _usage_user.get(),
             "task": task,
             "ref": ref,
         })
@@ -2121,6 +2142,7 @@ async def _discord_reply(instance_id: str, live_cfg: dict, user_text: str, sessi
 async def start_shared_discord_bot(token: str):
     """Start a single shared Discord client that routes messages to the correct instance."""
     global _shared_discord_client
+    _usage_user.set(None)  # spec 053: the bot's replies aren't the work of whoever (re)started it
 
     try:
         import discord
@@ -2364,6 +2386,7 @@ async def startup_event():
         await db.llm_usage.create_index([("instance_id", 1)])
         await db.llm_usage.create_index([("timestamp", -1)])
         await db.llm_usage.create_index([("key_id", 1), ("timestamp", -1)])
+        await db.llm_usage.create_index([("user_id", 1), ("timestamp", -1)])  # spec 053: My profile
         await db.users.create_index([("email", 1)], unique=True)
         await db.users.create_index([("id", 1)])
         await db.zendesk_oauth_requests.create_index("expires_at", expireAfterSeconds=0)
@@ -2969,13 +2992,13 @@ async def _agent_connection_check(instance_id: str) -> dict:
 
 
 @api_router.get("/api-integrations/activity")
-async def api_lookup_activity(instance_id: str = Depends(get_instance_access)):
+async def api_lookup_activity(instance_id: str = Depends(get_admin_instance_access)):
     docs = await db.api_lookup_log.find({"instance_id": instance_id}, {"_id": 0}).sort("at", -1).to_list(50)
     return {"activity": docs}
 
 
 @api_router.get("/api-integrations/usage")
-async def api_lookup_usage(days: int = 7, instance_id: str = Depends(get_instance_access)):
+async def api_lookup_usage(days: int = 7, instance_id: str = Depends(get_admin_instance_access)):
     """Lookups through GridScan Agent by request type, API and outcome, from the existing lookup log."""
     days = max(1, min(int(days), 30))
     since = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
@@ -3341,14 +3364,18 @@ async def _key_labels() -> dict:
 
 @api_router.get("/admin/key-activity")
 async def key_activity(instance_id: str = Depends(get_instance_access), task: Optional[str] = None,
-                       model: Optional[str] = None, limit: int = 200, scope: Optional[str] = None):
+                       model: Optional[str] = None, limit: int = 200, scope: Optional[str] = None,
+                       current_user: dict = Depends(get_current_user)):
     """This workspace's Claude calls in the last 30 days: when, what for, model, tokens, estimated
     cost and which key paid, plus the key its calls use now. scope=discord: Discord work only
-    (replies and drafts), with the keys Discord uses."""
+    (replies and drafts), with the keys Discord uses.
+    Spec 053: a regular user gets only the calls they started, without key details."""
+    admin = current_user["role"] == "superadmin"
     config = await db.bot_config.find_one({"instance_id": instance_id}, {"_id": 0}) or {}
-    rows = await db.llm_usage.find(
-        {"instance_id": instance_id, "timestamp": {"$gte": key_usage.since(KEY_ACTIVITY_DAYS)}}, _USAGE_FIELDS,
-    ).sort("timestamp", -1).to_list(5000)
+    query = {"instance_id": instance_id, "timestamp": {"$gte": key_usage.since(KEY_ACTIVITY_DAYS)}}
+    if not admin:
+        query["user_id"] = current_user["id"]
+    rows = await db.llm_usage.find(query, _USAGE_FIELDS).sort("timestamp", -1).to_list(5000)
     labels = await _key_labels()
     activity = [key_usage.activity_row(r, labels) for r in rows]
     discord_keys = zendesk_keys = gridscan_keys = None
@@ -3363,6 +3390,8 @@ async def key_activity(instance_id: str = Depends(get_instance_access), task: Op
         dcfg = await db.discord_config.find_one({"instance_id": instance_id}, {"_id": 0}) or {}
         discord_keys = key_usage.discord_keys_in_use(dcfg, config)
     shown = [a for a in activity if (not task or a["task"] == task) and (not model or a["model"] == model)]
+    if not admin:
+        return {**_own_activity(activity, shown, limit), "mine": True}
     return {
         "key": key_usage.workspace_key(config),
         "totals": key_usage.totals(activity),
@@ -3416,6 +3445,36 @@ async def send_test_email(body: TestEmailBody, current_user: dict = Depends(requ
         raise HTTPException(status_code=502, detail=f"Resend didn't send it: {e}")
     logger.info(f"Test email sent to {to}")
     return {"sent": True, "to": to, "from": FROM_EMAIL, "id": (result or {}).get("id") if isinstance(result, dict) else None}
+
+
+@api_router.get("/me/usage")
+async def my_usage(current_user: dict = Depends(get_current_user), task: Optional[str] = None,
+                   model: Optional[str] = None, limit: int = 200):
+    """Spec 053: the Claude calls this user started in the last 30 days (My profile), in the
+    workspaces they can still access. No key details."""
+    query = {} if current_user["role"] == "superadmin" else {"assigned_user_ids": current_user["id"]}
+    names = {i["id"]: i.get("name") or i["id"] for i in
+             await db.bot_instances.find(query, {"_id": 0, "id": 1, "name": 1}).to_list(1000)}
+    rows = await db.llm_usage.find(
+        {"user_id": current_user["id"], "instance_id": {"$in": list(names)},
+         "timestamp": {"$gte": key_usage.since(KEY_ACTIVITY_DAYS)}}, _USAGE_FIELDS,
+    ).sort("timestamp", -1).to_list(5000)
+    activity = [{**key_usage.activity_row(r, {}), "workspace": names.get(r.get("instance_id"))} for r in rows]
+    shown = [a for a in activity if (not task or a["task"] == task) and (not model or a["model"] == model)]
+    return _own_activity(activity, shown, limit)
+
+
+def _own_activity(activity: list, shown: list, limit: int) -> dict:
+    """A user's own calls (spec 053): totals, filters and rows, with no key details."""
+    def strip(a):
+        return {k: v for k, v in a.items() if k not in ("key_source", "key_last4", "key_label")}
+    return {
+        "totals": key_usage.totals(activity),
+        "tasks": [{"value": t, "label": key_usage.TASK_LABELS[t]} for t in key_usage.TASK_LABELS
+                  if any(a["task"] == t for a in activity)],
+        "models": sorted({a["model"] for a in activity if a["model"]}),
+        "rows": [strip(a) for a in shown[:max(1, min(limit, KEY_ACTIVITY_ROWS))]],
+    }
 
 
 @api_router.get("/admin/keys")

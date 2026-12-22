@@ -192,9 +192,11 @@ function AppCredentialsPanel() {
 
 export default function DiscordSettings() {
   const { user, selectedInstance } = useAuth();
+  // Spec 053: everyone sees Usage & activity; a regular user sees only the calls they started.
+  const tabs = TABS;
   const instanceId = selectedInstance?.id;
   const [searchParams, setSearchParams] = useSearchParams();
-  const [tab, setTabState] = useState(() => (TABS.some(t => t.id === searchParams.get("tab")) ? searchParams.get("tab") : "behavior"));
+  const [tab, setTabState] = useState(() => (tabs.some(t => t.id === searchParams.get("tab")) ? searchParams.get("tab") : "behavior"));
   const setTab = (id) => { setTabState(id); setSearchParams(id === "behavior" ? {} : { tab: id }, { replace: true }); };
   const [draftOpen, setDraftOpen] = useState(false);
   const [takeoverOpen, setTakeoverOpen] = useState(false);
@@ -374,7 +376,7 @@ export default function DiscordSettings() {
       </div>
 
       {/* Tabs */}
-      <TabBar label="Discord Settings" tabs={TABS} value={tab} onChange={setTab} testPrefix="discord-tab" />
+      <TabBar label="Discord Settings" tabs={tabs} value={tab} onChange={setTab} testPrefix="discord-tab" />
 
       {tab === "behavior" && (
         <div style={{ marginTop: "30px" }}>

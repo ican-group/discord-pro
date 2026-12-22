@@ -23,6 +23,7 @@ import VerifyEmail from "@/pages/VerifyEmail";
 import InstanceSelect from "@/pages/InstanceSelect";
 import Instances from "@/pages/Instances";
 import Users from "@/pages/Users";
+import Profile from "@/pages/Profile";
 import ForgotPassword from "@/pages/ForgotPassword";
 import ResetPassword from "@/pages/ResetPassword";
 import Docs from "@/pages/Docs";
@@ -79,6 +80,7 @@ function AppRoutes() {
         <Route path="embed" element={<EmbedCode />} />
         <Route path="instances" element={<AdminOnlyRoute><Instances /></AdminOnlyRoute>} />
         <Route path="users" element={<AdminOnlyRoute><Users /></AdminOnlyRoute>} />
+        <Route path="profile" element={<Profile />} />
       </Route>
 
       {/* Public chat pages */}

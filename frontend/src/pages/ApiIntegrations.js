@@ -147,10 +147,14 @@ function AuthenticationOverview({ agent }) {
 // API Integrations: the bot's Cardano blockchain and knowledge requests, through Gridscan API Agent V2.
 // Bot access saves as soon as it's switched, so this page has no Save button.
 export default function ApiIntegrations() {
-  const { selectedInstance } = useAuth();
+  const { user, selectedInstance } = useAuth();
+  // Spec 053: everyone sees Usage & activity; a regular user sees only the calls they started. The lookup
+  // log (Recent Lookups, lookup counts) is the bot's work for members, so it stays with administrators.
+  const admin = user?.role === "superadmin";
+  const tabs = admin ? TABS : TABS.filter((t) => t.id !== "lookups");
   const instanceId = selectedInstance?.id;
   const [searchParams, setSearchParams] = useSearchParams();
-  const [tab, setTabState] = useState(() => (TABS.some(t => t.id === searchParams.get("tab")) ? searchParams.get("tab") : "access"));
+  const [tab, setTabState] = useState(() => (tabs.some(t => t.id === searchParams.get("tab")) ? searchParams.get("tab") : "access"));
   const setTab = (t) => { setTabState(t); setSearchParams(t === "access" ? {} : { tab: t }, { replace: true }); };
   const [state, setState] = useState(null);
   const [agent, setAgent] = useState(null);
@@ -201,7 +205,7 @@ export default function ApiIntegrations() {
         <OutlineButton icon={ListTree} onClick={() => setTab("lookups")} testId="view-lookups-btn">View lookups</OutlineButton>
       </SummaryBar>
 
-      <TabBar label="API Integrations" tabs={TABS} value={tab} onChange={setTab} testPrefix="api-tab" />
+      <TabBar label="API Integrations" tabs={tabs} value={tab} onChange={setTab} testPrefix="api-tab" />
 
       {!state ? <p style={{ ...T.sectionSub, marginTop: "30px" }}><Loader2 size={14} className="animate-spin" /> Loading…</p> : <>
         {tab === "access" && (
@@ -248,7 +252,7 @@ export default function ApiIntegrations() {
           </div>
         )}
 
-        {tab === "lookups" && (
+        {tab === "lookups" && admin && (
           <div style={{ marginTop: "30px", ...TAB_SCALE }} data-testid="api-lookups-tab">
             <RecentLookups instanceId={instanceId} reloadKey={version} />
           </div>
@@ -263,7 +267,7 @@ export default function ApiIntegrations() {
 
         {tab === "usage" && (
           <div style={{ marginTop: "30px", ...TAB_SCALE }} data-testid="api-usage-tab">
-            <LookupUsage instanceId={instanceId} reloadKey={version} />
+            {admin && <LookupUsage instanceId={instanceId} reloadKey={version} />}
             <KeyActivity key={`activity-${instanceId}-${version}`} instanceId={instanceId} scope="gridscan" />
           </div>
         )}
