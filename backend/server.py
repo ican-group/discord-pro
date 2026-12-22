@@ -3344,7 +3344,8 @@ KEY_ACTIVITY_DAYS = 30
 KEY_ACTIVITY_ROWS = 500
 _USAGE_FIELDS = {"_id": 0, "timestamp": 1, "instance_id": 1, "session_id": 1, "platform": 1, "model_used": 1,
                  "model_attempted": 1, "input_tokens": 1, "output_tokens": 1, "success": 1, "error_type": 1,
-                 "used_fallback": 1, "key_source": 1, "key_id": 1, "key_last4": 1, "task": 1, "ref": 1}
+                 "used_fallback": 1, "key_source": 1, "key_id": 1, "key_last4": 1, "task": 1, "ref": 1,
+                 "user_id": 1}
 
 
 async def _discord_key_configs() -> list:
@@ -3365,11 +3366,13 @@ async def _key_labels() -> dict:
 @api_router.get("/admin/key-activity")
 async def key_activity(instance_id: str = Depends(get_instance_access), task: Optional[str] = None,
                        model: Optional[str] = None, limit: int = 200, scope: Optional[str] = None,
-                       current_user: dict = Depends(get_current_user)):
+                       current_user: dict = Depends(get_current_user), user: Optional[str] = None):
     """This workspace's Claude calls in the last 30 days: when, what for, model, tokens, estimated
     cost and which key paid, plus the key its calls use now. scope=discord: Discord work only
     (replies and drafts), with the keys Discord uses.
-    Spec 053: a regular user gets only the calls they started, without key details."""
+    Spec 053: a regular user gets only the calls they started, without key details; spec 055: and
+    with every cost 0. Administrators also get who started each call, cost by user, and user=<id>
+    (or "bot" for the bot's own work) to filter the rows."""
     admin = current_user["role"] == "superadmin"
     config = await db.bot_config.find_one({"instance_id": instance_id}, {"_id": 0}) or {}
     query = {"instance_id": instance_id, "timestamp": {"$gte": key_usage.since(KEY_ACTIVITY_DAYS)}}
@@ -3391,10 +3394,17 @@ async def key_activity(instance_id: str = Depends(get_instance_access), task: Op
         discord_keys = key_usage.discord_keys_in_use(dcfg, config)
     shown = [a for a in activity if (not task or a["task"] == task) and (not model or a["model"] == model)]
     if not admin:
-        return {**_own_activity(activity, shown, limit), "mine": True}
+        return {**_own_activity(activity, shown, limit, show_cost=False), "mine": True}
+    names = await _user_names({a["user_id"] for a in activity if a.get("user_id")})
+    activity = [{**a, "user": names.get(a["user_id"]) if a.get("user_id") else None} for a in activity]
+    shown = [a for a in activity if (not task or a["task"] == task) and (not model or a["model"] == model)
+             and (not user or (a.get("user_id") or "bot") == user)]
     return {
         "key": key_usage.workspace_key(config),
         "totals": key_usage.totals(activity),
+        "by_model": key_usage.totals_by_model(activity),
+        "by_user": [{**t, "user": names.get(t["user_id"]) if t["user_id"] else None}
+                    for t in key_usage.totals_by(activity, "user_id")],
         "tasks": [{"value": t, "label": key_usage.TASK_LABELS[t]} for t in key_usage.TASK_LABELS
                   if any(a["task"] == t for a in activity)],
         "models": sorted({a["model"] for a in activity if a["model"]}),
@@ -3461,15 +3471,29 @@ async def my_usage(current_user: dict = Depends(get_current_user), task: Optiona
     ).sort("timestamp", -1).to_list(5000)
     activity = [{**key_usage.activity_row(r, {}), "workspace": names.get(r.get("instance_id"))} for r in rows]
     shown = [a for a in activity if (not task or a["task"] == task) and (not model or a["model"] == model)]
-    return _own_activity(activity, shown, limit)
+    return _own_activity(activity, shown, limit, show_cost=current_user["role"] == "superadmin")
 
 
-def _own_activity(activity: list, shown: list, limit: int) -> dict:
-    """A user's own calls (spec 053): totals, filters and rows, with no key details."""
+async def _user_names(ids: set) -> dict:
+    """user id -> the name shown for them (username, else email), for administrators' views (spec 055)."""
+    if not ids:
+        return {}
+    return {u["id"]: u.get("username") or u.get("email") or u["id"] for u in
+            await db.users.find({"id": {"$in": list(ids)}}, {"_id": 0, "id": 1, "username": 1, "email": 1}).to_list(1000)}
+
+
+def _own_activity(activity: list, shown: list, limit: int, show_cost: bool = True) -> dict:
+    """A user's own calls (spec 053): totals, filters and rows, with no key details. show_cost=False
+    (spec 055, regular users for now): tokens as usual, every cost 0."""
+    if not show_cost:
+        activity = [key_usage.without_cost(a) for a in activity]
+        shown = [key_usage.without_cost(a) for a in shown]
+
     def strip(a):
         return {k: v for k, v in a.items() if k not in ("key_source", "key_last4", "key_label")}
     return {
         "totals": key_usage.totals(activity),
+        "by_model": key_usage.totals_by_model(activity),
         "tasks": [{"value": t, "label": key_usage.TASK_LABELS[t]} for t in key_usage.TASK_LABELS
                   if any(a["task"] == t for a in activity)],
         "models": sorted({a["model"] for a in activity if a["model"]}),
@@ -3506,8 +3530,9 @@ async def key_activity_by_key(key_id: str, current_user: dict = Depends(require_
     names = {i["id"]: i.get("name") or i["id"] for i in
              await db.bot_instances.find({}, {"_id": 0, "id": 1, "name": 1}).to_list(1000)}
     labels = await _key_labels()
-    return {"rows": [{**key_usage.activity_row(r, labels), "workspace": names.get(r.get("instance_id"))}
-                     for r in rows]}
+    users = await _user_names({r.get("user_id") for r in rows if r.get("user_id")})
+    return {"rows": [{**key_usage.activity_row(r, labels), "workspace": names.get(r.get("instance_id")),
+                      "user": users.get(r.get("user_id"))} for r in rows]}
 
 
 @api_router.put("/admin/bot-config")

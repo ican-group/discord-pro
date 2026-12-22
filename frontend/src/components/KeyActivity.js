@@ -53,7 +53,54 @@ function Totals({ totals }) {
   );
 }
 
-export function ActivityTable({ rows, showWorkspace = false, showKey = true }) {
+const BOT = "bot";  // the user filter's value for calls the bot made by itself (no user)
+
+// Requests, tokens and estimated cost per group, for today, 7 and 30 days. Clicking a row filters the calls
+// below to it; clicking it again clears the filter. Spec 054: per model; spec 055: per user (administrators).
+function Breakdown({ title, rows, field, name, selected, onSelect, testId }) {
+  if (!rows?.length) return null;
+  const cell = (t) => (
+    <>
+      <span style={{ display: "block", fontFamily: fonts.mono, fontSize: "12px", color: colors.text.primary }}>{money(t?.cost)}</span>
+      <span style={{ fontFamily: fonts.body, fontSize: "11px", color: colors.text.secondary }}>
+        {num(t?.requests)} req · {num(t?.input_tokens)} / {num(t?.output_tokens)} tok{t?.unpriced ? ` · ${t.unpriced} unpriced` : ""}
+      </span>
+    </>
+  );
+  return (
+    <div style={{ overflowX: "auto", marginBottom: "16px" }} data-testid={testId}>
+      <p style={{ ...T.monoLabel, margin: "0 0 8px" }}>{title}</p>
+      <table style={{ width: "100%", borderCollapse: "collapse" }}>
+        <thead>
+          <tr>
+            <th style={T.th}>{field === "model" ? "Model" : "User"}</th>
+            {PERIODS.map(([key, label]) => <th key={key} style={{ ...T.th, textAlign: "right" }}>{label}</th>)}
+          </tr>
+        </thead>
+        <tbody>
+          {rows.map((m) => {
+            const value = field === "model" ? m.model : (m.user_id || BOT);
+            const active = Boolean(value) && selected === value;
+            return (
+              <tr key={value || "none"} onClick={() => value && onSelect(active ? "" : value)}
+                title={value ? (active ? "Show every call" : "Show only these calls") : undefined}
+                style={{ cursor: value ? "pointer" : "default", backgroundColor: active ? colors.bg.panel : "transparent" }}
+                data-testid={`${field}-row-${value || "none"}`}>
+                <td style={{ ...T.td, whiteSpace: "nowrap", fontWeight: 600 }}>{name(m)}</td>
+                {PERIODS.map(([key]) => <td key={key} style={{ ...T.td, textAlign: "right" }}>{cell(m[key])}</td>)}
+              </tr>
+            );
+          })}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
+// No user: the bot's own work, or any call from before 22 December 2026 (when users started being recorded).
+const userName = (r) => (r.user_id ? (r.user || "Unknown user") : "Bot / not recorded");
+
+export function ActivityTable({ rows, showWorkspace = false, showKey = true, showUser = false }) {
   if (!rows?.length) return <p style={T.sectionSub}>No Claude calls in the last 30 days.</p>;
   return (
     <div style={{ overflowX: "auto", maxHeight: "520px", overflowY: "auto" }}>
@@ -62,6 +109,7 @@ export function ActivityTable({ rows, showWorkspace = false, showKey = true }) {
           <tr>
             <th style={T.th}>Date and time</th>
             {showWorkspace && <th style={T.th}>Workspace</th>}
+            {showUser && <th style={T.th}>Started by</th>}
             <th style={T.th}>Work done</th>
             <th style={T.th}>Model</th>
             <th style={{ ...T.th, textAlign: "right" }}>Tokens in / out</th>
@@ -74,6 +122,7 @@ export function ActivityTable({ rows, showWorkspace = false, showKey = true }) {
             <tr key={`${r.timestamp}-${i}`}>
               <td style={{ ...T.td, whiteSpace: "nowrap", fontFamily: fonts.mono, fontSize: "11px" }}>{new Date(r.timestamp).toLocaleString()}</td>
               {showWorkspace && <td style={T.td}>{r.workspace || r.instance_id}</td>}
+              {showUser && <td style={{ ...T.td, whiteSpace: "nowrap", color: r.user_id ? colors.text.primary : colors.text.muted }}>{userName(r)}</td>}
               <td style={T.td}>
                 {r.work}
                 {!r.success && <span style={{ color: colors.brand.error, marginLeft: 6 }}>failed{r.error_type ? ` (${r.error_type})` : ""}</span>}
@@ -103,6 +152,7 @@ export default function KeyActivity({ instanceId, scope = "", style, mine = fals
   const [error, setError] = useState("");
   const [task, setTask] = useState("");
   const [model, setModel] = useState("");
+  const [userFilter, setUserFilter] = useState("");
   const [reload, setReload] = useState(0);
 
   useEffect(() => {
@@ -110,10 +160,11 @@ export default function KeyActivity({ instanceId, scope = "", style, mine = fals
     if (task) params.set("task", task);
     if (model) params.set("model", model);
     if (scope) params.set("scope", scope);
+    if (userFilter && !own) params.set("user", userFilter);
     setError("");
     api.get(`${mine ? "/me/usage" : "/admin/key-activity"}?${params}`).then(({ data }) => setData(data))
       .catch(() => setError(mine ? "Couldn’t load your usage." : "Couldn’t load the API key activity."));
-  }, [instanceId, task, model, reload, scope, mine]);
+  }, [instanceId, task, model, reload, scope, mine, userFilter]); // eslint-disable-line react-hooks/exhaustive-deps
   const discord = scope === "discord";
   const zendesk = scope === "zendesk";
   const gridscan = scope === "gridscan";
@@ -145,6 +196,10 @@ export default function KeyActivity({ instanceId, scope = "", style, mine = fals
       {error && <p role="alert">{error}</p>}
       {data && <>
         <Totals totals={data.totals} />
+        <Breakdown title="Cost by model" rows={data.by_model} field="model" testId="model-breakdown"
+          name={(m) => (m.model ? (MODEL_NAMES[m.model] || m.model) : "Not recorded")} selected={model} onSelect={setModel} />
+        {!own && <Breakdown title="Cost by user" rows={data.by_user} field="user_id" testId="user-breakdown"
+          name={userName} selected={userFilter} onSelect={setUserFilter} />}
         <div style={{ display: "flex", flexWrap: "wrap", gap: "8px", marginBottom: "12px" }}>
           <select value={task} onChange={(e) => setTask(e.target.value)} style={{ ...T.input, width: "auto" }} aria-label="Agent or feature">
             <option value="">All agents and features</option>
@@ -154,8 +209,14 @@ export default function KeyActivity({ instanceId, scope = "", style, mine = fals
             <option value="">All models</option>
             {data.models.map((m) => <option key={m} value={m}>{MODEL_NAMES[m] || m}</option>)}
           </select>
+          {!own && data.by_user && (
+            <select value={userFilter} onChange={(e) => setUserFilter(e.target.value)} style={{ ...T.input, width: "auto" }} aria-label="User">
+              <option value="">All users and the bot</option>
+              {data.by_user.map((u) => <option key={u.user_id || BOT} value={u.user_id || BOT}>{userName(u)}</option>)}
+            </select>
+          )}
         </div>
-        <ActivityTable rows={data.rows} showWorkspace={mine} showKey={!own} />
+        <ActivityTable rows={data.rows} showWorkspace={mine} showKey={!own} showUser={!own} />
         <p style={T.hint}>
           Costs are estimates from token counts and each model's price; the Anthropic Console has the actual bill.
           {own ? " Replies the bot writes by itself (in Discord, web chat and the API) aren't yours and aren't listed; calls from before 22 December 2026 weren't linked to a user."

@@ -158,7 +158,7 @@ export default function ApiKeys() {
         <div style={{ ...T.card, marginTop: "24px", ...TAB_SCALE }} data-testid="api-key-activity">
           <p style={T.sectionTitle}>Activity for {keyText(selected)}</p>
           <p style={T.sectionSub}>The latest calls made with this key in the last 30 days, across workspaces.</p>
-          {rows ? <ActivityTable rows={rows} showWorkspace /> : <p style={T.sectionSub}>Loading…</p>}
+          {rows ? <ActivityTable rows={rows} showWorkspace showUser /> : <p style={T.sectionSub}>Loading…</p>}
         </div>
       )}
 
