@@ -489,6 +489,13 @@ ALTER TABLE knowledge_sources_index
 CREATE UNIQUE INDEX IF NOT EXISTS idx_ki_import_key
     ON knowledge_sources_index (instance_id, import_key)
     WHERE import_key IS NOT NULL;
+
+-- Spec 056: bumped on every Knowledge Base change, so cached ZD agent analyses go stale.
+CREATE TABLE IF NOT EXISTS kb_revisions (
+    instance_id TEXT PRIMARY KEY,
+    revision    BIGINT NOT NULL DEFAULT 0,
+    changed_at  TEXT NOT NULL
+);
 """
 
 # One row per part of a knowledge base entry (spec 008). Parts follow their entry:
@@ -838,6 +845,38 @@ async def upsert_knowledge_source_to_paradedb(source: dict, embed: bool = True) 
             source.get("import_key"),
         )
         source["parts"] = await _write_source_chunks(conn, source["id"], chunk_rows)
+    await _kb_bump_revision(source.get("instance_id"))
+
+
+# Spec 056: a workspace's Knowledge Base revision. Every entry write goes through
+# upsert_knowledge_source_to_paradedb, _pg_update_source or _pg_delete_source, which bump it; the
+# revision is part of the ZD agent cache key, so a change makes cached analyses stale. Raw SQL that
+# bypasses these helpers doesn't bump it. Category renames don't either: categories are never shown
+# to the bot or agents (spec 043).
+async def _kb_bump_revision(instance_id: Optional[str]) -> None:
+    if not instance_id or _paradedb_pool is None:
+        return
+    try:
+        async with _paradedb_pool.acquire() as conn:
+            await conn.execute(
+                """INSERT INTO kb_revisions (instance_id, revision, changed_at) VALUES ($1, 1, $2)
+                   ON CONFLICT (instance_id) DO UPDATE
+                   SET revision = kb_revisions.revision + 1, changed_at = EXCLUDED.changed_at""",
+                instance_id, datetime.now(timezone.utc).isoformat())
+    except Exception as e:  # the entry write itself succeeded
+        logger.warning(f"kb revision bump failed instance={instance_id}: {e}")
+
+
+async def _kb_revision(instance_id: str) -> int:
+    if _paradedb_pool is None:
+        return 0
+    try:
+        async with _paradedb_pool.acquire() as conn:
+            return int(await conn.fetchval(
+                "SELECT revision FROM kb_revisions WHERE instance_id = $1", instance_id) or 0)
+    except Exception as e:
+        logger.warning(f"kb revision read failed instance={instance_id}: {e}")
+        return 0
 
 
 async def delete_knowledge_source_from_paradedb(source_id: str) -> None:
@@ -925,6 +964,8 @@ async def _pg_update_source(source_id: str, instance_id: str, fields: dict) -> d
         )
     if row and ("content" in fields or "title" in fields):
         await _index_source_chunks(dict(row))
+    if row:
+        await _kb_bump_revision(instance_id)
     return _pg_row_to_dict(row) if row else None
 
 
@@ -934,6 +975,8 @@ async def _pg_delete_source(source_id: str, instance_id: str) -> bool:
             "DELETE FROM knowledge_sources_index WHERE id = $1 AND instance_id = $2",
             source_id, instance_id,
         )
+    if result == "DELETE 1":
+        await _kb_bump_revision(instance_id)
     return result == "DELETE 1"
 
 
@@ -6064,7 +6107,8 @@ def _zendesk_bot_settings_prompt(config: dict, task: str) -> str:
 
 
 @api_router.post("/zendesk/tickets/{ticket_id}/summary")
-async def zendesk_ticket_summary(ticket_id: int, instance_id: str = Depends(get_instance_access)):
+async def zendesk_ticket_summary(ticket_id: int, instance_id: str = Depends(get_instance_access),
+                                 fresh: bool = False):
     ticket = await _zendesk_ticket_request(instance_id, ticket_id)
     history = await _zendesk_ticket_history(instance_id, ticket_id)
     text = "\n\n".join(
@@ -6076,10 +6120,10 @@ async def zendesk_ticket_summary(ticket_id: int, instance_id: str = Depends(get_
         return {"summary": "This ticket has no conversation text to summarize.", "partial": False}
     config = await db.bot_config.find_one({"instance_id": instance_id}) or {}
     if ticketagent.uses_agent(config):  # spec 027: the whole thread, read once by the external agent
-        result = await _ticket_agent_analysis(instance_id, ticket, history, config)
+        result = await _ticket_agent_analysis(instance_id, ticket, history, config, fresh=fresh)
         return {"summary": (result.get("summary") or "").strip(), "partial": False, "solution": "",
                 "requester_comment_id": _zendesk_requester_comment(ticket, history),
-                "engine": ticketagent.ENGINE_EXTERNAL}
+                "engine": ticketagent.ENGINE_EXTERNAL, "analyzed_at": result.get("analyzed_at")}
 
     partial = len(text) > 48000
     if partial:
@@ -6235,9 +6279,11 @@ async def zendesk_kb_entries(q: str = Query("", max_length=300), instance_id: st
 _ticket_agent_cache = ticketagent.AnalysisCache()
 
 
-async def _ticket_agent_analysis(instance_id: str, ticket: dict, history: list[dict], config: dict) -> dict:
+async def _ticket_agent_analysis(instance_id: str, ticket: dict, history: list[dict], config: dict,
+                                 fresh: bool = False) -> dict:
     """Spec 027: one external agent run per ticket thread state and settings, shared by the
-    summary and the draft. Claude usage is logged like built-in Zendesk calls."""
+    summary and the draft. Claude usage is logged like built-in Zendesk calls. Spec 056: a
+    Knowledge Base change starts a new analysis; fresh=True (Regenerate) runs one now."""
     model = _current_model_id(config.get("model"))
     own_key, key_source = key_usage.zendesk_api_key(config)
     api_key = own_key or os.environ.get("ANTHROPIC_API_KEY") or os.environ.get("CLAUDE_API_KEY", "")
@@ -6249,8 +6295,11 @@ async def _ticket_agent_analysis(instance_id: str, ticket: dict, history: list[d
         {"state": _zendesk_spam_state(spam_doc), "reason": (spam_doc or {}).get("reason") or ""},
         own_source_ids=await _zendesk_own_entry_ids(instance_id, ticket["id"]))
     try:
-        result, fresh = await _ticket_agent_cache.get_or_run(
-            ticketagent.cache_key(payload), lambda: ticketagent.analyze(payload))
+        async def run() -> dict:
+            result = await ticketagent.analyze(payload)
+            return {**result, "analyzed_at": result.get("analyzed_at") or datetime.now(timezone.utc).isoformat()}
+        result, ran = await _ticket_agent_cache.get_or_run(
+            ticketagent.cache_key(payload, await _kb_revision(instance_id)), run, fresh=fresh)
     except ticketagent.TicketAgentError as e:
         logger.error(f"ticket agent failed instance={instance_id} ticket={ticket.get('id')}: {e}")
         await _log_llm_usage(instance_id, f"ticket-agent-failed-{uuid.uuid4()}", "zendesk", payload.get("model") or "",
@@ -6258,7 +6307,7 @@ async def _ticket_agent_analysis(instance_id: str, ticket: dict, history: list[d
                              task="ticket_agent", ref=str(ticket.get("id")))
         _ticket_agent_errors[instance_id] = {"at": datetime.now(timezone.utc).isoformat(), "error": str(e)[:300]}
         raise HTTPException(502, str(e)) from e
-    if fresh:
+    if ran:
         in_tok, out_tok = ticketagent.usage(result)
         await _log_llm_usage(instance_id, f"ticket-agent-{result.get('run_id')}", "zendesk",
                              result.get("model") or payload.get("model"), payload.get("model") or result.get("model"),

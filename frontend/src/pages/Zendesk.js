@@ -154,6 +154,15 @@ function SuggestedReply({ instanceId, ticketId, summary, summaryReady, canPostNo
   );
 }
 
+// When the ZD agent's analysis was made (spec 056): the time today, otherwise the date and time.
+function analysisTime(iso) {
+  const when = new Date(iso);
+  if (Number.isNaN(when.getTime())) return "an unknown time";
+  const time = when.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  return when.toDateString() === new Date().toDateString() ? time
+    : `${when.toLocaleDateString([], { day: "numeric", month: "short" })} ${time}`;
+}
+
 function KbStatus({ status }) {
   if (!status) return null;
   return status.ok
@@ -179,6 +188,10 @@ function ZendeskTicketHistory({ instanceId, ticket, canPostNotes, onSummaryPoste
   const [kbSummary, setKbSummary] = useState("");
   const kbSummaryEdited = useRef(false);
   const [summaryKbStatus, setSummaryKbStatus] = useState(null);
+  // Spec 056: Regenerate runs a fresh ZD agent analysis; a new replyRound clears any suggested reply.
+  const [regenerating, setRegenerating] = useState(false);
+  const [regenerateError, setRegenerateError] = useState("");
+  const [replyRound, setReplyRound] = useState(0);
   const solved = SOLVED_STATUSES.includes(ticket.status);
   const canSaveSolution = SOLUTION_STATUSES.includes(ticket.status);
   const markedSpam = spam?.state === "spam";
@@ -208,6 +221,31 @@ function ZendeskTicketHistory({ instanceId, ticket, canPostNotes, onSummaryPoste
 
     return () => controller.abort();
   }, [instanceId, ticket.id]);
+
+  async function regenerate() {
+    if (kbSummaryEdited.current && !window.confirm("Replace your edited summary with the new one?")) return;
+    setRegenerating(true);
+    setRegenerateError("");
+    try {
+      const { data: result } = await api.post(`/zendesk/tickets/${ticket.id}/summary`, null, {
+        headers: { "X-Instance-ID": instanceId }, params: { fresh: true },
+      });
+      setSummary(result);
+      setSummaryError("");
+      kbSummaryEdited.current = false;
+      setKbSummary(result.summary || "");
+      if (!solutionEdited.current) setSolution(result.solution || "");
+      setPosted(false);
+      setPostError("");
+      setSummaryKbStatus(null);
+      setReplyRound((value) => value + 1);
+    } catch (error) {
+      const detail = error.response?.data?.detail;
+      setRegenerateError(typeof detail === "string" ? detail : "Couldn’t regenerate the analysis. Try again.");
+    } finally {
+      setRegenerating(false);
+    }
+  }
 
   async function postSummary() {
     setPosting(true);
@@ -306,11 +344,23 @@ function ZendeskTicketHistory({ instanceId, ticket, canPostNotes, onSummaryPoste
           <h4 style={{ ...T.sectionTitle, color: "#a9d0ff" }}>AI ticket summary</h4>
           {summaryError && <p role="alert">{summaryError}</p>}
           {!summary && !summaryError && <p role="status">Summarizing ticket…</p>}
+          {summary?.analyzed_at && (
+            <div style={{ display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap", marginBottom: 8 }}>
+              <span style={{ ...T.hint, marginTop: 0 }} data-testid="analysis-time">
+                {regenerating ? "Regenerating…" : `Analysis from ${analysisTime(summary.analyzed_at)}`}
+              </span>
+              <button type="button" style={T.btnGhost} onClick={regenerate} disabled={regenerating || posting}
+                data-testid="regenerate-analysis-btn" title="Run a fresh analysis with the current Knowledge Base">
+                <RefreshCw size={11} /> Regenerate
+              </button>
+            </div>
+          )}
+          {regenerateError && <p role="alert">{regenerateError}</p>}
           {summary?.partial && <p style={T.sectionSub}>Summary based on the beginning and latest part of this long conversation.</p>}
           {summary && (
             <>
               <textarea aria-label="AI ticket summary" style={{ ...T.textarea, width: "100%" }} rows={10}
-                value={kbSummary} disabled={posting} data-testid="ai-summary-text"
+                value={kbSummary} disabled={posting || regenerating} data-testid="ai-summary-text"
                 onChange={(event) => {
                   kbSummaryEdited.current = true;
                   setKbSummary(event.target.value);
@@ -318,7 +368,7 @@ function ZendeskTicketHistory({ instanceId, ticket, canPostNotes, onSummaryPoste
                   setSummaryKbStatus(null);
                 }} />
               <button type="button" style={{ ...T.btnPrimary, marginTop: 12 }}
-                disabled={!canPostNotes || posting || posted || !kbSummary.trim()}
+                disabled={!canPostNotes || posting || posted || regenerating || !kbSummary.trim()}
                 onClick={postSummary}>
                 {posted ? "Summary posted" : posting ? "Posting summary…" : "Post summary as internal note"}
               </button>
@@ -331,8 +381,8 @@ function ZendeskTicketHistory({ instanceId, ticket, canPostNotes, onSummaryPoste
         </section>
       )}
       {history !== null && (
-        <SuggestedReply key={ticket.id} instanceId={instanceId} ticketId={ticket.id} summary={kbSummary}
-          summaryReady={Boolean(summary || summaryError)} canPostNotes={canPostNotes} onPosted={refreshAfterNote}
+        <SuggestedReply key={`${ticket.id}-${replyRound}`} instanceId={instanceId} ticketId={ticket.id} summary={kbSummary}
+          summaryReady={Boolean((summary || summaryError) && !regenerating)} canPostNotes={canPostNotes} onPosted={refreshAfterNote}
           onSaveToKb={saveToKb} />
       )}
       {history !== null && (
