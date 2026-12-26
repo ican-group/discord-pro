@@ -147,13 +147,15 @@ def discord_keys_in_use(discord_config: Optional[Dict[str, Any]], bot_config: Op
 
 
 def estimate_cost(model: Optional[str], input_tokens: int, output_tokens: int,
-                  cache_read: int = 0, cache_write: int = 0) -> Optional[float]:
+                  cache_read: int = 0, cache_write: int = 0, largest_prompt: int = 0) -> Optional[float]:
     """Estimated cost in dollars. input_tokens includes any cache_read and cache_write tokens (as the
-    GridScan agent reports them); those are priced at the cache rates, the rest at the input price."""
+    GridScan agent reports them); those are priced at the cache rates, the rest at the input price.
+    largest_prompt: for a row that sums several requests (a GridScan lookup's rounds), the biggest single
+    request, which decides Haiku 5.5's price tier (it applies per request); else input_tokens is used."""
     prices = MODEL_PRICES.get(model or "")
     if not prices:
         return None
-    if model == "claude-haiku-5-5" and (input_tokens or 0) > HAIKU_55_LONG_PROMPT:
+    if model == "claude-haiku-5-5" and (largest_prompt or input_tokens or 0) > HAIKU_55_LONG_PROMPT:
         prices = HAIKU_55_LONG_PRICES
     read, write = max(cache_read or 0, 0), max(cache_write or 0, 0)
     plain = max((input_tokens or 0) - read - write, 0)
@@ -198,7 +200,8 @@ def activity_row(row: Dict[str, Any], labels: Dict[str, str]) -> Dict[str, Any]:
         "input_tokens": in_tok,
         "output_tokens": out_tok,
         "cost": estimate_cost(model, in_tok, out_tok, row.get("cache_read_tokens") or 0,
-                              row.get("cache_write_tokens") or 0) if row.get("success", True) else 0.0,
+                              row.get("cache_write_tokens") or 0,
+                              row.get("largest_prompt_tokens") or 0) if row.get("success", True) else 0.0,
         "success": row.get("success", True),
         "error_type": row.get("error_type"),
         "used_fallback": bool(row.get("used_fallback")),

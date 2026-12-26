@@ -1853,7 +1853,8 @@ async def _log_llm_usage(instance_id: str, session_id: str, platform: str,
                           input_tokens: int = 0, output_tokens: int = 0,
                           key_source: Optional[str] = None, key_id: Optional[str] = None,
                           key_last4: Optional[str] = None, task: Optional[str] = None,
-                          ref: Optional[str] = None, cache_read: int = 0, cache_write: int = 0):
+                          ref: Optional[str] = None, cache_read: int = 0, cache_write: int = 0,
+                          largest_prompt: int = 0):
     try:
         await db.llm_usage.insert_one({
             "id": str(uuid.uuid4()),
@@ -1878,6 +1879,8 @@ async def _log_llm_usage(instance_id: str, session_id: str, platform: str,
             "ref": ref,
             # Prompt caching (GridScan agent): parts of input_tokens, priced at the cache rates.
             **({"cache_read_tokens": cache_read, "cache_write_tokens": cache_write} if cache_read or cache_write else {}),
+            # A row summing several requests: the biggest one, which sets Haiku 5.5's price tier.
+            **({"largest_prompt_tokens": largest_prompt} if largest_prompt else {}),
         })
     except Exception as e:
         logger.warning(f"Failed to log LLM usage: {e}")
@@ -3166,7 +3169,8 @@ async def _agent_chat(instance_id: str, config: dict, message: str, session: str
             None if result.get("ok") else "gridscan_agent", in_tok, out_tok,
             **key_usage.key_fields(key, "gridscan" if key else "gridscan_own"), task="gridscan_lookup",
             ref=f"{calls} API call{'s' if calls != 1 else ''}" if result.get("ok") else None,
-            cache_read=int(tokens.get("cache_read") or 0), cache_write=int(tokens.get("cache_write") or 0))
+            cache_read=int(tokens.get("cache_read") or 0), cache_write=int(tokens.get("cache_write") or 0),
+            largest_prompt=int(tokens.get("largest_prompt") or 0))
         if not result.get("ok"):
             _gridscan_agent_errors[instance_id] = {"at": datetime.now(timezone.utc).isoformat(),
                                                    "error": str(result.get("error") or "failed")[:300]}
@@ -3416,7 +3420,7 @@ KEY_ACTIVITY_ROWS = 500
 _USAGE_FIELDS = {"_id": 0, "timestamp": 1, "instance_id": 1, "session_id": 1, "platform": 1, "model_used": 1,
                  "model_attempted": 1, "input_tokens": 1, "output_tokens": 1, "success": 1, "error_type": 1,
                  "used_fallback": 1, "key_source": 1, "key_id": 1, "key_last4": 1, "task": 1, "ref": 1,
-                 "user_id": 1, "cache_read_tokens": 1, "cache_write_tokens": 1}
+                 "user_id": 1, "cache_read_tokens": 1, "cache_write_tokens": 1, "largest_prompt_tokens": 1}
 
 
 async def _discord_key_configs() -> list:

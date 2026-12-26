@@ -36,3 +36,11 @@ used no prompt caching, so that fixed block was billed at the full input price e
   markers on the Emergent path; existing tests pass.
 - BridgeBot: cache tokens priced at their rates; activity rows use them; lookups log them; rows
   without them unchanged.
+
+## Follow-up: Haiku's price tier per request
+Claude Haiku 5.5 costs more for a request over 100,000 input tokens. A lookup's usage row sums its
+rounds, so a 3-round lookup (about 34,000 tokens each, 103,000 in all) was priced on the higher tier,
+about 4 to 5 times its likely cost. The GridScan agent now also reports `largest_prompt` (the biggest
+single request's input tokens); BridgeBot stores it as `largest_prompt_tokens` and uses it, not the
+summed input, to choose the tier. Rows without it (older lookups, and single-request rows such as the
+bot's own replies) are priced as before.
