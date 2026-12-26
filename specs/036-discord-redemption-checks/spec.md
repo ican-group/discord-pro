@@ -4,13 +4,14 @@ Discord only (live replies and Answer this drafts). The ZD agent and web/API cha
 Always on, no setting.
 
 ## Steps
-1. **A member's message contains a Cardano mainnet address.** Nothing is looked up for that message
-   (the GridScan auto-lookup is skipped too). The bot answers as usual (told not to describe the
-   address) and ends with an offer:
+1. **A member's message contains a Cardano mainnet address.** No redemption check runs for that
+   message. (Changed by spec 058: the normal GridScan lookup does run, so the bot answers what was
+   asked; it is told not to do or describe a redemption check.) The bot ends its reply with an offer:
    "Would you like me to check `addr1…` on the Midnight redemption portal? … Reply **yes** and I'll check."
 2. **The member says yes** (a short yes/sure/ok/go ahead, within 15 minutes). The bot checks:
    - the redemption (thaw) schedule from the Midnight redemption API;
-   - the latest NIGHT receipt among the address's last 20 transactions (GridScan agent);
+   - the latest NIGHT receipt among the address's last 20 transactions (GridScan, read directly with
+     no model since spec 058);
    - where that NIGHT came from: a script address (a redemption payout) or a wallet (a transfer).
    The result is written in code, not by the model, so amounts and dates can't be reworded.
 3. **If the address has a stake key**, the result ends with an offer to check the wallet's other
