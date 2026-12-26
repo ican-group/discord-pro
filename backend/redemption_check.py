@@ -18,13 +18,13 @@ addresses it sent to. A block hash, or an address that is mistyped or cut off, g
 answer says what it is and what to send instead. Transaction and block hashes look the same, so GridScan
 Agent V2 looks the hash up to tell them apart (agent_connection.identify).
 
-Anything other than "yes" cancels an open offer, and the bot answers as usual. The address checks,
-the receipt question and the readings are ported from zendesk-kb-agent's ticket_agent (addresses.py and
-onchain.py); the ZD agent itself is unchanged. Results are written here in code, so a model can't
-reword amounts or dates.
+Anything other than "yes" cancels an open offer, and the bot answers as usual. The address checks and
+the readings are ported from zendesk-kb-agent's ticket_agent (addresses.py and onchain.py). Spec 058:
+every GridScan read is a direct, read-only call through the agent (no model), read here in code, and the
+results are written in code, so a model can't reword amounts or dates.
 
-``chat`` arguments are ``async (message) -> dict`` in agent_connection.chat's shape (``ok``, ``reply``,
-``tool_calls``, ``raw_json``, ``error``): the caller adds the key and the activity log.
+``tools`` arguments are ``async (tool, arguments) -> dict`` in agent_connection.call_tool's shape
+(``ok``, ``data`` = {status_code, data, ...}, ``error``).
 """
 from __future__ import annotations
 
@@ -39,7 +39,8 @@ import httpx
 
 logger = logging.getLogger(__name__)
 
-Chat = Callable[[str], Awaitable[Dict[str, Any]]]
+# Spec 058: one direct, read-only GridScan call through the agent (agent_connection.call_tool): no model.
+Tools = Callable[[str, Dict[str, Any]], Awaitable[Dict[str, Any]]]
 
 WALLET_LIMIT = 5                     # other addresses of the wallet checked on "yes"
 OFFER_TTL = timedelta(minutes=15)    # an offer the member hasn't answered in this time lapses
@@ -186,97 +187,118 @@ def short_address(address: str) -> str:
 
 # ---------------------------------------------------------------- latest NIGHT receipt (GridScan agent)
 
-NIGHT_UNIT = "0691b2fecca1ac4f53cb6dfb00b7013e561d1f34403b957cbb5af1fa4e49474854"
-TX_WINDOW = 20
-OUT_OF_ROUNDS = "couldn't complete the analysis"
-
-QUESTION = """For Cardano mainnet address {address}: list every transaction in which this address received NIGHT \
-(asset unit {night_unit}), among its {window} most recent transactions. Use only data the API returns.
-Make exactly these API calls, in this order:
-1. GET /api/addresses/{address}/transactions with order=desc and count={window} (newest first; the default order \
-is oldest first, so order=desc is required).
-2. In one single round, GET /api/txs/<hash>/utxos for every transaction from step 1 at once (all in parallel, \
-not one by one). A transaction is a NIGHT receipt when an output to this address contains the NIGHT unit.
-Then reply with only these lines and nothing else:
-- one line per NIGHT receipt, in any order:
-NIGHT receipt: block_time=<raw block_time integer> | <NIGHT amount this address received in that tx, as \
-quantity_display> | <full tx hash>
-- or, if there are none:
-NIGHT receipts: none
-- or, if the API says the address has no transaction history (no_history):
-NIGHT receipts: no history
-- or, if something couldn't be fetched:
-Lookup problem: <what couldn't be fetched>
-Write the raw block_time integer from the API, not a date; this system converts it."""
-SOURCE_QUESTION = "/raw Make exactly one API call, GET /api/txs/{tx}/utxos, and nothing else. Then reply only: done"
-WALLET_QUESTION = ("/raw Make exactly one API call, GET /api/accounts/{stake}/addresses, and nothing else. "
-                   "Then reply only: done")
-
-_RECEIPT = re.compile(r"^\W*NIGHT receipt:\s*(.+)$", re.I | re.M)
-_NONE = re.compile(r"^\W*NIGHT receipts:\s*none\W*$", re.I | re.M)
-_NO_HISTORY = re.compile(r"^\W*NIGHT receipts:\s*no history\W*$", re.I | re.M)
-_PROBLEM = re.compile(r"Lookup problem:\s*(.+)", re.I)
-_DATE = re.compile(r"^(\d{4}-\d{2}-\d{2})(?: (\d{2}:\d{2})(?::(\d{2}))?)?(?: UTC)?$")
-_TX = re.compile(r"^`?([0-9a-f]{64})`?$")
-_BLOCK_TIME = re.compile(r"\bblock_time\s*[=:]\s*`?(\d{9,11})`?")
+ADDRESS_TXS_TOOL = "gridscan_address_transactions_api_addresses_address_transactions"
+TX_UTXOS_TOOL = "gridscan_tx_utxos_api_txs_hash_utxos"
+ACCOUNT_ADDRESSES_TOOL = "gridscan_account_addresses_api_accounts_stake_address_addresses"
+DETAIL_CONCURRENCY = 5                       # transaction details fetched at once
+RETRY_STATUSES = {429, 502, 503, 504}        # GridScan busy or a query timed out: worth one more try
+RETRY_DELAY = 1.5
+_TX = re.compile(r"^[0-9a-f]{64}$")
 _ADDRESS = re.compile(r"^[A-Za-z0-9_]{20,130}$")
 
 
-def with_dates(reply: str) -> str:
-    """Replace each raw block_time with its UTC date and time (models convert Unix times unreliably)."""
-    return _BLOCK_TIME.sub(lambda m: datetime.fromtimestamp(int(m.group(1)), timezone.utc)
-                           .strftime("%Y-%m-%d %H:%M UTC"), reply)
+async def _read(tools: Tools, tool: str, arguments: Dict[str, Any]) -> tuple:
+    """(GridScan status, data, error) for one direct call; retried once if GridScan was busy. error is set
+    only when the GridScan agent itself didn't answer."""
+    for attempt in range(2):
+        r = await tools(tool, arguments)
+        if not r.get("ok"):
+            return None, None, f"the GridScan agent didn't answer ({r.get('error') or 'failed'})"
+        body = r.get("data") or {}
+        status = body.get("status_code")
+        if status not in RETRY_STATUSES or attempt:
+            return status, body.get("data"), None
+        await asyncio.sleep(RETRY_DELAY)
 
 
-def _when(text: str) -> Optional[datetime]:
-    m = _DATE.match(text)
-    if not m:
+def _api_error(status, what: str) -> str:
+    if status in (401, 403):
+        return f"the GridScan API refused the request (HTTP {status})"
+    if not isinstance(status, int) or status <= 0:
+        return f"the GridScan API isn't reachable for the {what}"
+    return f"the GridScan API returned HTTP {status} for the {what}"
+
+
+def night_received(data, address: str) -> Optional[int]:
+    """Raw NIGHT units a transaction's outputs paid to address (0 when none); None when data isn't a
+    transaction's UTxOs."""
+    if not isinstance(data, dict) or not isinstance(data.get("outputs"), list):
         return None
-    return datetime.strptime(f"{m.group(1)} {m.group(2) or '00:00'}:{m.group(3) or '00'}", "%Y-%m-%d %H:%M:%S")
+    total = 0
+    for o in data["outputs"]:
+        if not isinstance(o, dict) or not isinstance(o.get("amount"), list):
+            return None
+        if o.get("address") != address:
+            continue
+        for a in o["amount"]:
+            if isinstance(a, dict) and a.get("unit") == NIGHT_UNIT:
+                if not str(a.get("quantity", "")).isdigit():
+                    return None
+                total += int(a["quantity"])
+    return total
 
 
-def parse_receipt(reply: str) -> tuple:
-    """(night, error): night is {"received": False} or the latest receipt {"received": True, "date",
-    "amount", "tx", "receipts"}, chosen here in code by date."""
-    if _NO_HISTORY.search(reply) and not _RECEIPT.search(reply):
-        return {"received": False, "no_history": True}, None
-    receipts, bad = [], 0
-    for value in _RECEIPT.findall(reply):
-        parts = [p.strip().strip("`*").strip() for p in value.split("|")]
-        if len(parts) == 3 and _when(parts[0]) and "NIGHT" in parts[1] and _TX.match(parts[2]):
-            receipts.append({"date": parts[0], "amount": parts[1], "tx": _TX.match(parts[2]).group(1)})
-        else:
-            bad += 1
-    if receipts and not bad and not _NONE.search(reply):
-        latest = max(receipts, key=lambda r: _when(r["date"]))
-        return {"received": True, **latest, "receipts": len({r["tx"] for r in receipts})}, None
-    if not receipts and not bad and _NONE.search(reply):
-        return {"received": False}, None
-    if OUT_OF_ROUNDS in reply:
-        return None, "the GridScan agent ran out of API-call rounds"
-    if m := _PROBLEM.search(reply):
-        return None, f"the GridScan agent couldn't check: {m.group(1).strip()[:200]}"
-    return None, "the GridScan agent's answer wasn't in the expected form"
+async def night_receipt(tools: Tools, address: str) -> Dict[str, Any]:
+    """The latest NIGHT receipt among the address's TX_WINDOW newest transactions, read in code:
+    {"ok", "night", "error", "utxos"}. night is {"received": False} (plus "no_history" for an address
+    never used) or {"received": True, "date", "amount", "tx", "receipts"}. utxos: each transaction's
+    UTxOs by hash, so the receipt's source needs no second call."""
+    status, rows, error = await _read(tools, ADDRESS_TXS_TOOL, {"address": address, "order": "desc", "count": TX_WINDOW})
+    if error:
+        return {"ok": False, "error": error}
+    if status == 404:                          # a valid address GridScan has no record of: never used
+        return {"ok": True, "night": {"received": False, "no_history": True}, "error": None, "utxos": {}}
+    if status != 200:
+        return {"ok": False, "error": _api_error(status, "transaction list")}
+    if isinstance(rows, dict):
+        rows = rows.get("data")
+    txs = []
+    for r in rows if isinstance(rows, list) else [None]:
+        tx, when = (r.get("tx_hash"), r.get("block_time")) if isinstance(r, dict) else (None, None)
+        if not (isinstance(tx, str) and _TX.match(tx)) or isinstance(when, bool) or not isinstance(when, int):
+            return {"ok": False, "error": "the transaction list wasn't in the expected form"}
+        txs.append((tx, when))
+    limit = asyncio.Semaphore(DETAIL_CONCURRENCY)
+
+    async def detail(tx: str) -> tuple:
+        async with limit:
+            return await _read(tools, TX_UTXOS_TOOL, {"hash": tx})
+    answers = await asyncio.gather(*(detail(tx) for tx, _ in txs))
+    utxos, receipts = {}, []
+    for (tx, when), (status, data, error) in zip(txs, answers):
+        if error:
+            return {"ok": False, "error": error}
+        if status != 200:
+            return {"ok": False, "error": _api_error(status, "transaction details")}
+        received = night_received(data, address)
+        if received is None:
+            return {"ok": False, "error": "a transaction's details weren't in the expected form"}
+        utxos[tx] = data
+        if received:
+            receipts.append((when, tx, received))
+    if not receipts:
+        return {"ok": True, "night": {"received": False}, "error": None, "utxos": utxos}
+    when, tx, raw = max(receipts, key=lambda r: r[0])   # the first of equals: the list is newest first
+    date = datetime.fromtimestamp(when, timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    return {"ok": True, "error": None, "utxos": utxos,
+            "night": {"received": True, "date": date, "amount": night_amount(raw), "tx": tx, "receipts": len(receipts)}}
 
 
-def _no_history(result: Dict[str, Any]) -> bool:
-    """GridScan Agent V2 found the address valid but never used (it marks such calls no_history)."""
-    return any(isinstance(c, dict) and c.get("no_history") for c in result.get("tool_calls") or [])
+async def tx_utxos(tools: Tools, tx: str) -> tuple:
+    """(UTxOs, error) of one transaction."""
+    status, data, error = await _read(tools, TX_UTXOS_TOOL, {"hash": tx})
+    if error:
+        return None, error
+    if status != 200:
+        return None, _api_error(status, "transaction")
+    return data, None
+
+NIGHT_UNIT = "0691b2fecca1ac4f53cb6dfb00b7013e561d1f34403b957cbb5af1fa4e49474854"
+TX_WINDOW = 20
 
 
-async def night_receipt(chat: Chat, address: str) -> Dict[str, Any]:
-    result = await chat(QUESTION.format(address=address, night_unit=NIGHT_UNIT, window=TX_WINDOW))
-    if not result.get("ok"):
-        return {"ok": False, "error": f"the GridScan agent didn't answer ({result.get('error') or 'failed'})"}
-    night, error = parse_receipt(with_dates((result.get("reply") or "").strip()))
-    if error and _no_history(result):       # the reply wasn't in form, but the API's answer is clear
-        night, error = {"received": False, "no_history": True}, None
-    return {"ok": error is None, "night": night, "error": error}
-
-
-def _raw(result: Dict[str, Any], suffix: str):
-    return next((e.get("data") for e in result.get("raw_json") or []
-                 if isinstance(e, dict) and str(e.get("endpoint", "")).endswith(suffix)), None)
+_TX = re.compile(r"^`?([0-9a-f]{64})`?$")
+_ADDRESS = re.compile(r"^[A-Za-z0-9_]{20,130}$")
 
 
 def parse_source(data, address: str, tx: str) -> Optional[Dict[str, Any]]:
@@ -299,12 +321,14 @@ def parse_source(data, address: str, tx: str) -> Optional[Dict[str, Any]]:
                          "utxos": q} for a, q in senders.items()]}
 
 
-async def receipt_source(chat: Chat, address: str, tx: str) -> Dict[str, Any]:
-    result = await chat(SOURCE_QUESTION.format(tx=tx))
-    if not result.get("ok"):
-        return {"ok": False, "tx": tx, "error": f"the GridScan agent didn't answer ({result.get('error') or 'failed'})"}
-    data = _raw(result, f"/txs/{tx}/utxos")
-    parsed = parse_source(data, address, tx) if data is not None else None
+async def receipt_source(tools: Tools, address: str, tx: str, fetched=None) -> Dict[str, Any]:
+    """Who spent NIGHT into the receipt tx, read from its UTxOs (fetched: already read by night_receipt)."""
+    data = fetched
+    if data is None:
+        data, error = await tx_utxos(tools, tx)
+        if error:
+            return {"ok": False, "tx": tx, "error": error}
+    parsed = parse_source(data, address, tx)
     if parsed is None:
         return {"ok": False, "tx": tx, "error": "the transaction couldn't be read"}
     return {"ok": True, "tx": tx, **parsed}
@@ -421,18 +445,19 @@ async def thaw_schedule(address: str, client: Optional[httpx.AsyncClient] = None
 
 # ---------------------------------------------------------------- checks and what the member is told
 
-async def check_address(chat: Optional[Chat], address: str, client: Optional[httpx.AsyncClient] = None,
+async def check_address(tools: Optional[Tools], address: str, client: Optional[httpx.AsyncClient] = None,
                         with_source: bool = True) -> Dict[str, Any]:
     """The redemption schedule, the latest NIGHT receipt and (with_source) where it came from.
-    chat None: the GridScan agent isn't available, so only the schedule is checked."""
+    tools None: the GridScan agent isn't available, so only the schedule is checked."""
     unavailable = {"ok": False, "error": "the GridScan agent isn't set up"}
     schedule, receipt = await asyncio.gather(
         thaw_schedule(address, client),
-        night_receipt(chat, address) if chat else asyncio.sleep(0, unavailable))
+        night_receipt(tools, address) if tools else asyncio.sleep(0, unavailable))
+    utxos = receipt.pop("utxos", None) or {}
     result = {"address": address, "schedule": schedule, "receipt": receipt}
     night = receipt.get("night") or {}
-    if chat and with_source and night.get("received"):
-        result["source"] = await receipt_source(chat, address, night["tx"])
+    if tools and with_source and night.get("received"):
+        result["source"] = await receipt_source(tools, address, night["tx"], utxos.get(night["tx"]))
     return result
 
 
@@ -506,14 +531,17 @@ def address_report(result: Dict[str, Any]) -> str:
                       *schedule_lines(result), receipt_line(result), *source_lines(result)])
 
 
-async def wallet_addresses(chat: Chat, stake: str) -> tuple:
+async def wallet_addresses(tools: Tools, stake: str) -> tuple:
     """(addresses, error): the wallet's addresses, as the GridScan API lists them."""
-    result = await chat(WALLET_QUESTION.format(stake=stake))
-    if not result.get("ok"):
-        return [], f"the GridScan agent didn't answer ({result.get('error') or 'failed'})"
-    data = _raw(result, f"/accounts/{stake}/addresses")
-    if isinstance(data, dict) and data.get("no_history"):
+    status, data, error = await _read(tools, ACCOUNT_ADDRESSES_TOOL, {"stake_address": stake})
+    if error:
+        return [], error
+    if status == 404:
         return [], None                     # a valid stake address that has never been used
+    if status != 200:
+        return [], _api_error(status, "wallet's addresses")
+    if isinstance(data, dict):
+        data = data.get("data")
     if not isinstance(data, list):
         return [], "the wallet's addresses couldn't be read"
     out = []
@@ -524,39 +552,38 @@ async def wallet_addresses(chat: Chat, stake: str) -> tuple:
     return out, None
 
 
-async def _check_many(chat: Chat, addresses: List[str], limit: int) -> Dict[str, Any]:
+async def _check_many(tools: Tools, addresses: List[str], limit: int) -> Dict[str, Any]:
     checked = addresses[:limit]
     async with httpx.AsyncClient(timeout=THAW_TIMEOUT) as client:
-        results = list(await asyncio.gather(*(check_address(chat, a, client, with_source=False) for a in checked)))
+        results = list(await asyncio.gather(*(check_address(tools, a, client, with_source=False) for a in checked)))
     return {"ok": True, "total": len(addresses), "results": results}
 
 
-async def check_wallet(chat: Chat, address: str, limit: int = WALLET_LIMIT) -> Dict[str, Any]:
+async def check_wallet(tools: Tools, address: str, limit: int = WALLET_LIMIT) -> Dict[str, Any]:
     """The NIGHT receipt and redemption schedule of up to limit other addresses in the same wallet."""
     stake = stake_address(address)
     if not stake:
         return {"ok": False, "error": "this address has no stake key, so its wallet's other addresses can't be found"}
-    found, error = await wallet_addresses(chat, stake)
+    found, error = await wallet_addresses(tools, stake)
     if error:
         return {"ok": False, "error": error}
-    return await _check_many(chat, [a for a in found if a != address and _payload(a)], limit)
+    return await _check_many(tools, [a for a in found if a != address and _payload(a)], limit)
 
 
-async def check_stake(chat: Chat, stake: str, limit: int = WALLET_LIMIT) -> Dict[str, Any]:
+async def check_stake(tools: Tools, stake: str, limit: int = WALLET_LIMIT) -> Dict[str, Any]:
     """The same check for up to limit addresses of the wallet a stake address stands for."""
-    found, error = await wallet_addresses(chat, stake)
+    found, error = await wallet_addresses(tools, stake)
     if error:
         return {"ok": False, "error": error}
-    return await _check_many(chat, [a for a in found if _payload(a)], limit)
+    return await _check_many(tools, [a for a in found if _payload(a)], limit)
 
 
-async def tx_receivers(chat: Chat, tx: str) -> tuple:
+async def tx_receivers(tools: Tools, tx: str) -> tuple:
     """(addresses, error): the payment addresses a transaction sent to, leaving out change back to its
     own inputs (unless it only sent to them)."""
-    result = await chat(SOURCE_QUESTION.format(tx=tx))
-    if not result.get("ok"):
-        return [], f"the GridScan agent didn't answer ({result.get('error') or 'failed'})"
-    data = _raw(result, f"/txs/{tx}/utxos")
+    data, error = await tx_utxos(tools, tx)
+    if error:
+        return [], error
     if not isinstance(data, dict) or not isinstance(data.get("outputs"), list):
         return [], "the transaction couldn't be read"
     senders = {i.get("address") for i in data.get("inputs") or [] if isinstance(i, dict)}
@@ -568,12 +595,12 @@ async def tx_receivers(chat: Chat, tx: str) -> tuple:
     return [a for a in outputs if a not in senders] or outputs, None
 
 
-async def check_tx(chat: Chat, tx: str, limit: int = WALLET_LIMIT) -> Dict[str, Any]:
+async def check_tx(tools: Tools, tx: str, limit: int = WALLET_LIMIT) -> Dict[str, Any]:
     """The check for up to limit addresses a transaction sent to."""
-    found, error = await tx_receivers(chat, tx)
+    found, error = await tx_receivers(tools, tx)
     if error:
         return {"ok": False, "error": error}
-    return {**await _check_many(chat, found, limit), "tx": tx}
+    return {**await _check_many(tools, found, limit), "tx": tx}
 
 
 def _plural_addresses(n: int) -> str:
@@ -644,6 +671,23 @@ STAKE_HINT = ("The member's message contains a stake address (stake1…), which 
 TX_HINT = ("The member's message contains a transaction hash, not an address. Don't say you've checked it or "
            "describe it, and don't ask whether to check it: a question offering to check the address it sent to "
            "is added after your reply." + _MIXUP)
+# Spec 058: when the message also got a live GridScan lookup, the answer uses it for what was asked; the
+# redemption check itself still waits for the member's yes.
+_LOOKUP_WHAT = {"address": "a Cardano address",
+                "stake": "a stake address (stake1…), which stands for a whole wallet rather than one address",
+                "tx": "a transaction hash, not an address"}
+LOOKUP_OFFER_HINT = ("The member's message contains {what}. Answer what they asked about it from the live lookup. "
+                     "Don't describe NIGHT receipts, thaws or redemption status unless they asked about them, don't "
+                     "say you've done a redemption portal check, and don't ask whether to do one: a question offering "
+                     "one is added after your reply.")
+
+
+def lookup_hint(offer: Dict[str, Any]) -> str:
+    """The hint for an offer's message when a live lookup ran for it."""
+    hint = LOOKUP_OFFER_HINT.format(what=_LOOKUP_WHAT.get(offer.get("stage"), _LOOKUP_WHAT["address"]))
+    return hint + (_MIXUP if offer.get("stage") in ("stake", "tx") else "")
+
+
 BLOCK_HINT = ("The member's message contains a block hash (`{short}`), not an address or a transaction. A "
               "redemption portal check needs a Cardano payment address (addr1…) or a stake address (stake1…). "
               "If they meant it as one of those, say in one short sentence what it actually is and ask for "

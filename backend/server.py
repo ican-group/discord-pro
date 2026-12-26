@@ -2043,15 +2043,15 @@ async def _sync_guild_nickname(token: str, guild_id: str, name: str):
         logger.warning(f"Nickname sync exception for guild {guild_id}: {e}")
 
 
-def _redemption_chat(instance_id: str, bot_config: dict):
-    """GridScan agent calls for redemption checks: a fresh session each, with the API Integrations key
-    when set, logged in API key activity. None when the agent isn't set up on this server."""
+def _redemption_tools(instance_id: str):
+    """Direct, read-only GridScan calls for redemption checks (spec 058: no model, so the check doesn't
+    depend on the lookup model and costs no tokens). None when the agent isn't set up on this server."""
     if not agentconn.agent_url():
         return None
 
-    async def chat(message: str) -> dict:
-        return await _agent_chat(instance_id, bot_config, message, f"discord-redemption-{uuid.uuid4().hex}", "discord")
-    return chat
+    async def tools(tool: str, arguments: dict) -> dict:
+        return await agentconn.call_tool(tool, arguments, workspace=instance_id)
+    return tools
 
 
 async def _redemption_step(instance_id: str, bot_config: dict, text: str, channel_id: str, author_id: str,
@@ -2067,20 +2067,20 @@ async def _redemption_step(instance_id: str, bot_config: dict, text: str, channe
         pending = await db.discord_redemption_offers.find_one(
             {"_id": redemption.offer_key(instance_id, channel_id, author_id), "expires_at": {"$gt": now}}, {"_id": 0})
         if pending and redemption.is_yes(text):
-            chat = _redemption_chat(instance_id, bot_config)
+            tools = _redemption_tools(instance_id)
             following = None
             async with (typing() if typing else contextlib.nullcontext()):
                 if pending["stage"] == "address":
-                    reply = redemption.address_report(await redemption.check_address(chat, pending["address"]))
-                    following = redemption.wallet_offer(pending["address"]) if chat else None
-                elif not chat:
+                    reply = redemption.address_report(await redemption.check_address(tools, pending["address"]))
+                    following = redemption.wallet_offer(pending["address"]) if tools else None
+                elif not tools:
                     reply = "I can't look that up right now, sorry: the lookup service isn't set up."
                 elif pending["stage"] == "stake":
-                    reply = redemption.stake_report(await redemption.check_stake(chat, pending["address"]))
+                    reply = redemption.stake_report(await redemption.check_stake(tools, pending["address"]))
                 elif pending["stage"] == "tx":
-                    reply = redemption.tx_report(await redemption.check_tx(chat, pending["address"]))
+                    reply = redemption.tx_report(await redemption.check_tx(tools, pending["address"]))
                 else:
-                    reply = redemption.wallet_report(await redemption.check_wallet(chat, pending["address"]))
+                    reply = redemption.wallet_report(await redemption.check_wallet(tools, pending["address"]))
             if following:
                 reply = f"{reply}\n\n{redemption.offer_text(following)}"
             logger.info(f"[redemption] instance={instance_id[:12]} channel={channel_id} checked: {pending['stage']}")
@@ -2133,7 +2133,9 @@ async def _discord_reply(instance_id: str, live_cfg: dict, user_text: str, sessi
     offer = step.get("offer")
     knowledge = await search_knowledge(user_text, instance_id, source="discord")
     passive_msg = live_cfg.get("passive_mode", False) and not is_mentioned and not is_dm
-    looked = {"context": "", "reply": None, "hint": ""} if passive_msg or offer \
+    # Spec 058: a message with an address or hash still gets the lookup, so the bot answers what was asked;
+    # the redemption check itself waits for the member's yes to the offer added below.
+    looked = {"context": "", "reply": None, "hint": ""} if passive_msg \
         else await _api_lookup_context(instance_id, user_text, bot_config, "discord", conversation=f"discord:{author_id}:{channel_id}",
                                        typing=typing)
     lookup = looked["context"]
@@ -2157,7 +2159,8 @@ async def _discord_reply(instance_id: str, live_cfg: dict, user_text: str, sessi
     passive_mode = bool(live_cfg.get("passive_mode", False))
     # In passive mode, allow the LLM to skip unless the user @mentioned the bot or DM'd it
     allow_skip = passive_mode and not is_mentioned and not is_dm
-    hint = " ".join(h for h in (looked.get("hint", ""), step.get("hint", "")) if h)
+    step_hint = redemption.lookup_hint(offer) if offer and lookup else step.get("hint", "")
+    hint = " ".join(h for h in (looked.get("hint", ""), step_hint) if h)
     system_prompt = build_system_prompt(bot_config, knowledge, tone, passive_mode=passive_mode, allow_skip=allow_skip, lookup_context=lookup, lookup_hint=hint)
     async with (typing() if typing else contextlib.nullcontext()):
         response = await call_claude(session_id, user_text, system_prompt, instance_id=instance_id, platform="discord", model=bot_config.get("model"), instance_api_key=key_usage.discord_key(live_cfg) or bot_config.get("api_key"), effort=bot_config.get("effort"), task=task, ref="DM" if is_dm else None, key_source="discord" if key_usage.discord_key(live_cfg) else None, remember=remember, seed=seed)

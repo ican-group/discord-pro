@@ -1,5 +1,6 @@
 """Redemption portal checks in Discord chat (spec 036): the bot asks before checking anything, checks
-an address on "yes", then offers the rest of the wallet."""
+an address on "yes", then offers the rest of the wallet. Spec 058: the message still gets the normal
+lookup, and the check reads GridScan directly (stand-in tool calls here; no model)."""
 import asyncio
 import os
 import sys
@@ -37,18 +38,29 @@ def test_yes_detection():
         assert not rc.is_yes(other), other
 
 
-def _chat(receipt_reply="NIGHT receipts: none", wallet=None, source=None):
+def _tools(receipts=(), wallet=None, source=None, list_status=200, wallet_status=200, busy=0):
+    """Stand-in GridScan direct calls. receipts: [(tx, block_time, raw NIGHT to BASE)], newest first; every
+    address's transaction list holds them (other addresses get no NIGHT). source: TX's UTxOs (outputs to BASE
+    added for a receipt). busy: how many first calls answer 503."""
     calls = []
+    utxos = {tx: {"hash": tx, "inputs": [], "outputs": [{"address": BASE, "amount": [
+        {"unit": "lovelace", "quantity": "1"}, {"unit": NIGHT, "quantity": str(raw)}]}]} for tx, _, raw in receipts}
+    if source is not None:
+        utxos[TX] = {**source, "outputs": source.get("outputs", utxos.get(TX, {}).get("outputs", []))}
 
-    async def chat(message):
-        calls.append(message)
-        if "/accounts/" in message:
-            return {"ok": True, "reply": "done", "raw_json": [{"endpoint": f"/api/accounts/{STAKE}/addresses",
-                                                               "data": [{"address": a} for a in wallet or []]}]}
-        if message.startswith("/raw"):
-            return {"ok": True, "reply": "done", "raw_json": [{"endpoint": f"/api/txs/{TX}/utxos", "data": source}]}
-        return {"ok": True, "reply": receipt_reply}
-    return chat, calls
+    async def tools(tool, arguments):
+        calls.append((tool, arguments))
+        if len(calls) <= busy:
+            return {"ok": True, "data": {"status_code": 503, "data": {"error": "busy"}}}
+        if tool == rc.ACCOUNT_ADDRESSES_TOOL:
+            return {"ok": True, "data": {"status_code": wallet_status,
+                                         "data": [{"address": a} for a in wallet or []]}}
+        if tool == rc.ADDRESS_TXS_TOOL:
+            rows = [{"tx_hash": tx, "block_time": t} for tx, t, _ in receipts] if arguments["address"] == BASE else []
+            return {"ok": True, "data": {"status_code": list_status, "data": rows if list_status == 200 else {}}}
+        assert tool == rc.TX_UTXOS_TOOL, tool
+        return {"ok": True, "data": {"status_code": 200, "data": utxos.get(arguments["hash"])}}
+    return tools, calls
 
 
 def test_address_check_reports_schedule_receipt_and_payout(monkeypatch):
@@ -57,13 +69,17 @@ def test_address_check_reports_schedule_receipt_and_payout(monkeypatch):
                                        "status": "redeemed", "tx": TX}], "error": None}
     monkeypatch.setattr(rc, "thaw_schedule", schedule)
     source = {"hash": TX, "inputs": [{"address": SCRIPT, "amount": [{"unit": NIGHT, "quantity": "1000000000"}]}]}
-    chat, calls = _chat(f"NIGHT receipt: block_time=1793491200 | 1,000 NIGHT | {TX}", source=source)
-    result = asyncio.run(rc.check_address(chat, BASE))
+    older = "b" * 64
+    tools, calls = _tools([(TX, 1793491200, 10**9), (older, 1790000000, 5)], source=source)
+    result = asyncio.run(rc.check_address(tools, BASE))
     text = rc.address_report(result)
     assert "2026-11-01: 1,000.000000 NIGHT, redeemed" in text and "the latest NIGHT receipt" in text
-    assert "Latest NIGHT receipt: 1,000 NIGHT on 2026-11-01" in text
+    assert "Latest NIGHT receipt: 1,000.000000 NIGHT on 2026-11-01 00:00 UTC" in text
+    assert result["receipt"]["night"]["receipts"] == 2
     assert "redemption payout" in text and "matches the redeemed thaw of 2026-11-01" in text
-    assert len(calls) == 2
+    # The list (newest first, 20), then each transaction once: the source reuses the receipt's UTxOs.
+    assert calls[0] == (rc.ADDRESS_TXS_TOOL, {"address": BASE, "order": "desc", "count": 20})
+    assert sorted(a["hash"] for t, a in calls[1:]) == sorted([TX, older]) and len(calls) == 3
 
 
 def test_wallet_check_limits_and_reports(monkeypatch):
@@ -71,14 +87,14 @@ def test_wallet_check_limits_and_reports(monkeypatch):
         return {"ok": True, "thaws": [], "error": None, "none_found": True}
     monkeypatch.setattr(rc, "thaw_schedule", schedule)
     others = [rc.bech32_encode("addr", bytes([0x01]) + bytes([n]) * 28 + rc._payload(BASE)[29:]) for n in range(7)]
-    chat, calls = _chat(wallet=[BASE, *others, "not-an-address"])
-    wallet = asyncio.run(rc.check_wallet(chat, BASE))
+    tools, calls = _tools(wallet=[BASE, *others, "not-an-address"])
+    wallet = asyncio.run(rc.check_wallet(tools, BASE))
     assert wallet["ok"] and wallet["total"] == 7 and len(wallet["results"]) == rc.WALLET_LIMIT == 5
     assert BASE not in [r["address"] for r in wallet["results"]]
     text = rc.wallet_report(wallet)
     assert text.startswith("I checked 5 other addresses in this wallet (of 7).")
     assert "None of them has a NIGHT allocation" in text
-    no_stake = asyncio.run(rc.check_wallet(chat, ENTERPRISE))
+    no_stake = asyncio.run(rc.check_wallet(tools, ENTERPRISE))
     assert not no_stake["ok"] and "no stake key" in no_stake["error"]
 
 
@@ -112,23 +128,28 @@ def test_bot_asks_first_and_checks_only_on_yes(monkeypatch):
     server = _server(monkeypatch, offers)
     checked = []
 
-    async def check_address(chat, address, client=None, with_source=True):
+    async def check_address(tools, address, client=None, with_source=True):
         checked.append(address)
         return {"address": address, "schedule": {"ok": True, "thaws": [], "none_found": True},
                 "receipt": {"ok": True, "night": {"received": False}}}
 
-    async def no_lookup(instance_id, text, *a, **k):
-        assert BASE not in text, "nothing is looked up before the member says yes"
-        return {"context": "", "reply": None, "hint": ""}
+    looked_up = []
+
+    async def lookup(instance_id, text, *a, **k):
+        looked_up.append(text)        # spec 058: the question is answered from the normal lookup ...
+        return {"context": "Source: GridScan Agent\nAGENT ANSWER:\n0 ADA", "reply": None, "hint": ""}
 
     async def kb(*a, **k):
         return ""
 
     async def claude(session_id, text, system_prompt, **kw):
-        assert (rc.ADDRESS_HINT in system_prompt) == (BASE in text)
+        # ... and the bot is told not to do or describe the redemption check, which waits for yes.
+        offer = {"stage": "address", "address": BASE}
+        assert (rc.lookup_hint(offer) in system_prompt) == (BASE in text)
+        assert rc.ADDRESS_HINT not in system_prompt
         return "Thanks for the address!"
     monkeypatch.setattr(rc, "check_address", check_address)
-    monkeypatch.setattr(server, "_api_lookup_context", no_lookup)
+    monkeypatch.setattr(server, "_api_lookup_context", lookup)
     monkeypatch.setattr(server, "search_knowledge", kb)
     monkeypatch.setattr(server, "get_tone_examples_text", kb)
     monkeypatch.setattr(server, "call_claude", claude)
@@ -141,6 +162,7 @@ def test_bot_asks_first_and_checks_only_on_yes(monkeypatch):
     extras = {}
     first = reply(f"where is my NIGHT? {BASE}", extras)
     assert first.startswith("Thanks for the address!") and rc.OFFER_MARKER in first and not checked
+    assert looked_up == [f"where is my NIGHT? {BASE}"]
     assert extras["offer_update"] == {"stage": "address", "address": BASE}
     run(server._set_redemption_offer("i", "55", "7", extras["offer_update"]))   # the reply was sent
 
@@ -293,10 +315,10 @@ def test_stake_check_covers_the_wallets_addresses(monkeypatch):
     async def schedule(address, client=None, url=None):
         return {"ok": True, "thaws": [], "error": None, "none_found": True}
     monkeypatch.setattr(rc, "thaw_schedule", schedule)
-    chat, calls = _chat(wallet=[BASE, ENTERPRISE])
-    wallet = asyncio.run(rc.check_stake(chat, STAKE))
+    tools, calls = _tools(wallet=[BASE, ENTERPRISE])
+    wallet = asyncio.run(rc.check_stake(tools, STAKE))
     assert wallet["ok"] and [r["address"] for r in wallet["results"]] == [BASE, ENTERPRISE]
-    assert any(f"/api/accounts/{STAKE}/addresses" in c for c in calls)
+    assert (rc.ACCOUNT_ADDRESSES_TOOL, {"stake_address": STAKE}) in calls
     text = rc.stake_report(wallet)
     assert text.startswith("I checked 2 addresses in that wallet.") and "None of them has" in text
     assert "nothing to check" in rc.stake_report({"ok": True, "total": 0, "results": []})
@@ -309,13 +331,13 @@ def test_tx_check_covers_the_addresses_it_sent_to(monkeypatch):
     source = {"hash": TX, "inputs": [{"address": ENTERPRISE, "amount": []}],
               "outputs": [{"address": BASE, "amount": []}, {"address": ENTERPRISE, "amount": []},
                           {"address": "not-an-address", "amount": []}]}
-    chat, calls = _chat(source=source)
-    result = asyncio.run(rc.check_tx(chat, TX))
+    tools, calls = _tools(source=source)
+    result = asyncio.run(rc.check_tx(tools, TX))
     assert result["ok"] and [r["address"] for r in result["results"]] == [BASE]      # change back is left out
     text = rc.tx_report(result)
     assert text.startswith(f"That transaction (`{TX[:8]}") and "sent to 1 address." in text and "It has no" in text
-    chat, _ = _chat(source={"hash": TX, "inputs": [], "outputs": "?"})
-    assert "couldn't be read" in rc.tx_report(asyncio.run(rc.check_tx(chat, TX)))
+    tools, _ = _tools(source={"hash": TX, "inputs": [], "outputs": "?"})
+    assert "couldn't be read" in rc.tx_report(asyncio.run(rc.check_tx(tools, TX)))
 
 
 def test_bot_offers_a_tx_check_and_runs_it_on_yes(monkeypatch):
@@ -324,7 +346,7 @@ def test_bot_offers_a_tx_check_and_runs_it_on_yes(monkeypatch):
     _identify(monkeypatch, {TX: "tx_hash", BLOCK: "block_hash"})
     ran = []
 
-    async def check_tx(chat, tx, limit=rc.WALLET_LIMIT):
+    async def check_tx(tools, tx, limit=rc.WALLET_LIMIT):
         ran.append(tx)
         return {"ok": True, "tx": tx, "total": 0, "results": []}
 
@@ -383,13 +405,8 @@ def test_identify_posts_to_v2(monkeypatch):
 # --- addresses that have never been used -------------------------------------------------------------
 
 def test_an_unused_address_has_no_history_not_an_error():
-    assert rc.parse_receipt("NIGHT receipts: no history") == ({"received": False, "no_history": True}, None)
-
-    async def chat(message):
-        return {"ok": True, "reply": "The address has no transactions.",
-                "tool_calls": [{"endpoint": "GET /api/addresses/x/transactions", "status_code": 404,
-                                "success": True, "no_history": True}]}
-    receipt = asyncio.run(rc.night_receipt(chat, BASE))
+    tools, _ = _tools(list_status=404)
+    receipt = asyncio.run(rc.night_receipt(tools, BASE))
     assert receipt["ok"] and receipt["night"]["no_history"]
     line = rc.receipt_line({"receipt": receipt})
     assert "no transactions on chain yet" in line and "404" not in line
@@ -400,15 +417,68 @@ def test_an_unused_address_still_gets_its_schedule(monkeypatch):
         return {"ok": True, "thaws": [{"date": "2026-12-10", "amount": "2,858.868785 NIGHT", "raw": 2858868785,
                                        "status": "redeemable", "tx": None}], "error": None}
     monkeypatch.setattr(rc, "thaw_schedule", schedule)
-    chat, _ = _chat("NIGHT receipts: no history")
-    report = rc.address_report(asyncio.run(rc.check_address(chat, BASE)))
+    tools, _ = _tools(list_status=404)
+    report = rc.address_report(asyncio.run(rc.check_address(tools, BASE)))
     assert "2026-12-10: 2,858.868785 NIGHT, redeemable" in report and "never been used" in report
 
 
 def test_an_unused_stake_address_has_nothing_to_check():
-    async def chat(message):
-        return {"ok": True, "reply": "done", "raw_json": [{"endpoint": f"/api/accounts/{STAKE}/addresses",
-                                                           "data": {"no_history": True, "stake_address": STAKE}}]}
-    assert asyncio.run(rc.wallet_addresses(chat, STAKE)) == ([], None)
-    wallet = asyncio.run(rc.check_stake(chat, STAKE))
+    tools, _ = _tools(wallet_status=404)
+    assert asyncio.run(rc.wallet_addresses(tools, STAKE)) == ([], None)
+    wallet = asyncio.run(rc.check_stake(tools, STAKE))
     assert "nothing to check" in rc.stake_report(wallet)
+
+
+# --- spec 058: direct reads, no model ------------------------------------------------------------------
+
+def test_no_night_and_amounts_per_transaction():
+    tools, _ = _tools()
+    assert asyncio.run(rc.night_receipt(tools, BASE))["night"] == {"received": False}
+    out = lambda *pairs: {"outputs": [{"address": a, "amount": [{"unit": NIGHT, "quantity": str(q)}]} for a, q in pairs]}
+    assert rc.night_received(out((BASE, 1), (BASE, 2), (ENTERPRISE, 40)), BASE) == 3
+    assert rc.night_received(out((ENTERPRISE, 40)), BASE) == 0
+    for bad in (None, {}, {"outputs": [{"address": BASE}]}, out((BASE, "1e9"))):
+        assert rc.night_received(bad, BASE) is None
+
+
+def test_gridscan_failures_are_named_and_a_busy_answer_is_retried(monkeypatch):
+    monkeypatch.setattr(rc, "RETRY_DELAY", 0)
+    tools, calls = _tools([(TX, 1793491200, 7)], busy=1)
+    receipt = asyncio.run(rc.night_receipt(tools, BASE))
+    assert receipt["ok"] and receipt["night"]["tx"] == TX and len(calls) == 3        # the list was asked twice
+    tools, _ = _tools(list_status=401)
+    assert asyncio.run(rc.night_receipt(tools, BASE))["error"] == "the GridScan API refused the request (HTTP 401)"
+    tools, _ = _tools(list_status=500)
+    assert "HTTP 500 for the transaction list" in asyncio.run(rc.night_receipt(tools, BASE))["error"]
+
+    async def down(tool, arguments):
+        return {"ok": False, "error": "timed out"}
+    assert asyncio.run(rc.night_receipt(down, BASE))["error"] == "the GridScan agent didn't answer (timed out)"
+
+    async def odd(tool, arguments):
+        return {"ok": True, "data": {"status_code": 200, "data": [{"tx_hash": "short", "block_time": 1}]}}
+    assert "expected form" in asyncio.run(rc.night_receipt(odd, BASE))["error"]
+
+
+def test_server_reads_gridscan_directly_with_the_workspace(monkeypatch):
+    import server
+    seen = []
+
+    async def call_tool(tool, arguments, workspace=None, timeout=None):
+        seen.append((tool, arguments, workspace))
+        return {"ok": True, "data": {"status_code": 200, "data": []}}
+    monkeypatch.setattr(server.agentconn, "agent_url", lambda: "http://gridscan")
+    monkeypatch.setattr(server.agentconn, "call_tool", call_tool)
+    tools = server._redemption_tools("inst-9")
+    receipt = asyncio.run(rc.night_receipt(tools, BASE))
+    assert receipt["night"] == {"received": False}
+    assert seen == [(rc.ADDRESS_TXS_TOOL, {"address": BASE, "order": "desc", "count": 20}, "inst-9")]
+    monkeypatch.setattr(server.agentconn, "agent_url", lambda: "")
+    assert server._redemption_tools("inst-9") is None
+
+
+def test_lookup_hints_by_stage():
+    assert "a Cardano address" in rc.lookup_hint({"stage": "address", "address": BASE})
+    tx = rc.lookup_hint({"stage": "tx", "address": TX})
+    assert "transaction hash" in tx and "added after your reply" in tx and rc._MIXUP in tx
+    assert "whole wallet" in rc.lookup_hint({"stage": "stake", "address": STAKE})
