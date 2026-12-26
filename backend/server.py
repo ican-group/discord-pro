@@ -3280,8 +3280,12 @@ async def send_chat_message(body: ChatMessage):
     instance_id = body.instance_id or "default"
     bot_config = await db.bot_config.find_one({"instance_id": instance_id}, {"_id": 0}) or {}
     knowledge = await search_knowledge(body.message, instance_id, source="web")
-    looked = await _api_lookup_context(instance_id, body.message, bot_config, "web", conversation=f"web:{session_id}")
+    looked, night_fact = await asyncio.gather(
+        _api_lookup_context(instance_id, body.message, bot_config, "web", conversation=f"web:{session_id}"),
+        _night_receipt_fact(instance_id, body.message, bot_config, source="web"))
     lookup = looked["context"]
+    if lookup and night_fact and not looked["reply"]:
+        lookup = f"{lookup}\n\n{night_fact}"              # spec 060: the exact receipt, read in code
     if knowledge == "__NO_KB__" and lookup:
         knowledge = ""
     if knowledge == "__NO_KB__" and _kb_general_allowed(bot_config):
@@ -5003,8 +5007,8 @@ async def debug_discord_roles(instance_id: str = Depends(get_instance_access)):
 v1_router = APIRouter(prefix="/api/v1")
 
 
-async def _night_receipt_fact(instance_id: str, text: str, bot_config: dict) -> str:
-    """Spec 060: for an API question whether an address received NIGHT, the exact latest receipt read in code
+async def _night_receipt_fact(instance_id: str, text: str, bot_config: dict, source: str = "api") -> str:
+    """Spec 060: for an API or web chat question whether an address received NIGHT, the exact latest receipt read in code
     (no model), as lookup data. Empty when the question isn't one, lookups are off, or the check failed."""
     try:
         address = redemption.asks_night_received(text)
@@ -5013,7 +5017,7 @@ async def _night_receipt_fact(instance_id: str, text: str, bot_config: dict) -> 
             return ""
         receipt = await redemption.night_receipt(tools, address)
         fact = redemption.night_receipt_fact(receipt, datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"))
-        logger.info(f"[night-receipt] instance={instance_id[:12]} source=api ok={bool(receipt.get('ok'))}")
+        logger.info(f"[night-receipt] instance={instance_id[:12]} source={source} ok={bool(receipt.get('ok'))}")
         return fact
     except Exception as e:
         logger.warning(f"[night-receipt] instance={instance_id[:12]} failed: {type(e).__name__}")
