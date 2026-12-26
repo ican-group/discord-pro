@@ -455,6 +455,15 @@ def source_line(result: Mapping[str, Any]) -> str:
     return "Source: GridScan Agent (" + "; ".join(_SOURCES[a] for a in used) + ")"
 
 
+def _call_outcome(c: Mapping[str, Any]) -> str:
+    """How one call ended, for the prompt. A call the agent counts as answered despite a non-2xx code (no thaws
+    for the address, an address that was never used) is shown as an answer: "HTTP 400" reads as a failure."""
+    status = c.get("status")
+    if c.get("ok") and isinstance(status, int) and not 200 <= status < 300:
+        return "answered (nothing on record; see the agent's answer)"
+    return f"HTTP {status}"
+
+
 def lookup_block(result: Mapping[str, Any], *, at: str, reply_format: str) -> str:
     """What the bot's prompt receives for an agent lookup: the calls it made and its answer."""
     calls = call_summary(result.get("tool_calls") or [])
@@ -476,7 +485,7 @@ def lookup_block(result: Mapping[str, Any], *, at: str, reply_format: str) -> st
     status = "ok" if ok and len(ok) == len(calls) else ("partly failed" if ok else "lookup unavailable")
     ids = looked_up_ids(result.get("tool_calls") or [])
     lines += [f"Status: {status} (fresh lookup at {at})",
-              "API calls: " + "; ".join(f"{c['tool']} → HTTP {c['status']}" for c in calls)]
+              "API calls: " + "; ".join(f"{c['tool']} → {_call_outcome(c)}" for c in calls)]
     if "cardano_kb" in sources(result)["used"]:
         lines.append("Documentation: Knowledge Base entries (FAQs, guides) can be out of date. Give distribution or "
                      "claim instructions, eligibility, deadlines, fees, portals and procedures as what the named "

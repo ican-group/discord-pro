@@ -309,3 +309,15 @@ def test_documentation_answers_carry_the_currency_caution():
     assert "not as verified current information" in ac.lookup_block(kb, at="t", reply_format="x")
     chain = {"ok": True, "reply": "Epoch 674", "apis_used": ["gridscan"], "tool_calls": [_call("gridscan_epochs_latest")]}
     assert "Documentation:" not in ac.lookup_block(chain, at="t", reply_format="x")
+
+
+def test_lookup_block_shows_an_answered_non_2xx_call_as_an_answer_not_http_400():
+    # The agent marks Midnight's no_redeemable_thaws (HTTP 400) and an unused address (404) as answered.
+    calls = [{"tool": "midnight_getThawSchedule", "status_code": 400, "success": True},
+             {"tool": "gridscan_address_summary", "status_code": 404, "success": True},
+             {"tool": "gridscan_tx_info", "status_code": 500, "success": False}]
+    block = ac.lookup_block({"ok": True, "reply": "No thaws.", "tool_calls": calls}, at="t", reply_format="x")
+    assert "midnight_getThawSchedule → answered (nothing on record" in block
+    assert "gridscan_address_summary → answered" in block
+    assert "HTTP 400" not in block and "HTTP 404" not in block
+    assert "gridscan_tx_info → HTTP 500" in block
