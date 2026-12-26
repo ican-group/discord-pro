@@ -27,6 +27,10 @@ MODEL_PRICES: Dict[str, tuple] = {
     "claude-haiku-5-5": (0.10, 0.50),
     "claude-haiku-4-5": (1.00, 5.00),
 }
+# Prompt caching: cache reads cost a fraction of the input price (by model; 0.1 elsewhere), and cache
+# writes (5-minute lifetime) cost 1.25 times it. The GridScan agent caches its tool definitions.
+CACHE_READ_FACTOR = {"claude-fable-5-2": 0.025, "claude-opus-5-5": 0.05, "claude-sonnet-5-5": 0.05}
+CACHE_WRITE_FACTOR = 1.25
 HAIKU_55_LONG_PROMPT = 100_000
 HAIKU_55_LONG_PRICES = (0.50, 2.50)
 
@@ -142,13 +146,19 @@ def discord_keys_in_use(discord_config: Optional[Dict[str, Any]], bot_config: Op
     return {"discord_key_set": False, "replies": used, "drafts": used}
 
 
-def estimate_cost(model: Optional[str], input_tokens: int, output_tokens: int) -> Optional[float]:
+def estimate_cost(model: Optional[str], input_tokens: int, output_tokens: int,
+                  cache_read: int = 0, cache_write: int = 0) -> Optional[float]:
+    """Estimated cost in dollars. input_tokens includes any cache_read and cache_write tokens (as the
+    GridScan agent reports them); those are priced at the cache rates, the rest at the input price."""
     prices = MODEL_PRICES.get(model or "")
     if not prices:
         return None
     if model == "claude-haiku-5-5" and (input_tokens or 0) > HAIKU_55_LONG_PROMPT:
         prices = HAIKU_55_LONG_PRICES
-    return round(((input_tokens or 0) * prices[0] + (output_tokens or 0) * prices[1]) / 1_000_000, 6)
+    read, write = max(cache_read or 0, 0), max(cache_write or 0, 0)
+    plain = max((input_tokens or 0) - read - write, 0)
+    inp = plain + read * CACHE_READ_FACTOR.get(model or "", 0.1) + write * CACHE_WRITE_FACTOR
+    return round((inp * prices[0] + (output_tokens or 0) * prices[1]) / 1_000_000, 6)
 
 
 def task_of(row: Dict[str, Any]) -> Optional[str]:
@@ -187,7 +197,8 @@ def activity_row(row: Dict[str, Any], labels: Dict[str, str]) -> Dict[str, Any]:
         "model": model,
         "input_tokens": in_tok,
         "output_tokens": out_tok,
-        "cost": estimate_cost(model, in_tok, out_tok) if row.get("success", True) else 0.0,
+        "cost": estimate_cost(model, in_tok, out_tok, row.get("cache_read_tokens") or 0,
+                              row.get("cache_write_tokens") or 0) if row.get("success", True) else 0.0,
         "success": row.get("success", True),
         "error_type": row.get("error_type"),
         "used_fallback": bool(row.get("used_fallback")),
