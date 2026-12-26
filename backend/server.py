@@ -5003,6 +5003,23 @@ async def debug_discord_roles(instance_id: str = Depends(get_instance_access)):
 v1_router = APIRouter(prefix="/api/v1")
 
 
+async def _night_receipt_fact(instance_id: str, text: str, bot_config: dict) -> str:
+    """Spec 060: for an API question whether an address received NIGHT, the exact latest receipt read in code
+    (no model), as lookup data. Empty when the question isn't one, lookups are off, or the check failed."""
+    try:
+        address = redemption.asks_night_received(text)
+        tools = _redemption_tools(instance_id) if address and bot_config.get("api_lookups_enabled") else None
+        if not tools:
+            return ""
+        receipt = await redemption.night_receipt(tools, address)
+        fact = redemption.night_receipt_fact(receipt, datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"))
+        logger.info(f"[night-receipt] instance={instance_id[:12]} source=api ok={bool(receipt.get('ok'))}")
+        return fact
+    except Exception as e:
+        logger.warning(f"[night-receipt] instance={instance_id[:12]} failed: {type(e).__name__}")
+        return ""
+
+
 @v1_router.post("/chat")
 async def external_chat(
     body: ExternalChatRequest,
@@ -5013,8 +5030,12 @@ async def external_chat(
     session_id = body.session_id or str(uuid.uuid4())
     bot_config = await db.bot_config.find_one({"instance_id": instance_id}, {"_id": 0}) or {}
     knowledge = await search_knowledge(body.message, instance_id, source="api")
-    looked = await _api_lookup_context(instance_id, body.message, bot_config, "api", conversation=f"api:{session_id}")
+    looked, night_fact = await asyncio.gather(
+        _api_lookup_context(instance_id, body.message, bot_config, "api", conversation=f"api:{session_id}"),
+        _night_receipt_fact(instance_id, body.message, bot_config))
     lookup = looked["context"]
+    if lookup and night_fact and not looked["reply"]:
+        lookup = f"{lookup}\n\n{night_fact}"
     if knowledge == "__NO_KB__" and lookup:
         knowledge = ""
     if knowledge == "__NO_KB__" and _kb_general_allowed(bot_config):

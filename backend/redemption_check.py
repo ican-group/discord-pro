@@ -219,13 +219,13 @@ def _api_error(status, what: str) -> str:
     return f"the GridScan API returned HTTP {status} for the {what}"
 
 
-def night_received(data, address: str) -> Optional[int]:
+def night_received(data, address: str, side: str = "outputs") -> Optional[int]:
     """Raw NIGHT units a transaction's outputs paid to address (0 when none); None when data isn't a
-    transaction's UTxOs."""
-    if not isinstance(data, dict) or not isinstance(data.get("outputs"), list):
+    transaction's UTxOs. side="inputs": the NIGHT the address spent in it."""
+    if not isinstance(data, dict) or not isinstance(data.get(side), list):
         return None
     total = 0
-    for o in data["outputs"]:
+    for o in data[side]:
         if not isinstance(o, dict) or not isinstance(o.get("amount"), list):
             return None
         if o.get("address") != address:
@@ -264,7 +264,7 @@ async def night_receipt(tools: Tools, address: str) -> Dict[str, Any]:
         async with limit:
             return await _read(tools, TX_UTXOS_TOOL, {"hash": tx})
     answers = await asyncio.gather(*(detail(tx) for tx, _ in txs))
-    utxos, receipts = {}, []
+    utxos, receipts, sends = {}, [], []
     for (tx, when), (status, data, error) in zip(txs, answers):
         if error:
             return {"ok": False, "error": error}
@@ -276,12 +276,22 @@ async def night_receipt(tools: Tools, address: str) -> Dict[str, Any]:
         utxos[tx] = data
         if received:
             receipts.append((when, tx, received))
+        spent = night_received(data, address, "inputs")
+        if spent and spent > received:                  # NIGHT left the address (net of change back to it)
+            sends.append((when, tx, spent - received))
+    sent = None
+    if sends:                                           # spec 060: the latest NIGHT sent out, from the same reads
+        when, tx, raw = max(sends, key=lambda r: r[0])
+        sent = {"date": datetime.fromtimestamp(when, timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
+                "amount": night_amount(raw), "tx": tx}
+    extra = {"sent": sent} if sent else {}
     if not receipts:
-        return {"ok": True, "night": {"received": False}, "error": None, "utxos": utxos}
+        return {"ok": True, "night": {"received": False, **extra}, "error": None, "utxos": utxos}
     when, tx, raw = max(receipts, key=lambda r: r[0])   # the first of equals: the list is newest first
     date = datetime.fromtimestamp(when, timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
     return {"ok": True, "error": None, "utxos": utxos,
-            "night": {"received": True, "date": date, "amount": night_amount(raw), "tx": tx, "receipts": len(receipts)}}
+            "night": {"received": True, "date": date, "amount": night_amount(raw), "tx": tx, "receipts": len(receipts),
+                      **extra}}
 
 
 async def tx_utxos(tools: Tools, tx: str) -> tuple:
@@ -463,6 +473,45 @@ async def check_address(tools: Optional[Tools], address: str, client: Optional[h
 
 def _short_tx(tx: str) -> str:
     return f"{tx[:8]}…{tx[-4:]}"
+
+
+_NIGHT_WORD = re.compile(r"\bnight\b", re.I)
+_RECEIVE_WORD = re.compile(r"\b(receiv\w*|receipts?|got|get|arriv\w*|sent\s+to|deposit\w*|payouts?|paid)\b", re.I)
+
+
+def asks_night_received(text: str) -> Optional[str]:
+    """Spec 060: the one payment address in a question about whether it received NIGHT, else None."""
+    addresses = find_addresses(text or "")
+    if len(addresses) != 1:
+        return None
+    rest = (text or "").replace(addresses[0], " ")
+    return addresses[0] if _NIGHT_WORD.search(rest) and _RECEIVE_WORD.search(rest) else None
+
+
+def night_receipt_fact(receipt: Dict[str, Any], at: str) -> str:
+    """Spec 060: the code-read receipt check as lookup data the reply model treats as authoritative. Empty when
+    the check didn't work (the agent's answer stands)."""
+    if not receipt.get("ok"):
+        return ""
+    night = receipt.get("night") or {}
+    read = len(receipt.get("utxos") or {})
+    span = f"all {read} of its transactions" if 0 < read < TX_WINDOW else f"its newest {TX_WINDOW} transactions"
+    head = (f"VERIFIED NIGHT RECEIPT CHECK (read in code from {span} at {at}). "
+            "This is authoritative for whether and when the address received NIGHT: if the agent's answer is vaguer "
+            "or disagrees, use this. Give the amount, date and full transaction hash plainly.")
+    if night.get("no_history"):
+        body = "NIGHT received: none. The address has no transactions on chain (it has never been used)."
+    elif not night.get("received"):
+        body = f"NIGHT received: none in {span}."
+    else:
+        body = (f"Latest NIGHT received by this address: {night['amount']} on {night['date']} in transaction "
+                f"{night['tx']}. Transactions in which it received NIGHT, of {span}: {night['receipts']}.")
+    if sent := night.get("sent"):
+        body += (f"\nLatest NIGHT sent out from this address: {sent['amount']} on {sent['date']} in transaction "
+                 f"{sent['tx']}.")
+    elif not night.get("no_history"):
+        body += f"\nNIGHT sent out from this address: none in {span}."
+    return f"{head}\n{body}"
 
 
 def receipt_line(result: Dict[str, Any]) -> str:
