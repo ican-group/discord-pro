@@ -174,8 +174,6 @@ async def send_reset_email(to_email: str, code: str):
         print(f"\n{'='*50}\nFALLBACK RESET EMAIL\nTo: {to_email}\nCode: {code}\n{'='*50}\n")
 
 
-
-
 class UserRegister(BaseModel):
     email: str
     password: str
@@ -1648,7 +1646,9 @@ def build_system_prompt(bot_config: dict, knowledge_context: str = "", tone_exam
             "value isn't in this lookup rather than guessing it.\n"
             "- Mention the source once, naturally, by the exact name in the Source line (for example "
             "\"according to <that name>\").\n"
-            "- Follow the Reply format line for this channel.\n"
+            "- Follow the Reply format line for this channel silently: write the reply in that format from "
+            "the start, even where the agent answer uses other formatting, and never mention or comment on "
+            "formatting in the reply.\n"
             "- Don't mention field counts or missing fields, and don't suggest an explorer unless the lookup "
             "was unavailable. If a requested detail isn't in the data, say this lookup doesn't include it.\n"
             "- Values you gave earlier in this conversation came from earlier lookups (see EARLIER LOOKUP "
@@ -2862,8 +2862,6 @@ async def unassign_user(instance_id: str, user_id: str, current_user: dict = Dep
     return {"success": True}
 
 
-
-
 # ==================== API INTEGRATIONS: GRIDSCAN AGENT ONLY (specs 024, 033) ====================
 # The bot's live Cardano lookups go only through the GridScan Agent (GRIDSCAN_AGENT_URL, agent_connection.py).
 # The direct API integrations of specs 015, 017 and 018 (imported OpenAPI endpoints, saved lookups, the
@@ -3228,6 +3226,8 @@ async def _agent_lookup_context(instance_id: str, text: str, source: str, conver
         else:
             out["reply"] = agentconn.raw_text(payloads, at=at, markdown=source == "api")
         return out
+    if source == "web" and result.get("reply"):
+        result = {**result, "reply": _web_plain_text(result["reply"])}
     out["context"] = agentconn.lookup_block(result, at=at, reply_format=reply_format)
     return out
 
@@ -3252,6 +3252,18 @@ async def _api_lookup_context(instance_id: str, text: str, bot_config: dict, sou
 
 # ==================== CHAT (PUBLIC) ====================
 
+_MD_STRONG = re.compile(r"(?<!\w)(\*\*|__)(?=\S)(.+?)(?<=\S)\1(?!\w)")  # one line; not inside names like a__b__c
+_MD_HEADING = re.compile(r"^[ \t]{0,3}#{1,6}[ \t]+", re.M)
+_MD_CODE = re.compile(r"(?<!`)`([^`\n]+)`(?!`)")  # inline code, not ``` fences
+
+
+def _web_plain_text(reply: str) -> str:
+    """The web chat widget shows plain text: drop bold, inline-code and heading marks. Used on the GridScan
+    agent's Markdown answer before the reply model sees it (so it has nothing to "correct" out loud), and on
+    the reply itself."""
+    return _MD_HEADING.sub("", _MD_CODE.sub(r"\1", _MD_STRONG.sub(r"\2", reply or ""))).strip()
+
+
 @api_router.post("/chat/send")
 async def send_chat_message(body: ChatMessage):
     session_id = body.session_id or str(uuid.uuid4())
@@ -3273,6 +3285,7 @@ async def send_chat_message(body: ChatMessage):
         system_prompt = build_system_prompt(bot_config, knowledge, tone, lookup_context=lookup, lookup_hint=looked.get("hint", ""))
         response = await call_claude(session_id, body.message, system_prompt,
                                     instance_id=instance_id, platform="web", model=bot_config.get("model"), instance_api_key=bot_config.get("api_key"), effort=bot_config.get("effort"), task="web_chat")
+        response = _web_plain_text(response)
     await save_conversation(session_id, body.message, response, platform="web", instance_id=instance_id)
     result = {"response": response, "session_id": session_id}
     if looked.get("lookup"):
@@ -3968,7 +3981,6 @@ async def update_source(source_id: str, body: SourceUpdate, instance_id: str = D
     if not updated:
         raise HTTPException(status_code=404, detail="Source not found")
     return updated
-
 
 
 class CategoryRename(BaseModel):
@@ -4974,7 +4986,6 @@ async def debug_discord_roles(instance_id: str = Depends(get_instance_access)):
     except Exception as e:
         result["exception"] = str(e)
     return result
-
 
 
 # ==================== EXTERNAL API (v1) ====================
