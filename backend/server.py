@@ -258,6 +258,8 @@ class BotConfigUpdate(BaseModel):
     # API Integrations' own Anthropic key: sent to the GridScan Agent with each lookup. "" removes it.
     gridscan_api_key: Optional[str] = None
     gridscan_api_key_label: Optional[str] = None
+    # Spec 057: the model for on-chain lookups (sent to the GridScan Agent). "" = the agent's own model.
+    gridscan_model: Optional[str] = None
     # Zendesk's own persona and custom instructions (Zendesk Settings); unset = the chat bot's.
     zendesk_persona: Optional[str] = None
     zendesk_custom_instructions: Optional[str] = None
@@ -3140,10 +3142,17 @@ _REPLY_FORMAT = {
 }
 
 
+def _lookup_model(config: Optional[dict]) -> Optional[str]:
+    """Spec 057: the workspace's model for on-chain lookups, or None for the GridScan agent's own."""
+    model = _current_model_id((config or {}).get("gridscan_model") or "")
+    return model if model in ALLOWED_MODELS else None
+
+
 async def _agent_chat(instance_id: str, config: dict, message: str, session: str, source: str) -> dict:
     """One GridScan Agent chat for a lookup, with the API Integrations key when set, logged in llm_usage."""
     key = key_usage.gridscan_key(config)
-    result = await agentconn.chat(message, session, api_key=key or None, workspace=instance_id)
+    result = await agentconn.chat(message, session, api_key=key or None, workspace=instance_id,
+                                  model=_lookup_model(config))
     tokens = result.get("tokens_used") or {}
     in_tok, out_tok = int(tokens.get("input") or 0), int(tokens.get("output") or 0)
     if not result.get("ok") or in_tok or out_tok:    # a "/tools" answer or a reply from memory costs nothing
@@ -3617,6 +3626,15 @@ async def update_bot_config(body: BotConfigUpdate, instance_id: str = Depends(ge
         update_data["model"] = _current_model_id(update_data["model"])
     if "model" in update_data and update_data["model"] not in ALLOWED_MODELS:
         raise HTTPException(status_code=400, detail=f"Invalid model. Allowed: {sorted(ALLOWED_MODELS)}")
+    if "gridscan_model" in update_data:  # spec 057: "" = the GridScan agent's own model
+        lookup_model = update_data.pop("gridscan_model").strip()
+        if not lookup_model:
+            unset_fields["gridscan_model"] = ""
+        elif _current_model_id(lookup_model) not in ALLOWED_MODELS:
+            raise HTTPException(status_code=400, detail=f"Invalid lookup model. Allowed: agent default, "
+                                                        f"{', '.join(sorted(ALLOWED_MODELS))}")
+        else:
+            update_data["gridscan_model"] = _current_model_id(lookup_model)
     if not update_data and not unset_fields:
         raise HTTPException(status_code=400, detail="No fields provided")
     update_data["updated_at"] = datetime.now(timezone.utc).isoformat()
