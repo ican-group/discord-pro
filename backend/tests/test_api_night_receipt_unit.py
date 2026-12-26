@@ -120,3 +120,45 @@ def test_api_leaves_other_questions_and_failed_checks_alone(monkeypatch):
     assert "address" not in seen
     seen = _run_chat(monkeypatch, f"Has {BASE} received any NIGHT recently?", receipt={"ok": False, "error": "busy"})
     assert "AGENT LOOKUP" in seen["prompt"] and "VERIFIED NIGHT" not in seen["prompt"]
+
+
+def _run_web(monkeypatch, message, receipt=None):
+    import server
+    seen = {}
+
+    class _Coll:
+        async def find_one(self, *a, **k):
+            return {"api_lookups_enabled": True, "model": "claude-haiku-5-5"}
+    monkeypatch.setattr(server, "db", type("DB", (), {"bot_config": _Coll()})())
+
+    async def none(*a, **k):
+        return ""
+
+    async def lookup(*a, **k):
+        return {"context": "AGENT LOOKUP", "reply": None, "hint": ""}
+
+    async def claude(sid, msg, system_prompt, **k):
+        seen["prompt"] = system_prompt
+        return "**answer**"
+
+    async def receipt_check(tools, address):
+        seen["address"] = address
+        return receipt or {"ok": True, "night": {"received": True, "amount": "1.000000 NIGHT",
+                                                 "date": "2026-08-08 14:57 UTC", "tx": TX, "receipts": 1}}
+    monkeypatch.setattr(server, "search_knowledge", none)
+    monkeypatch.setattr(server, "_api_lookup_context", lookup)
+    monkeypatch.setattr(server, "get_tone_examples_text", none)
+    monkeypatch.setattr(server, "call_claude", claude)
+    monkeypatch.setattr(server, "save_conversation", none)
+    monkeypatch.setattr(server, "_redemption_tools", lambda inst: (lambda *a: None))
+    monkeypatch.setattr(server.redemption, "night_receipt", receipt_check)
+    r = asyncio.run(server.send_chat_message(server.ChatMessage(message=message, instance_id="i", session_id="s")))
+    assert r["response"] == "answer"                     # still plain text on the web
+    return seen
+
+
+def test_web_chat_adds_the_verified_receipt_too(monkeypatch):
+    seen = _run_web(monkeypatch, f"Has {BASE} received any NIGHT recently?")
+    assert seen["address"] == BASE and "VERIFIED NIGHT RECEIPT CHECK" in seen["prompt"] and TX in seen["prompt"]
+    seen = _run_web(monkeypatch, f"What is the ADA balance of {BASE}?")
+    assert "address" not in seen and "VERIFIED NIGHT" not in seen["prompt"]

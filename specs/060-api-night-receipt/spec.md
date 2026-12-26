@@ -1,4 +1,4 @@
-# Spec 060: exact NIGHT receipt for "did this address receive NIGHT?" on the API
+# Spec 060: exact NIGHT receipt for "did this address receive NIGHT?" on the API and web chat
 
 ## Problem
 On the external API (`POST /api/v1/chat`), "Has <address> received any NIGHT recently?" gets the GridScan agent's
@@ -23,8 +23,9 @@ answer.
   NIGHT from the address. The block names the real number of transactions read when it is under 20.
 - If the check can't run or fails, nothing is added (the agent's answer stands as before).
 - Only when the workspace has API lookups on (spec 033), same as the agent lookup.
-- API only. Discord keeps its offer-then-"yes" flow (spec 058: no redemption check unless the member
-  confirms). Web chat is unchanged; it can reuse this later.
+- API and web chat (`POST /api/chat/send`; added after the API, same check and block; the reply is still
+  plain text). Discord keeps its offer-then-"yes" flow (spec 058: no redemption check unless the member
+  confirms).
 
 ## Cost
 No model tokens: 1 transaction-list call plus up to 20 transaction-detail calls to GridScan (5 at a time).
