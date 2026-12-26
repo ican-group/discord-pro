@@ -11,7 +11,11 @@ export const ACCENT = "#0A6CF5";   // selected options, switches, Save and the a
 // pages so their text matches the rows.
 export const TAB_SCALE = { zoom: 1.2 };
 
-export const PAGE_COLUMN = { maxWidth: "1280px", margin: "0 auto" };
+// The page content is drawn from a design at a larger scale than the sidebar: CONTENT_SCALE shrinks the
+// whole column evenly (text, spacing, icons) so it sits in proportion with the sidebar and navigation.
+// The column's on-screen width stays 1280px.
+export const CONTENT_SCALE = 0.85;
+export const PAGE_COLUMN = { maxWidth: `${Math.round(1280 / CONTENT_SCALE)}px`, margin: "0 auto", zoom: CONTENT_SCALE };
 
 export const S = {
   card: { backgroundColor: colors.bg.surface, border: `1px solid ${colors.border.default}`, borderRadius: "14px" },

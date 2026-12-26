@@ -316,7 +316,7 @@ export default function AdminLayout() {
         </div>
       </aside>
 
-      <main style={{ marginLeft: "250px", flex: 1, minHeight: "100vh", backgroundColor: colors.bg.base }}
+      <main style={{ marginLeft: "250px", flex: 1, minWidth: 0, minHeight: "100vh", backgroundColor: colors.bg.base }}
         onClick={() => dropdownOpen && setDropdownOpen(false)}
       >
         <Outlet />
