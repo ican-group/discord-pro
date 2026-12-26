@@ -146,7 +146,8 @@ async def health(base: Optional[str] = None) -> Dict[str, Any]:
 
 
 async def chat(message: str, session: str, base: Optional[str] = None, timeout: float = CHAT_TIMEOUT,
-               api_key: Optional[str] = None, workspace: Optional[str] = None) -> Dict[str, Any]:
+               api_key: Optional[str] = None, workspace: Optional[str] = None,
+               model: Optional[str] = None) -> Dict[str, Any]:
     """POST /api/chat. Returns the agent's JSON plus ``ok``, ``http_status``, ``duration_ms`` and
     ``error`` (a short reason when not ok). ``api_key``: the workspace's API Integrations key (spec
     033), used by the agent for this request only; without it the agent uses its own."""
@@ -155,7 +156,8 @@ async def chat(message: str, session: str, base: Optional[str] = None, timeout: 
     out: Dict[str, Any] = {"ok": False, "http_status": None, "error": "", "reply": "", "tool_calls": [], "raw_json": None}
     try:
         async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as client:
-            body = {"message": message, "session_id": session, **({"api_key": api_key} if api_key else {})}
+            body = {"message": message, "session_id": session, **({"api_key": api_key} if api_key else {}),
+                    **({"model": model} if model else {})}  # spec 057: else the agent's own model
             r = await client.post(f"{base}/api/chat", json=body, headers=_headers(workspace))
         out["http_status"] = r.status_code
         if r.status_code != 200:

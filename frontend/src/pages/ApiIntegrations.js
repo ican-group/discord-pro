@@ -8,6 +8,7 @@ import { colors, fonts, T } from "@/theme";
 import GridScanAgentStatus from "@/components/GridScanAgentStatus";
 import IntegrationKeySettings from "@/components/IntegrationKeySettings";
 import KeyActivity from "@/components/KeyActivity";
+import LookupModelSetting from "@/components/LookupModelSetting";
 import { TAB_SCALE, PAGE_COLUMN, S, Row, Pill, Toggle, PageHeader, TabBar, SummaryItem, SummaryDivider, SummaryBar, OutlineButton,
   noteStyle } from "@/components/SettingsUI";
 
@@ -20,7 +21,7 @@ const API_NAMES = { gridscan: "Gridscan API", cardano_kb: "Cardano Knowledge Bas
 const TABS = [
   { id: "access", label: "Bot access", icon: ShieldCheck },
   { id: "lookups", label: "Recent lookups", icon: ListTree },
-  { id: "key", label: "API key", icon: Key },
+  { id: "key", label: "API key & model", icon: Key },
   { id: "usage", label: "Usage & activity", icon: Activity },
 ];
 
@@ -262,6 +263,7 @@ export default function ApiIntegrations() {
           <div style={{ marginTop: "30px", ...TAB_SCALE }} data-testid="api-key-tab">
             <AuthenticationOverview agent={agent} />
             <IntegrationKeySettings key={`key-${instanceId}`} instanceId={instanceId} integration="gridscan" showActivity={false} />
+            <LookupModelSetting key={`model-${instanceId}`} instanceId={instanceId} />
           </div>
         )}
 
