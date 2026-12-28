@@ -526,6 +526,31 @@ def receipt_line(result: Dict[str, Any]) -> str:
     return f"Latest NIGHT receipt: {night['amount']} on {night['date']} (tx `{_short_tx(night['tx'])}`)."
 
 
+# Spec 061: a skipped thaw isn't redeemed on its own. Its NIGHT rolls into the next thaw, and the redemption API
+# reports that next thaw's amount with the skipped NIGHT included, so skipped amounts must never be added to the
+# others (ticket 9670: 22,942 / 45,884 / 68,826 / 91,768 NIGHT, the last one confirmed and received in full).
+REDEEMED_STATUSES = ("confirmed", "redeemed")
+
+
+def _rolled_into(thaws: List[Dict[str, Any]]) -> Dict[int, Optional[Dict[str, Any]]]:
+    """For each skipped thaw (by index), the next thaw, which its NIGHT rolled into (None when it's the last)."""
+    return {i: (thaws[i + 1] if i + 1 < len(thaws) else None)
+            for i, t in enumerate(thaws) if t["status"] == "skipped"}
+
+
+def schedule_summary(thaws: List[Dict[str, Any]]) -> str:
+    """The allocation worked out in code when a thaw rolled over, and whether anything is left to redeem."""
+    rolled = _rolled_into(thaws)
+    counted = [t for i, t in enumerate(thaws) if not (i in rolled and rolled[i] is not None)]
+    parts = []
+    if len(counted) < len(thaws):
+        parts.append("Skipped thaws aren't extra NIGHT: each one rolled into the next thaw. "
+                     f"Allocation: {night_amount(sum(t['raw'] for t in counted))}.")
+    if counted and all(t["status"] in REDEEMED_STATUSES for t in counted):
+        parts.append("Nothing is left to redeem.")
+    return " ".join(parts)
+
+
 def schedule_lines(result: Dict[str, Any]) -> List[str]:
     schedule = result["schedule"]
     if not schedule["ok"]:
@@ -533,12 +558,19 @@ def schedule_lines(result: Dict[str, Any]) -> List[str]:
     if schedule.get("none_found") or not schedule["thaws"]:
         return ["Redemption schedule: the redemption portal has no thaws for this address."]
     latest = ((result.get("receipt") or {}).get("night") or {}).get("tx")
+    thaws = schedule["thaws"]
+    rolled = _rolled_into(thaws)
     lines = ["Redemption schedule (Midnight redemption portal):"]
-    for t in schedule["thaws"]:
+    for i, t in enumerate(thaws):
         line = f"• {t['date']}: {t['amount']}, {t['status']}"
+        if i in rolled:
+            line += (f" (not redeemed separately: rolled into the {rolled[i]['date']} thaw, whose amount includes it)"
+                     if rolled[i] else " (no later thaw listed)")
         if t["tx"]:
             line += f" (tx `{_short_tx(t['tx'])}`{', the latest NIGHT receipt' if t['tx'] == latest else ''})"
         lines.append(line)
+    if summary := schedule_summary(thaws):
+        lines.append(summary)
     return lines
 
 

@@ -482,3 +482,44 @@ def test_lookup_hints_by_stage():
     tx = rc.lookup_hint({"stage": "tx", "address": TX})
     assert "transaction hash" in tx and "added after your reply" in tx and rc._MIXUP in tx
     assert "whole wallet" in rc.lookup_hint({"stage": "stake", "address": STAKE})
+
+
+# Spec 061: skipped thaws roll into the next one, whose amount includes them (ticket 9670's schedule).
+def _thaw(date, raw, status, tx=None):
+    return {"date": date, "amount": rc.night_amount(raw), "raw": raw, "status": status, "tx": tx}
+
+
+def _schedule(*thaws):
+    return {"schedule": {"ok": True, "thaws": list(thaws), "error": None}, "receipt": {"night": {"tx": TX}}}
+
+
+def test_skipped_thaws_say_where_they_went_and_are_not_added_again():
+    lines = rc.schedule_lines(_schedule(_thaw("2026-02-26", 22942156802, "skipped"),
+                                        _thaw("2026-05-27", 45884313604, "skipped"),
+                                        _thaw("2026-08-25", 68826470406, "skipped"),
+                                        _thaw("2026-11-23", 91768627209, "confirmed", TX)))
+    assert lines[1] == ("• 2026-02-26: 22,942.156802 NIGHT, skipped (not redeemed separately: rolled into the "
+                        "2026-05-27 thaw, whose amount includes it)")
+    assert "rolled into the 2026-11-23 thaw" in lines[3]
+    assert lines[4].startswith("• 2026-11-23: 91,768.627209 NIGHT, confirmed (tx") and "latest NIGHT receipt" in lines[4]
+    assert lines[5] == ("Skipped thaws aren't extra NIGHT: each one rolled into the next thaw. "
+                        "Allocation: 91,768.627209 NIGHT. Nothing is left to redeem.")
+    assert "229,421" not in "\n".join(lines)
+
+
+def test_a_last_skipped_thaw_counts_and_leaves_something_to_redeem():
+    lines = rc.schedule_lines(_schedule(_thaw("2026-08-25", 10**7, "confirmed", TX), _thaw("2026-11-23", 10**7, "skipped")))
+    assert lines[2].endswith("skipped (no later thaw listed)")
+    assert len(lines) == 3  # nothing rolled over, and not everything is redeemed
+
+
+def test_an_upcoming_thaw_after_a_skipped_one_is_not_nothing_left():
+    lines = rc.schedule_lines(_schedule(_thaw("2026-08-25", 10**7, "skipped"), _thaw("2026-11-23", 2 * 10**7, "upcoming")))
+    assert lines[-1] == ("Skipped thaws aren't extra NIGHT: each one rolled into the next thaw. "
+                         "Allocation: 20.000000 NIGHT.")
+
+
+def test_a_plain_redeemed_schedule_just_says_nothing_is_left():
+    lines = rc.schedule_lines(_schedule(_thaw("2026-08-25", 10**7, "redeemed", TX), _thaw("2026-11-23", 10**7, "confirmed")))
+    assert lines[-1] == "Nothing is left to redeem."
+    assert not any("Allocation" in line for line in lines)
