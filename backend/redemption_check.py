@@ -265,6 +265,8 @@ async def night_receipt(tools: Tools, address: str) -> Dict[str, Any]:
             return await _read(tools, TX_UTXOS_TOOL, {"hash": tx})
     answers = await asyncio.gather(*(detail(tx) for tx, _ in txs))
     utxos, receipts, sends = {}, [], []
+    times = dict(txs)                                    # spec 062: for the redemption payouts' dates
+    complete = len(txs) < TX_WINDOW                      # fewer than the window: the whole history was read
     for (tx, when), (status, data, error) in zip(txs, answers):
         if error:
             return {"ok": False, "error": error}
@@ -286,10 +288,11 @@ async def night_receipt(tools: Tools, address: str) -> Dict[str, Any]:
                 "amount": night_amount(raw), "tx": tx}
     extra = {"sent": sent} if sent else {}
     if not receipts:
-        return {"ok": True, "night": {"received": False, **extra}, "error": None, "utxos": utxos}
+        return {"ok": True, "night": {"received": False, **extra}, "error": None, "utxos": utxos,
+                "times": times, "complete": complete}
     when, tx, raw = max(receipts, key=lambda r: r[0])   # the first of equals: the list is newest first
     date = datetime.fromtimestamp(when, timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
-    return {"ok": True, "error": None, "utxos": utxos,
+    return {"ok": True, "error": None, "utxos": utxos, "times": times, "complete": complete,
             "night": {"received": True, "date": date, "amount": night_amount(raw), "tx": tx, "receipts": len(receipts),
                       **extra}}
 
@@ -464,7 +467,12 @@ async def check_address(tools: Optional[Tools], address: str, client: Optional[h
         thaw_schedule(address, client),
         night_receipt(tools, address) if tools else asyncio.sleep(0, unavailable))
     utxos = receipt.pop("utxos", None) or {}
+    times = receipt.pop("times", None) or {}
+    complete = receipt.pop("complete", False)
     result = {"address": address, "schedule": schedule, "receipt": receipt}
+    if receipt.get("ok"):
+        result["payouts"] = redemption_payouts(utxos, times, address)
+        result["complete"] = complete
     night = receipt.get("night") or {}
     if tools and with_source and night.get("received"):
         result["source"] = await receipt_source(tools, address, night["tx"], utxos.get(night["tx"]))
@@ -538,14 +546,81 @@ def _rolled_into(thaws: List[Dict[str, Any]]) -> Dict[int, Optional[Dict[str, An
             for i, t in enumerate(thaws) if t["status"] == "skipped"}
 
 
-def schedule_summary(thaws: List[Dict[str, Any]]) -> str:
-    """The allocation worked out in code when a thaw rolled over, and whether anything is left to redeem."""
+def redemption_payouts(utxos: Dict[str, Any], times: Dict[str, int], address: str) -> List[Dict[str, Any]]:
+    """Spec 062: the NIGHT receipts paid only from script addresses (what a redemption payout looks like), from
+    the transactions already read: [{tx, raw, date}], newest first."""
+    out = []
+    for tx, data in utxos.items():
+        raw = night_received(data, address)
+        parsed = parse_source(data, address, tx) if raw else None
+        kinds = {s["kind"] for s in (parsed or {}).get("senders", []) if s["kind"] != "self"}
+        if kinds == {"script"}:
+            when = times.get(tx) or 0
+            out.append({"tx": tx, "raw": raw, "when": when,
+                        "date": datetime.fromtimestamp(when, timezone.utc).strftime("%Y-%m-%d %H:%M UTC")})
+    return sorted(out, key=lambda p: -p["when"])
+
+
+def paid_skipped(result: Dict[str, Any]) -> Dict[int, Dict[str, Any]]:
+    """Spec 062: skipped thaws (by index) that a payout the schedule doesn't list matches exactly (same amount, on
+    or after the thaw's date): the portal says skipped, but the chain shows it redeemed (ticket 9665)."""
+    thaws = (result.get("schedule") or {}).get("thaws") or []
+    listed = {t["tx"] for t in thaws if t["tx"]}
+    free = [p for p in result.get("payouts") or [] if p["tx"] not in listed]
+    out: Dict[int, Dict[str, Any]] = {}
+    for i, t in enumerate(thaws):
+        if t["status"] != "skipped":
+            continue
+        match = next((p for p in free if p["raw"] == t["raw"] and p["date"][:10] >= t["date"]), None)
+        if match:
+            out[i] = match
+            free.remove(match)
+    return out
+
+
+def redeemable_check(result: Dict[str, Any]) -> Optional[Dict[str, str]]:
+    """Spec 062, the known portal issue: a thaw shown as redeemable that was already redeemed (claiming it then
+    fails). {"state": "already_redeemed" | "not_paid_out", "text"}; None when no thaw is redeemable or the
+    NIGHT receipts weren't read."""
+    schedule = result.get("schedule") or {}
+    if not schedule.get("ok") or not schedule.get("thaws") or "payouts" not in result:
+        return None
+    thaws = schedule["thaws"]
+    rolled = _rolled_into(thaws)
+    counted = [t for i, t in enumerate(thaws) if not (i in rolled and rolled[i] is not None)]
+    redeemable = [t for t in counted if t["status"] == "redeemable"]
+    if not redeemable:
+        return None
+    due, allocation = sum(t["raw"] for t in redeemable), sum(t["raw"] for t in counted)
+    payouts = result["payouts"]
+    paid = sum(p["raw"] for p in payouts)
+    listed = {t["tx"] for t in thaws if t["tx"]}
+    unlisted = [p for p in payouts if p["tx"] not in listed]
+    head = f"The portal shows {night_amount(due)} as redeemable ({', '.join(t['date'] for t in redeemable)})"
+    if paid and (paid >= allocation or sum(p["raw"] for p in unlisted) >= due):
+        covers = f"the whole allocation of {night_amount(allocation)}" if paid >= allocation else "the redeemable amount"
+        n = len(payouts)
+        return {"state": "already_redeemed", "text": (
+            f"⚠️ {head}, but this address has already received {night_amount(paid)} in {n} redemption "
+            f"payout{'' if n == 1 else 's'}, which covers {covers}. This is a known portal issue: the portal can "
+            "still show an allocation that has already been redeemed. The NIGHT is already at this address, so a "
+            "manual redemption will fail and isn't needed.")}
+    window = "its transactions" if result.get("complete") else f"its newest {TX_WINDOW} transactions"
+    return {"state": "not_paid_out", "text": (
+        f"{head}, and no redemption payout on chain covers it (payouts received in {window}: {night_amount(paid)}), "
+        "so it still needs redeeming.")}
+
+
+def schedule_summary(thaws: List[Dict[str, Any]], paid: Optional[Dict[int, Any]] = None) -> str:
+    """The allocation worked out in code when a thaw rolled over, and whether anything is left to redeem.
+    paid: skipped thaws the chain shows redeemed (spec 062), which aren't described as rolled over."""
     rolled = _rolled_into(thaws)
     counted = [t for i, t in enumerate(thaws) if not (i in rolled and rolled[i] is not None)]
     parts = []
     if len(counted) < len(thaws):
-        parts.append("Skipped thaws aren't extra NIGHT: each one rolled into the next thaw. "
-                     f"Allocation: {night_amount(sum(t['raw'] for t in counted))}.")
+        rolled_over = [i for i in rolled if rolled[i] is not None and i not in (paid or {})]
+        parts.append(("Skipped thaws aren't extra NIGHT: each one rolled into the next thaw. " if rolled_over else "")
+                     + f"Allocation: {night_amount(sum(t['raw'] for t in counted))}.")
     if counted and all(t["status"] in REDEEMED_STATUSES for t in counted):
         parts.append("Nothing is left to redeem.")
     return " ".join(parts)
@@ -560,17 +635,23 @@ def schedule_lines(result: Dict[str, Any]) -> List[str]:
     latest = ((result.get("receipt") or {}).get("night") or {}).get("tx")
     thaws = schedule["thaws"]
     rolled = _rolled_into(thaws)
+    paid = paid_skipped(result)
     lines = ["Redemption schedule (Midnight redemption portal):"]
     for i, t in enumerate(thaws):
         line = f"• {t['date']}: {t['amount']}, {t['status']}"
-        if i in rolled:
+        if i in paid:
+            line += (f" (but the chain shows it redeemed: {night_amount(paid[i]['raw'])}"
+                     f" on {paid[i]['date']}, tx `{_short_tx(paid[i]['tx'])}`)")
+        elif i in rolled:
             line += (f" (not redeemed separately: rolled into the {rolled[i]['date']} thaw, whose amount includes it)"
                      if rolled[i] else " (no later thaw listed)")
         if t["tx"]:
             line += f" (tx `{_short_tx(t['tx'])}`{', the latest NIGHT receipt' if t['tx'] == latest else ''})"
         lines.append(line)
-    if summary := schedule_summary(thaws):
+    if summary := schedule_summary(thaws, paid):
         lines.append(summary)
+    if check := redeemable_check(result):
+        lines.append(check["text"])
     return lines
 
 
