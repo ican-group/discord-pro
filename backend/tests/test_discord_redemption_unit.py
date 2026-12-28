@@ -523,3 +523,73 @@ def test_a_plain_redeemed_schedule_just_says_nothing_is_left():
     lines = rc.schedule_lines(_schedule(_thaw("2026-08-25", 10**7, "redeemed", TX), _thaw("2026-11-23", 10**7, "confirmed")))
     assert lines[-1] == "Nothing is left to redeem."
     assert not any("Allocation" in line for line in lines)
+
+
+# Spec 062: the known portal issue, a redeemable thaw that was already redeemed.
+OTHER_TX = "d" * 64
+LATE_TX = "e" * 64
+
+
+def _checked(thaws, payouts, complete=True):
+    result = _schedule(*thaws)
+    return {**result, "payouts": [{"tx": tx, "raw": raw, "when": 0, "date": date} for tx, raw, date in payouts],
+            "complete": complete}
+
+
+def test_a_redeemable_thaw_already_paid_out_says_so():
+    result = _checked([_thaw("2026-08-25", 10**7, "confirmed", TX), _thaw("2026-11-23", 10**7, "redeemable")],
+                      [(TX, 10**7, "2026-08-30 10:00 UTC"), (OTHER_TX, 10**7, "2026-11-29 19:04 UTC")])
+    check = rc.redeemable_check(result)
+    assert check["state"] == "already_redeemed"
+    assert check["text"] == ("⚠️ The portal shows 10.000000 NIGHT as redeemable (2026-11-23), but this address has "
+                             "already received 20.000000 NIGHT in 2 redemption payouts, which covers the whole "
+                             "allocation of 20.000000 NIGHT. This is a known portal issue: the portal can still show an "
+                             "allocation that has already been redeemed. The NIGHT is already at this address, so a "
+                             "manual redemption will fail and isn't needed.")
+    assert rc.schedule_lines(result)[-1] == check["text"]
+    partly = _checked([_thaw("2026-05-27", 10**7, "confirmed", TX), _thaw("2026-08-25", 10**7, "redeemable"),
+                       _thaw("2027-02-21", 10**7, "upcoming")],
+                      [(TX, 10**7, "2026-05-30 10:00 UTC"), (OTHER_TX, 10**7, "2026-08-29 19:04 UTC")])
+    assert "which covers the redeemable amount" in rc.redeemable_check(partly)["text"]
+
+
+def test_a_redeemable_thaw_not_paid_out_still_needs_redeeming():
+    thaws = [_thaw("2026-08-25", 10**7, "confirmed", TX), _thaw("2026-11-23", 10**7, "redeemable")]
+    check = rc.redeemable_check(_checked(thaws, [(TX, 10**7, "2026-08-30 10:00 UTC")]))
+    assert check["state"] == "not_paid_out"
+    assert check["text"] == ("The portal shows 10.000000 NIGHT as redeemable (2026-11-23), and no redemption payout "
+                             "on chain covers it (payouts received in its transactions: 10.000000 NIGHT), so it still "
+                             "needs redeeming.")
+    window = rc.redeemable_check(_checked(thaws, [(TX, 10**7, "2026-08-30 10:00 UTC")], complete=False))
+    assert "in its newest 20 transactions" in window["text"]
+
+
+def test_no_redeemable_thaw_or_no_receipt_read_no_check():
+    assert rc.redeemable_check(_checked([_thaw("2026-11-23", 10**7, "confirmed", TX)], [(TX, 10**7, "x")])) is None
+    assert rc.redeemable_check(_schedule(_thaw("2026-11-23", 10**7, "redeemable"))) is None  # receipts not read
+
+
+def test_a_skipped_thaw_a_payout_matches_shows_as_redeemed():
+    # Ticket 9665: the portal says 2026-06-21 was skipped, but exactly that amount arrived on 2026-06-29.
+    result = _checked([_thaw("2026-03-23", 2229157256, "confirmed", TX), _thaw("2026-06-21", 2229157256, "skipped"),
+                       _thaw("2026-09-19", 4458314515, "redeemable")],
+                      [(TX, 2229157256, "2026-03-23 00:25 UTC"), (OTHER_TX, 2229157256, "2026-06-29 23:53 UTC"),
+                       (LATE_TX, 2229157259, "2026-09-19 00:00 UTC")])
+    lines = rc.schedule_lines(result)
+    assert lines[2] == ("• 2026-06-21: 2,229.157256 NIGHT, skipped (but the chain shows it redeemed: 2,229.157256 NIGHT "
+                        "on 2026-06-29 23:53 UTC, tx `dddddddd…dddd`)")
+    assert rc.redeemable_check(result)["state"] == "already_redeemed"
+    assert lines[4] == "Allocation: 6,687.471771 NIGHT."  # no "rolled into the next thaw": the chain shows it paid
+    early = _checked([_thaw("2026-06-21", 10**7, "skipped"), _thaw("2026-09-19", 2 * 10**7, "redeemable")],
+                     [(OTHER_TX, 10**7, "2026-06-01 10:00 UTC")])
+    assert rc.paid_skipped(early) == {}  # before the thaw's date: not that thaw
+
+
+def test_only_script_paid_receipts_are_redemption_payouts():
+    def tx(h, sender, night):
+        return {"hash": h, "inputs": [{"address": sender, "amount": [{"unit": NIGHT, "quantity": str(night)}]}],
+                "outputs": [{"address": BASE, "amount": [{"unit": "lovelace", "quantity": "1"},
+                                                         {"unit": NIGHT, "quantity": str(night)}]}]}
+    utxos = {TX: tx(TX, SCRIPT, 5), OTHER_TX: tx(OTHER_TX, ENTERPRISE, 7)}
+    payouts = rc.redemption_payouts(utxos, {TX: 1766000000, OTHER_TX: 1766000100}, BASE)
+    assert [(p["tx"], p["raw"]) for p in payouts] == [(TX, 5)]
