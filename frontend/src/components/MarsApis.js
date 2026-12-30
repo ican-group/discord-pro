@@ -53,7 +53,7 @@ function ReadyMade({ items, canEdit, onChange }) {
       <div style={{ display: "flex", alignItems: "center" }}>
         <div style={{ flex: 1 }}>
           <p style={T.sectionTitle}>Ready-made APIs</p>
-          <p style={T.sectionSub}>APIs MARS offers on this server that this workspace uses. A new workspace starts with none.</p>
+          <p style={T.sectionSub}>APIs MARS offers on this server that this workspace uses. A new workspace starts with its own Knowledge Base.</p>
         </div>
         {canEdit && available.length > 0 && !adding && (
           <button type="button" onClick={() => setAdding(true)} style={T.btnPrimary} data-testid="add-ready-made-btn">
@@ -90,6 +90,13 @@ function ReadyMade({ items, canEdit, onChange }) {
               </p>
               {r.description && <p style={{ ...T.hint, margin: "2px 0 0" }}>{r.description}</p>}
               <p style={{ ...T.hint, margin: "2px 0 0" }}>{status(r)}</p>
+              {r.workspace_key && (
+                <p style={{ ...T.hint, margin: "2px 0 0", fontFamily: fonts.mono, color: r.key_set ? colors.brand.success : colors.brand.warning }}
+                  data-testid={`ready-made-workspace-key-${r.id}`}>
+                  {r.key_set ? `This workspace's own key (read-only, this workspace only), ends in ${r.key_last4 || "…"}`
+                    : "This workspace's own key is being created"}
+                </p>
+              )}
             </div>
             {r.loaded ? <Pill tone="ok">In use</Pill> : <Pill tone="warn">Not available</Pill>}
             {canEdit && (

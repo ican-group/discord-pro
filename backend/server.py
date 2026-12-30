@@ -2549,6 +2549,8 @@ async def startup_event():
             await col.update_many({"instance_id": {"$exists": False}}, {"$set": {"instance_id": migrate_id}})
 
     await init_paradedb()
+    # Spec 065: every workspace that uses its knowledge base through MARS gets its own key for it.
+    asyncio.create_task(_mars_kb_keys_backfill())
     # Split entries saved before parts existed, without delaying startup.
     asyncio.create_task(backfill_knowledge_chunks())
 
@@ -2871,6 +2873,8 @@ async def create_instance(body: BotInstanceCreate, current_user: dict = Depends(
                     conn, instance_id, f"{body.name} (default)", list(KB_KEY_DEFAULT_SCOPES), current_user["email"])
         except Exception as e:
             logger.error(f"KB API key for new instance {instance_id} not created: {type(e).__name__}")
+    # Spec 065: the workspace's knowledge base is in its MARS set from the start, with a key of its own.
+    await _mars_kb_key(instance_id, current_user["email"])
     return instance
 
 
@@ -3157,6 +3161,7 @@ async def _mars_push(instance_id: str) -> dict:
     holds decrypted keys and is never logged."""
     if not agentconn.agent_url():
         return {"ok": False, "error": "MARS_URL isn't set on this server", "loaded": {}, "unavailable": {}}
+    await _mars_kb_key(instance_id)
     config, apis = await _mars_set(instance_id)
     v = config.get("mars_apis_version") or await _mars_bump(instance_id)
     r = await agentconn.put_workspace_apis(instance_id, mars_apis.mars_payload(config, apis, v))
@@ -3175,6 +3180,51 @@ async def _mars_changed(instance_id: str) -> dict:
     """After a change: a new version, sent to MARS straight away so the page shows the result."""
     await _mars_bump(instance_id)
     return await _mars_push(instance_id)
+
+
+MARS_KB_KEY_SCOPES = ["kb.read"]          # the bot's public answers: public knowledge only
+
+
+async def _mars_kb_key(instance_id: str, created_by: str = "system") -> bool:
+    """The workspace's own Knowledge Base key for MARS, when its set has the Knowledge Base: issued if it has
+    none, or if its key was revoked on the API Keys page. Stored encrypted; the new version is worked out and
+    sent with the next push. True when a key was issued."""
+    if not _paradedb_pool:
+        return False
+    config = await db.bot_config.find_one({"instance_id": instance_id}, {"_id": 0, "mars_apis": 1, "mars_api_keys": 1}) or {}
+    if mars_apis.KB not in mars_apis.ready_made(config):
+        return False
+    keys = dict(config.get("mars_api_keys") or {})
+    held = keys.get(mars_apis.KB) or {}
+    try:
+        async with _paradedb_pool.acquire() as conn:
+            if held.get("key_id") and mars_apis.decrypt(held.get("key_enc") or ""):
+                live = await conn.fetchval("SELECT NOT disabled AND (expires_at IS NULL OR expires_at > now()) "
+                                           "FROM kb_api_keys WHERE key_id = $1", held["key_id"])
+                if live:
+                    return False
+            inst = await db.bot_instances.find_one({"id": instance_id}, {"_id": 0, "name": 1}) or {}
+            new = await _issue_kb_key(conn, instance_id, f"{inst.get('name') or 'Workspace'} (MARS lookups)",
+                                      list(MARS_KB_KEY_SCOPES), created_by)
+    except Exception as e:
+        logger.error(f"[MARS] Knowledge Base key for {instance_id[:12]} not issued: {type(e).__name__}")
+        return False
+    keys[mars_apis.KB] = {"key_enc": mars_apis.encrypt(new["key"]), "key_last4": mars_apis.last4(new["key"]),
+                          "key_id": new["key_id"]}
+    await db.bot_config.update_one({"instance_id": instance_id}, {"$set": {"mars_api_keys": keys}}, upsert=True)
+    await _mars_bump(instance_id)
+    logger.info(f"[MARS] Knowledge Base key {new['key_id']} issued for {instance_id[:12]}")
+    return True
+
+
+async def _mars_kb_keys_backfill() -> None:
+    """At startup: a key for every workspace using its knowledge base, then its set sent to MARS."""
+    try:
+        async for c in db.bot_config.find({"mars_apis": mars_apis.KB}, {"_id": 0, "instance_id": 1}):
+            if await _mars_kb_key(c["instance_id"]) and agentconn.agent_url():
+                await _mars_push(c["instance_id"])
+    except Exception as e:
+        logger.warning(f"[MARS] Knowledge Base key backfill stopped: {type(e).__name__}")
 
 
 async def _mars_has_apis(instance_id: str, config: dict) -> bool:
