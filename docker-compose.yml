@@ -1,10 +1,18 @@
-# docker-compose.yml — Infrastructure only (dev mode)
+# docker-compose.yml — Infrastructure (dev mode)
 #
-# Spins up MongoDB and ParadeDB for local development.
+# Spins up MongoDB, ParadeDB and bridgebot-kb-api for local development.
 # The backend and frontend run directly on the host for hot reload.
 #
+# bridgebot-kb-api lives in a separate repo (github.com/ntfreem/bridgebot-db-api). By default it is built from a
+# sibling checkout: clone that repo next to this one, or set KB_API_SRC (see the service below).
+#
+# Settings are read from a .env file next to this one (gitignored):
+#   KB_API_DB_PASSWORD   password of bridgebot-kb-api's read-only database login (set your own)
+#   KB_API_SRC           build context for bridgebot-kb-api (default ../bridgebot-db-api/bridgebot-kb-api)
+#   KB_API_KEYS_JSON     optional operator keys for bridgebot-kb-api; workspace keys come from BridgeBot
+#
 # Usage:
-#   docker compose up -d          # start both services
+#   docker compose up -d --build  # start everything (first run builds bridgebot-kb-api)
 #   docker compose down           # stop (data is preserved in volumes)
 #   docker compose down -v        # stop AND delete all data volumes
 
@@ -71,8 +79,77 @@ services:
     volumes:
       - paradedb-data:/var/lib/postgresql
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      # Over TCP: on first start the image's setup phase answers on the local socket only, so a socket check
+      # reports healthy before other containers can connect.
+      test: ["CMD-SHELL", "pg_isready -U postgres -h 127.0.0.1"]
       interval: 10s
       timeout: 5s
       retries: 5
       start_period: 20s
+
+  # ---------------------------------------------------------------------------
+  # kb-api-db-init — one-shot: creates bridgebot-kb-api's read-only login on
+  # ParadeDB and grants it SELECT on the knowledge tables that exist (spec 064).
+  # BridgeBot grants the rest at startup, so the start order doesn't matter.
+  # ---------------------------------------------------------------------------
+  kb-api-db-init:
+    image: paradedb/paradedb:latest
+    networks:
+      - bridgebot-dev
+    depends_on:
+      paradedb:
+        condition: service_healthy
+    environment:
+      PGHOST: paradedb
+      PGUSER: postgres
+      PGPASSWORD: secret
+      PGDATABASE: postgres
+      KB_API_DB_PASSWORD: ${KB_API_DB_PASSWORD:-kbapi-dev-only}
+    volumes:
+      - ./docker/kb-api-db-init.sql:/kb-api-db-init.sql:ro
+    entrypoint: ["sh", "-c", "psql -q -v ON_ERROR_STOP=1 -v pw=\"$$KB_API_DB_PASSWORD\" -f /kb-api-db-init.sql"]
+    restart: "no"
+
+  # ---------------------------------------------------------------------------
+  # bridgebot-kb-api — read-only REST API over the knowledge base, for other
+  # agents. Each workspace's keys are issued by BridgeBot (API Keys page,
+  # spec 063) and read from ParadeDB, so they apply without a restart.
+  #
+  # Built from the separate repo: KB_API_SRC is a local checkout (default:
+  # sibling folder) or a git URL, e.g.
+  #   KB_API_SRC=https://github.com/ntfreem/bridgebot-db-api.git#main:bridgebot-kb-api
+  # Docs: http://localhost:8090/docs
+  # ---------------------------------------------------------------------------
+  bridgebot-kb-api:
+    build:
+      context: ${KB_API_SRC:-../bridgebot-db-api/bridgebot-kb-api}
+      target: base
+    image: bridgebot-kb-api:local
+    container_name: bridgebot-kb-api
+    restart: unless-stopped
+    networks:
+      - bridgebot-dev
+    depends_on:
+      paradedb:
+        condition: service_healthy
+      kb-api-db-init:
+        condition: service_completed_successfully
+    ports:
+      # Loopback only. Host 8090 → container 8080.
+      - "127.0.0.1:8090:8080"
+    environment:
+      KB_DATABASE_URL: postgresql://bridgebot_kb_api:${KB_API_DB_PASSWORD:-kbapi-dev-only}@paradedb:5432/postgres
+      KB_DB_SSL: disable
+      KB_EMBED_LOCAL_FILES_ONLY: "true"
+      KB_API_KEYS_JSON: ${KB_API_KEYS_JSON:-}
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    cap_drop: [ALL]
+    stop_grace_period: 25s
+    deploy:
+      resources:
+        limits:
+          memory: 1g
