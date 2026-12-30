@@ -4,6 +4,7 @@ import api from "@/utils/api";
 import { Plus, Trash2, UserPlus, UserMinus, Bot, Shield, Users } from "lucide-react";
 import { toast } from "sonner";
 import { colors, fonts, T, onFocus, onBlur } from "@/theme";
+import { KbKeyReveal } from "@/components/KbApiKeys";
 import { ACCENT, PAGE_COLUMN, S, Pill, PageHeader, Expandable, SummaryItem, SummaryDivider, SummaryBar, OutlineButton, noteStyle } from "@/components/SettingsUI";
 
 const bigInput = { ...T.input, fontSize: "15px", padding: "12px 16px" };
@@ -13,16 +14,19 @@ function CreateInstanceModal({ onClose, onCreate }) {
   const [name, setName] = useState("");
   const [description, setDescription] = useState("");
   const [loading, setLoading] = useState(false);
+  const [created, setCreated] = useState(null);
 
   const handleCreate = async (e) => {
     e.preventDefault();
     if (!name.trim()) return;
     setLoading(true);
     try {
-      await api.post("/admin/instances", { name: name.trim(), description });
+      const { data } = await api.post("/admin/instances", { name: name.trim(), description });
       toast.success("Instance created");
       onCreate();
-      onClose();
+      // Its knowledge base API key is shown once (spec 063); without one, a key can be created on the API Keys page.
+      if (data?.kb_api_key?.key) setCreated(data);
+      else onClose();
     } catch (err) {
       toast.error(err.response?.data?.detail || "Failed to create instance");
     } finally { setLoading(false); }
@@ -31,7 +35,8 @@ function CreateInstanceModal({ onClose, onCreate }) {
   return (
     <div style={{ position: "fixed", inset: 0, backgroundColor: "rgba(0,0,0,0.7)", display: "flex", alignItems: "center", justifyContent: "center", zIndex: 50 }}>
       <div style={{ ...S.card, padding: "32px", width: "100%", maxWidth: "520px" }}>
-        <h2 style={{ ...S.rowTitle, fontSize: "24px", margin: "0 0 24px" }}>New bot instance</h2>
+        <h2 style={{ ...S.rowTitle, fontSize: "24px", margin: "0 0 24px" }}>{created ? `${created.name} created` : "New bot instance"}</h2>
+        {created ? <KbKeyReveal keyData={created.kb_api_key} onDone={onClose} /> : (
         <form onSubmit={handleCreate}>
           <label style={{ ...S.rowDesc, display: "block", margin: "0 0 6px" }}>Instance name</label>
           <input data-testid="new-instance-name" value={name} onChange={e => setName(e.target.value)}
@@ -46,6 +51,7 @@ function CreateInstanceModal({ onClose, onCreate }) {
             </button>
           </div>
         </form>
+        )}
       </div>
     </div>
   );

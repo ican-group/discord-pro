@@ -299,6 +299,14 @@ class ExternalApiKeyCreate(BaseModel):
     name: str
     instance_id: str
 
+KB_KEY_SCOPES = ("kb.read", "kb.internal", "kb.restricted", "kb.export")
+KB_KEY_DEFAULT_SCOPES = ["kb.read", "kb.internal"]
+
+
+class KbKeyCreate(BaseModel):
+    name: str = Field(..., min_length=1, max_length=100)
+    scopes: Optional[List[str]] = None
+
 class DiscordConfigUpdate(BaseModel):
     bot_token: Optional[str] = None
     is_active: Optional[bool] = None
@@ -496,6 +504,23 @@ CREATE TABLE IF NOT EXISTS kb_revisions (
     revision    BIGINT NOT NULL DEFAULT 0,
     changed_at  TEXT NOT NULL
 );
+
+-- Keys for bridgebot-kb-api, one or more per workspace (spec 063). BridgeBot issues them; bridgebot-kb-api reads
+-- this table with its read-only role, so new, rotated and revoked keys apply without a restart. Only the
+-- SHA-256 of a key is stored.
+CREATE TABLE IF NOT EXISTS kb_api_keys (
+    key_id       TEXT PRIMARY KEY,
+    key_sha256   TEXT NOT NULL,
+    instance_ids TEXT[] NOT NULL,
+    scopes       TEXT[] NOT NULL DEFAULT ARRAY['kb.read', 'kb.internal'],
+    name         TEXT NOT NULL DEFAULT '',
+    created_by   TEXT NOT NULL DEFAULT '',
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+    expires_at   TIMESTAMPTZ,
+    disabled     BOOLEAN NOT NULL DEFAULT false,
+    disabled_at  TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS idx_kb_api_keys_instance ON kb_api_keys USING gin (instance_ids);
 """
 
 # One row per part of a knowledge base entry (spec 008). Parts follow their entry:
@@ -2808,6 +2833,16 @@ async def create_instance(body: BotInstanceCreate, current_user: dict = Depends(
         "manual_tone_examples": [],
         "created_at": now
     })
+    # Every workspace starts with a bridgebot-kb-api key (spec 063), shown once. The workspace is still created
+    # if the knowledge base database is unavailable; a key can be created later from the API Keys page.
+    instance["kb_api_key"] = None
+    if _paradedb_pool:
+        try:
+            async with _paradedb_pool.acquire() as conn:
+                instance["kb_api_key"] = await _issue_kb_key(
+                    conn, instance_id, f"{body.name} (default)", list(KB_KEY_DEFAULT_SCOPES), current_user["email"])
+        except Exception as e:
+            logger.error(f"KB API key for new instance {instance_id} not created: {type(e).__name__}")
     return instance
 
 
@@ -2836,11 +2871,17 @@ async def delete_instance(instance_id: str, current_user: dict = Depends(require
     await db.zendesk_kb_links.delete_many({"instance_id": instance_id})
     for col in (db.api_integrations, db.api_lookups, db.api_lookup_log, db.api_endpoint_status, db.embed_configs):
         await col.delete_many({"instance_id": instance_id})
+    # Keys for a deleted workspace must stop working (spec 063): chat API keys and bridgebot-kb-api keys.
+    await db.external_api_keys.update_many({"instance_id": instance_id, "is_active": True},
+                                           {"$set": {"is_active": False}})
     if _paradedb_pool:
         async with _paradedb_pool.acquire() as conn:
             await conn.execute(
                 "DELETE FROM knowledge_sources_index WHERE instance_id = $1", instance_id
             )
+            await conn.execute(
+                "UPDATE kb_api_keys SET disabled = true, disabled_at = COALESCE(disabled_at, now()) "
+                "WHERE $1 = ANY(instance_ids) AND NOT disabled", instance_id)
     return {"success": True}
 
 
@@ -5113,6 +5154,95 @@ async def deactivate_api_key(key_id: str, current_user: dict = Depends(require_a
     if result.matched_count == 0:
         raise HTTPException(status_code=404, detail="API key not found")
     return {"success": True, "id": key_id}
+
+
+# ==================== ADMIN: KNOWLEDGE BASE API KEYS (spec 063) ====================
+# Keys for bridgebot-kb-api, each bound to one workspace. Stored in ParadeDB (kb_api_keys) because bridgebot-kb-api
+# reads only that database. The raw key is returned once; only its SHA-256 is kept.
+
+_KB_KEY_COLUMNS = "key_id, instance_ids, scopes, name, created_by, created_at, expires_at, disabled, disabled_at"
+
+
+def _new_kb_key() -> tuple:
+    key_id = "w" + secrets.token_hex(6)
+    return key_id, f"bbkb_{key_id}_{secrets.token_urlsafe(32)}"
+
+
+def _kb_key_out(row) -> dict:
+    iso = lambda v: v.isoformat() if v else None  # noqa: E731
+    return {"key_id": row["key_id"], "instance_id": (row["instance_ids"] or [None])[0], "name": row["name"],
+            "scopes": list(row["scopes"] or []), "created_by": row["created_by"], "created_at": iso(row["created_at"]),
+            "expires_at": iso(row["expires_at"]), "disabled": row["disabled"], "disabled_at": iso(row["disabled_at"])}
+
+
+def _kb_key_pool():
+    if not _paradedb_pool:
+        raise HTTPException(status_code=503, detail="Knowledge base database unavailable")
+    return _paradedb_pool
+
+
+async def _issue_kb_key(conn, instance_id: str, name: str, scopes: List[str], created_by: str) -> dict:
+    key_id, raw = _new_kb_key()
+    row = await conn.fetchrow(
+        f"INSERT INTO kb_api_keys (key_id, key_sha256, instance_ids, scopes, name, created_by) "
+        f"VALUES ($1, $2, $3, $4, $5, $6) RETURNING {_KB_KEY_COLUMNS}",
+        key_id, hashlib.sha256(raw.encode()).hexdigest(), [instance_id], scopes, name, created_by)
+    return {**_kb_key_out(row), "key": raw}  # raw key returned once only
+
+
+def _kb_scopes(requested: Optional[List[str]]) -> List[str]:
+    if not requested:
+        return list(KB_KEY_DEFAULT_SCOPES)
+    unknown = sorted(set(requested) - set(KB_KEY_SCOPES))
+    if unknown:
+        raise HTTPException(status_code=422, detail=f"Unknown scopes: {', '.join(unknown)}")
+    if "kb.read" not in requested:
+        raise HTTPException(status_code=422, detail="Scopes must include kb.read")
+    return sorted(set(requested))
+
+
+@api_router.get("/admin/instances/{instance_id}/kb-keys")
+async def list_kb_keys(instance_id: str, current_user: dict = Depends(require_admin)):
+    """bridgebot-kb-api keys for one workspace. Never returns the key or its hash."""
+    async with _kb_key_pool().acquire() as conn:
+        rows = await conn.fetch(
+            f"SELECT {_KB_KEY_COLUMNS} FROM kb_api_keys WHERE $1 = ANY(instance_ids) ORDER BY created_at DESC", instance_id)
+    return [_kb_key_out(r) for r in rows]
+
+
+@api_router.post("/admin/instances/{instance_id}/kb-keys")
+async def create_kb_key(instance_id: str, body: KbKeyCreate, current_user: dict = Depends(require_admin)):
+    """Create a bridgebot-kb-api key for this workspace. Returns the raw key once only."""
+    if not await db.bot_instances.find_one({"id": instance_id}, {"_id": 0, "id": 1}):
+        raise HTTPException(status_code=404, detail="Instance not found")
+    scopes = _kb_scopes(body.scopes)
+    async with _kb_key_pool().acquire() as conn:
+        return await _issue_kb_key(conn, instance_id, body.name.strip(), scopes, current_user["email"])
+
+
+@api_router.post("/admin/kb-keys/{key_id}/rotate")
+async def rotate_kb_key(key_id: str, current_user: dict = Depends(require_admin)):
+    """Disable a key and issue a replacement with the same name, workspace and scopes. Returns the new key once."""
+    async with _kb_key_pool().acquire() as conn:
+        async with conn.transaction():
+            old = await conn.fetchrow(
+                "UPDATE kb_api_keys SET disabled = true, disabled_at = now() WHERE key_id = $1 AND NOT disabled "
+                "RETURNING instance_ids, scopes, name", key_id)
+            if not old:
+                raise HTTPException(status_code=404, detail="Active key not found")
+            return await _issue_kb_key(conn, old["instance_ids"][0], old["name"], list(old["scopes"]), current_user["email"])
+
+
+@api_router.delete("/admin/kb-keys/{key_id}")
+async def revoke_kb_key(key_id: str, current_user: dict = Depends(require_admin)):
+    """Disable a key. The row is kept for audit; bridgebot-kb-api refuses the key on its next request."""
+    async with _kb_key_pool().acquire() as conn:
+        done = await conn.fetchval(
+            "UPDATE kb_api_keys SET disabled = true, disabled_at = COALESCE(disabled_at, now()) WHERE key_id = $1 RETURNING key_id",
+            key_id)
+    if not done:
+        raise HTTPException(status_code=404, detail="Key not found")
+    return {"success": True, "key_id": key_id}
 
 
 # ==================== APP SETUP ====================
