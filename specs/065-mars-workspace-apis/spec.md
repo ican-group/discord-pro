@@ -60,8 +60,11 @@ BridgeBot's bots get live data from one agent: the "GridScan API Agent V2" (spec
   lookups. It keeps nothing about a workspace on disk.
 
 **Ready-made APIs.** New bot config field `mars_apis`: the ready-made API ids this workspace uses.
-- **New workspaces** start with nothing: an admin adds every API, the Knowledge Base included. With nothing in its set
-  a workspace makes no lookups at all.
+- **New workspaces** start with their own Knowledge Base and nothing else. BridgeBot issues the workspace a
+  Knowledge Base key for MARS ("<workspace> (MARS lookups)", `kb.read`, this workspace only), stores it encrypted and
+  sends it as the workspace's key for `bridgebot_kb`; MARS keeps the Knowledge Base limits with it (MARS spec 002).
+  A revoked key is replaced on the next push. Gridscan and Midnight are added by an admin. With nothing in its set a
+  workspace makes no lookups at all.
 - **Existing workspaces** with lookups on get the APIs they use today (`["gridscan", "bridgebot_kb", "midnight"]`), so
   nothing changes for them until an admin edits the set. Others get `["bridgebot_kb"]`.
 - **Keys:** a ready-made API uses the key the operator set in MARS's config (Gridscan's `GRIDSCAN_API_KEY`). A workspace may
@@ -159,7 +162,7 @@ A workspace's base URL and description URL point MARS at hosts chosen by a works
     `409` is a failed lookup with a reason.
   - **Anthropic key order:** API Integrations key, then workspace key, then server key. The `llm_usage` row has the right
     source.
-  - **Ready-made APIs:** a new workspace's set is empty; existing workspaces keep what they use today;
+  - **Ready-made APIs:** a new workspace's set is `["bridgebot_kb"]`, with its own key; existing workspaces keep what they use today;
     removing Gridscan means its tools are never offered to that workspace's bot; a workspace's own Gridscan key is sent in
     the set and never returned.
   - **Old names:** `GRIDSCAN_AGENT_URL` still works when `MARS_URL` is unset.

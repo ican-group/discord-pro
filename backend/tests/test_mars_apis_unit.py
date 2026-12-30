@@ -91,7 +91,40 @@ class Coll:
 
 class DB:
     def __init__(self):
-        self.bot_config, self.workspace_apis = Coll(), Coll()
+        self.bot_config, self.workspace_apis, self.bot_instances = Coll(), Coll(), Coll()
+
+
+class KbConn:
+    """bridgebot-kb-api's key table, as _issue_kb_key and _mars_kb_key use it."""
+
+    def __init__(self):
+        self.keys = {}
+
+    async def fetchrow(self, sql, key_id, sha, instance_ids, scopes, name, created_by):
+        self.keys[key_id] = {"key_id": key_id, "instance_ids": instance_ids, "scopes": scopes, "name": name,
+                             "created_by": created_by, "created_at": None, "expires_at": None, "disabled": False,
+                             "disabled_at": None}
+        return self.keys[key_id]
+
+    async def fetchval(self, sql, key_id):
+        k = self.keys.get(key_id)
+        return bool(k) and not k["disabled"]
+
+
+class KbPool:
+    def __init__(self):
+        self.conn = KbConn()
+
+    def acquire(self):
+        pool = self
+
+        class Ctx:
+            async def __aenter__(self):
+                return pool.conn
+
+            async def __aexit__(self, *a):
+                return False
+        return Ctx()
 
 
 class FakeMars:
@@ -353,10 +386,51 @@ def test_a_workspace_with_no_apis_makes_no_lookup(env, monkeypatch):
     assert run(server._api_lookup_context(WS, "rain?", {"api_lookups_enabled": True, "mars_apis": ["bridgebot_kb"]}, "web"))["context"] == "data"
 
 
+def test_a_workspace_using_its_knowledge_base_gets_its_own_read_only_key(env, monkeypatch):
+    db, mars = env
+    pool = KbPool()
+    monkeypatch.setattr(server, "_paradedb_pool", pool)
+    db.bot_instances.docs.append({"id": WS, "name": "MIEA"})
+    v0 = run(server._mars_version(WS))
+    run(server._mars_push(WS))
+    (key_id, row), = pool.conn.keys.items()
+    assert row["instance_ids"] == [WS] and row["scopes"] == ["kb.read"] and row["name"] == "MIEA (MARS lookups)"
+    stored = db.bot_config.docs[0]["mars_api_keys"]["bridgebot_kb"]
+    raw = mars_apis.decrypt(stored["key_enc"])
+    assert raw.startswith(f"bbkb_{key_id}_") and stored["key_id"] == key_id and raw not in str(db.bot_config.docs[0])
+    ws, payload = mars.pushes[-1]
+    assert payload["ready_made"] == [{"id": "bridgebot_kb", "key": raw}]
+    assert payload["version"] != v0                      # a new key is a new version
+    listed = run(server.list_mars_apis(instance_id=WS, current_user=ADMIN))
+    kb = next(r for r in listed["ready_made"] if r["id"] == "bridgebot_kb")
+    assert kb["workspace_key"] and kb["key_set"] and raw not in str(listed)
+    # Pushing again keeps the key; revoking it on the API Keys page gets a new one.
+    run(server._mars_push(WS))
+    assert len(pool.conn.keys) == 1
+    pool.conn.keys[key_id]["disabled"] = True
+    run(server._mars_push(WS))
+    assert len(pool.conn.keys) == 2 and mars.pushes[-1][1]["ready_made"][0]["key"] != raw
+
+
+def test_no_knowledge_base_no_key(env, monkeypatch):
+    db, mars = env
+    pool = KbPool()
+    monkeypatch.setattr(server, "_paradedb_pool", pool)
+    db.bot_config.docs[1]["mars_apis"] = ["midnight"]
+    run(server._mars_push(WS2))
+    assert pool.conn.keys == {} and mars.pushes[-1][1]["ready_made"] == ["midnight"]
+
+
+def test_a_knowledge_base_key_cant_be_typed_in(env):
+    with pytest.raises(HTTPException):
+        run(server.set_mars_ready_made(server.MarsReadyMadeBody(ids=["bridgebot_kb"], keys={"bridgebot_kb": "k"}),
+                                       instance_id=WS))
+
+
 # --- helpers ---------------------------------------------------------------------------------------------------
 
 def test_new_and_old_workspace_defaults():
-    assert mars_apis.NEW_WORKSPACE == [] and mars_apis.ready_made({}) == []        # a new workspace starts with nothing
+    assert mars_apis.NEW_WORKSPACE == ["bridgebot_kb"] and mars_apis.ready_made({}) == ["bridgebot_kb"]   # its own KB only
     assert mars_apis.ready_made({"mars_apis": ["bridgebot_kb"]}) == ["bridgebot_kb"]
     assert mars_apis.suggest_id("My Weather API!") == "my_weather_api" and mars_apis.suggest_id("123") == "api"
 

@@ -31,7 +31,7 @@ from cryptography.fernet import Fernet, InvalidToken
 KB = "bridgebot_kb"
 GRIDSCAN = "gridscan"
 MIDNIGHT = "midnight"
-NEW_WORKSPACE: List[str] = []                     # a new workspace starts with nothing: an admin adds its APIs
+NEW_WORKSPACE = [KB]                              # a new workspace starts with its own knowledge base, nothing else
 BEFORE_SPEC_065 = [GRIDSCAN, KB, MIDNIGHT]        # what workspaces with lookups on used until now
 MAX_APIS = 10
 MAX_OPERATIONS = 100
@@ -42,7 +42,8 @@ HEADER = re.compile(r"^[A-Za-z0-9-]{1,64}$")
 READY_MADE_INFO = {
     GRIDSCAN: {"description": "Live Cardano mainnet data: addresses, transactions, blocks, stake, pools, assets, "
                               "governance and network status.", "takes_key": True},
-    KB: {"description": "This workspace's own knowledge base: its documentation, FAQs and guides.", "takes_key": False},
+    KB: {"description": "This workspace's own knowledge base: its documentation, FAQs and guides.", "takes_key": False,
+         "workspace_key": True},   # BridgeBot issues the workspace's own key for it (kb.read, this workspace only)
     MIDNIGHT: {"description": "Midnight Glacier Drop: an address's NIGHT redemption (thaw) schedule.", "takes_key": False},
 }
 
@@ -190,7 +191,8 @@ def ready_made_view(api_id: str, mars_status: Dict[str, Any], config: Optional[D
             "description": info.get("description", ""), "loaded": bool(loaded.get("tools")),
             "tools": loaded.get("tools") or 0, "reason": gone.get("reason"),
             "in_use": api_id in ready_made(config), "takes_key": bool(info.get("takes_key")),
-            "key_set": bool(key.get("key_enc")), "key_last4": key.get("key_last4")}
+            "key_set": bool(key.get("key_enc")), "key_last4": key.get("key_last4"),
+            "workspace_key": bool(info.get("workspace_key"))}
 
 
 def suggest_id(name: str) -> str:
