@@ -583,6 +583,25 @@ WHERE  a.amname  = 'bm25'
 """
 
 
+# bridgebot-kb-api reads these tables with its own read-only login (specs 063, 064). The login is created outside
+# BridgeBot (docker compose's kb-api-db-init, or the API's sql/read_only_role.sql); BridgeBot only grants SELECT on
+# the tables it creates, so the grant holds whichever starts first. Nothing else (e.g. kb_revisions) is granted.
+KB_API_DB_ROLE = os.environ.get("KB_API_DB_ROLE", "bridgebot_kb_api")
+_KB_API_TABLES = ("knowledge_sources_index", "knowledge_chunks", "kb_api_keys")
+
+
+async def _grant_kb_api_role(conn) -> None:
+    if not re.fullmatch(r"[a-z_][a-z0-9_]{0,62}", KB_API_DB_ROLE or ""):
+        logger.warning("KB_API_DB_ROLE is not a valid role name; bridgebot-kb-api grants skipped")
+        return
+    try:
+        if not await conn.fetchval("SELECT 1 FROM pg_roles WHERE rolname = $1", KB_API_DB_ROLE):
+            return
+        await conn.execute(f'GRANT SELECT ON {", ".join(_KB_API_TABLES)} TO "{KB_API_DB_ROLE}"')
+    except Exception as e:  # e.g. BridgeBot doesn't own the tables; the API's own role script grants them there
+        logger.warning(f"bridgebot-kb-api grants skipped: {type(e).__name__}: {e}")
+
+
 async def init_paradedb() -> None:
     global _paradedb_pool, _paradedb_bm25_ready
     if not PARADEDB_URL:
@@ -610,6 +629,7 @@ async def init_paradedb() -> None:
             logger.warning(f"pgvector unavailable, knowledge search will use BM25 only: {vec_err}")
         row = await conn.fetchrow(_PARADEDB_BM25_CHECK)
         bm25_present = (row["n"] > 0) if row else False
+        await _grant_kb_api_role(conn)
 
     _paradedb_pool = pool
     if not bm25_present:

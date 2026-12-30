@@ -63,7 +63,16 @@ Critical design decisions:
 - **JWT** — 7-day tokens + httpOnly cookies. Registration sends verification email via Resend (falls back to console locally).
 - **LLM** — `anthropic.AsyncAnthropic` via a thin `_ChatSession` wrapper in `server.py`. Active sessions live in module-level `llm_sessions: Dict[str, _ChatSession]`; this dict is shared across all instances.
 - **Discord** — discord.py v2. Module-level `guild_instance_map: Dict[str, str]` maps guild IDs to instance IDs. **Critical bug**: single shared bot client means only one Discord bot runs at a time (tracked in `specs/001-fix-discord-isolation/`).
-- **Database** — MongoDB async via Motor. Collections: `users`, `bot_instances`, `conversations`, `knowledge_sources`, `analytics_events`.
+- **Database** — MongoDB async via Motor for users, workspaces (`bot_instances`), settings, conversations and API keys. The knowledge base lives in ParadeDB (`knowledge_sources_index`, `knowledge_chunks`, `kb_revisions`, `kb_api_keys`), every row scoped by `instance_id`.
+
+### Companion service: bridgebot-kb-api
+
+A separate repo (`ntfreem/bridgebot-db-api`, folder `bridgebot-kb-api`), but part of BridgeBot: the read-only REST API other agents use to search and read a workspace's knowledge base. BridgeBot's own bot reads ParadeDB directly and doesn't use it.
+
+- **Keys** — BridgeBot issues them: one when a workspace is created, more on the API Keys page (spec 063). They are stored hashed in ParadeDB's `kb_api_keys`, which the API reads on every request, so no restart is needed. Each key sees only its workspace.
+- **Database access** — the API connects with its own read-only login (`bridgebot_kb_api`). `init_paradedb` grants it `SELECT` on the tables it reads (spec 064). Don't grant it anything else.
+- **Running it** — `docker compose up -d --build` builds it from a sibling checkout (`../bridgebot-db-api/bridgebot-kb-api`, or `KB_API_SRC`) and serves it on `127.0.0.1:8090`.
+- **Coordinated changes** — a change to the knowledge tables or key format needs a matching change there.
 
 ### Frontend (`frontend/src/`)
 
@@ -94,7 +103,7 @@ Backend tests use the `requests` library and read `BACKEND_URL` from the environ
 
 ## Development Approach
 
-This project uses **spec-driven development**: write a spec in `specs/<NNN>-<slug>/spec.md` before implementing any non-trivial feature. The `specs/` directory does not exist yet and must be created. The flow is: spec → plan → implement, not the reverse.
+This project uses **spec-driven development**: write a spec in `specs/<NNN>-<slug>/spec.md` before implementing any non-trivial feature. Existing specs live in `specs/`; use the next free number for a new one. The flow is: spec → plan → implement, not the reverse.
 
 ## Key Known Issues
 
