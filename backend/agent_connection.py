@@ -1,12 +1,14 @@
-"""GridScan Agent connection (spec 024).
+"""MARS connection (specs 024, 065).
 
-BridgeBot can hand a bot's live Cardano lookups to a GridScan Agent: a separate service on this
-server that gives a model all of the Gridscan API's endpoints as tools. The agent picks and chains
-the calls and keeps its own per-session memory of addresses and hashes.
+BridgeBot hands a bot's live lookups to MARS (Multi API Router Service, repo ntfreem/mars, formerly
+"GridScan API Agent V2"): a separate service, part of BridgeBot's deployment (docker-compose.yml,
+service "mars"), that gives a model the endpoints of its APIs as tools. It picks and chains the calls
+and keeps its own per-session memory of addresses and hashes.
 
-The agent's address is set by the server operator (``GRIDSCAN_AGENT_URL``, usually
-``http://127.0.0.1:8099``). Workspaces can't enter a URL, so this connection can't be pointed at
-another host on the server's network.
+MARS's address is set by the server operator (``MARS_URL``, usually ``http://127.0.0.1:8099``; the
+old name ``GRIDSCAN_AGENT_URL`` is still read). Workspaces can't enter a URL, so this connection can't
+be pointed at another host on the server's network. MARS has no Anthropic key of its own: every chat
+sends one (key_usage.lookup_key).
 
 BridgeBot calls two of the agent's endpoints:
 - ``GET /api/health``: whether it's up and how many endpoints (tools) it loaded;
@@ -19,6 +21,7 @@ Pure helpers plus two small HTTP calls.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import time
@@ -26,8 +29,21 @@ from typing import Any, Dict, List, Mapping, Optional
 
 import httpx
 
-KIND = "gridscan_agent"
-DEFAULT_NAME = "GridScan Agent"
+logger = logging.getLogger("bridgebot.mars")
+
+KIND = "gridscan_agent"           # stored identifier (integration kind); kept so no data migration is needed
+DEFAULT_NAME = "MARS"
+# The knowledge base's API id in MARS. Before MARS spec 001 step 3 it was "cardano_kb": old log rows and
+# older MARS versions still use it, so both are read.
+KB = "bridgebot_kb"
+KB_IDS = (KB, "cardano_kb")
+
+
+def kb_id(api: str) -> str:
+    """An API id with the knowledge base's old id read as the new one."""
+    return KB if api in KB_IDS else api
+
+
 CHAT_TIMEOUT = 150.0            # the agent may chain several API calls and model turns
 HEALTH_TIMEOUT = 10.0
 # The agent cuts any single API response at 50,000 characters and appends this marker (agent.py).
@@ -40,14 +56,34 @@ DISCORD_PART_CHARS = 1750
 DISCORD_INLINE_MAX_PARTS = 10
 
 
+_warned_old_names: set = set()
+
+
+def _setting(name: str, old: str) -> str:
+    """A MARS setting, or its pre-spec-065 name (with a warning, once)."""
+    value = (os.environ.get(name) or "").strip()
+    if value:
+        return value
+    value = (os.environ.get(old) or "").strip()
+    if value and old not in _warned_old_names:
+        _warned_old_names.add(old)
+        logger.warning(f"{old} is deprecated: rename it to {name} in BridgeBot's backend .env")
+    return value
+
+
 def agent_url() -> str:
-    """The operator-configured agent address, without a trailing slash, or '' when not set."""
-    return (os.environ.get("GRIDSCAN_AGENT_URL") or "").strip().rstrip("/")
+    """The operator-configured MARS address, without a trailing slash, or '' when not set."""
+    return _setting("MARS_URL", "GRIDSCAN_AGENT_URL").rstrip("/")
+
+
+def agent_token() -> str:
+    """BridgeBot's key for MARS (X-API-Key), or ''."""
+    return _setting("MARS_TOKEN", "GRIDSCAN_AGENT_TOKEN")
 
 
 def _headers(workspace: Optional[str] = None) -> Dict[str, str]:
-    token = (os.environ.get("GRIDSCAN_AGENT_TOKEN") or "").strip()
-    # GridScan Agent checks X-API-Key (its AGENT_API_KEY or, with per-application keys, BridgeBot's own
+    token = agent_token()
+    # MARS checks X-API-Key (its AGENT_API_KEY or, with per-application keys, BridgeBot's own
     # key); Bearer is kept for anything that expects it. X-Workspace-Id names the workspace the request
     # is for: the agent checks the key may act for it and limits knowledge and sessions to it.
     h = {"Authorization": f"Bearer {token}", "X-API-Key": token} if token else {}
@@ -57,7 +93,7 @@ def _headers(workspace: Optional[str] = None) -> Dict[str, str]:
 
 
 def retrieval_backend() -> str:
-    """Where bot answers get their knowledge: "v2" (GridScan Agent V2, which searches the Cardano
+    """Where bot answers get their knowledge: "v2" (MARS, which searches the Cardano
     Knowledge Base with the limits of BridgeBot's key) or "paradedb" (the previous direct search, kept
     for rollback). Set by the operator: KB_RETRIEVAL_BACKEND."""
     return "v2" if (os.environ.get("KB_RETRIEVAL_BACKEND") or "").strip().lower() == "v2" else "paradedb"
@@ -131,7 +167,8 @@ async def health(base: Optional[str] = None) -> Dict[str, Any]:
         apis = data.get("apis") if isinstance(data.get("apis"), dict) else {}
         count = lambda api: (apis.get(api) or {}).get("tools") if isinstance(apis.get(api), dict) else None  # noqa: E731
         out["tools_loaded"] = count("gridscan") if isinstance(count("gridscan"), int) else data.get("tools_loaded")
-        out["kb_tools"] = count("cardano_kb") if isinstance(count("cardano_kb"), int) and count("cardano_kb") > 0 else None
+        kb = next((count(a) for a in KB_IDS if isinstance(count(a), int) and count(a) > 0), None)
+        out["kb_tools"] = kb
         out["initialized"] = data.get("initialized")
         out["ok"] = r.status_code == 200 and data.get("status") == "ok"
         out["message"] = "Agent is up" if out["ok"] else f"Unexpected answer (HTTP {r.status_code})"
@@ -150,7 +187,7 @@ async def chat(message: str, session: str, base: Optional[str] = None, timeout: 
                model: Optional[str] = None) -> Dict[str, Any]:
     """POST /api/chat. Returns the agent's JSON plus ``ok``, ``http_status``, ``duration_ms`` and
     ``error`` (a short reason when not ok). ``api_key``: the workspace's API Integrations key (spec
-    033), used by the agent for this request only; without it the agent uses its own."""
+    033), else the workspace key, else the server key (key_usage.lookup_key): MARS has none of its own."""
     base = base or agent_url()
     t0 = time.monotonic()
     out: Dict[str, Any] = {"ok": False, "http_status": None, "error": "", "reply": "", "tool_calls": [], "raw_json": None}
@@ -193,7 +230,7 @@ async def _get_json(path: str, workspace: Optional[str], timeout: float, method:
     t0 = time.monotonic()
     out: Dict[str, Any] = {"ok": False, "http_status": None, "data": None, "error": ""}
     if not base:
-        out.update(error="GRIDSCAN_AGENT_URL isn't set on this server", duration_ms=0)
+        out.update(error="MARS_URL isn't set on this server", duration_ms=0)
         return out
     try:
         async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as client:
@@ -221,7 +258,7 @@ TOOL_TIMEOUT = 20.0
 
 async def call_tool(tool: str, arguments: Dict[str, Any], workspace: Optional[str] = None,
                     timeout: float = TOOL_TIMEOUT) -> Dict[str, Any]:
-    """One read-only GridScan or Midnight lookup through GridScan Agent V2 without the model
+    """One read-only GridScan or Midnight lookup through MARS without the model
     (POST /api/tools/{tool}/call). ``data`` is V2's answer: {success, status_code, data, ...}."""
     return await _get_json(f"/api/tools/{tool}/call", workspace, timeout, "POST", {"arguments": arguments})
 
@@ -230,7 +267,7 @@ IDENTIFY_TIMEOUT = 10.0
 
 
 async def identify(text: str, workspace: Optional[str] = None, timeout: float = IDENTIFY_TIMEOUT) -> Dict[str, Any]:
-    """What each Cardano identifier in text really is, from GridScan Agent V2 (POST /api/identify): the agent
+    """What each Cardano identifier in text really is, from MARS (POST /api/identify): the agent
     checks prefixes and checksums and looks a 64-hex hash up to tell a transaction from a block. No model.
     ``{ok, identifiers: [{value, kind, valid, problem, label, details}], error}``."""
     r = await _get_json("/api/identify", workspace, timeout, "POST", {"text": (text or "")[:4000]})
@@ -240,7 +277,7 @@ async def identify(text: str, workspace: Optional[str] = None, timeout: float = 
 
 
 async def evidence(query: str, workspace: str, limit: int = 12, groups: Optional[List[str]] = None) -> Dict[str, Any]:
-    """Knowledge for a bot answer from GridScan Agent V2 (POST /api/evidence): the agent chooses the
+    """Knowledge for a bot answer from MARS (POST /api/evidence): the agent chooses the
     search, limited to the workspace and the knowledge classes BridgeBot's key may see.
     ``{ok, hits, knowledge_available, error, duration_ms}``; nothing is searched anywhere else."""
     body = {"query": (query or "")[:1000], "limit": limit, **({"groups": groups} if groups else {})}
@@ -269,10 +306,10 @@ async def whoami(workspace: Optional[str] = None) -> Dict[str, Any]:
 
 def lookup_kind(apis: List[str]) -> str:
     """blockchain, knowledge, combined or none, from the APIs an answer's evidence came from."""
-    s = set(apis or [])
-    if {"gridscan", "cardano_kb"} <= s:
+    s = {kb_id(a) for a in apis or []}
+    if {"gridscan", KB} <= s:
         return "combined"
-    return "blockchain" if "gridscan" in s else "knowledge" if "cardano_kb" in s else "none"
+    return "blockchain" if "gridscan" in s else "knowledge" if KB in s else "none"
 
 
 # ─────────────────────────────── results ───────────────────────────────
@@ -347,10 +384,10 @@ def raw_discord(raw_json: List[Mapping[str, Any]], *, at: str) -> Dict[str, Any]
         p = payload_text(item.get("data"))
         text = p["text"]
         which = f" ({n} of {total})" if total > 1 else ""
-        head = (f"**Raw API response{which}** · `{_label(item)}` via GridScan Agent · fresh at {at} · "
+        head = (f"**Raw API response{which}** · `{_label(item)}` via MARS · fresh at {at} · "
                 f"{len(text):,} characters, unmodified")
         if p["agent_truncated"]:
-            head += ("\n⚠️ GridScan Agent cut this response at 50,000 characters before passing it on, so it "
+            head += ("\n⚠️ MARS cut this response at 50,000 characters before passing it on, so it "
                      "is incomplete (and not valid JSON). Ask for a narrower query, such as fewer results per page.")
         parts = _split(_fence_safe(text), DISCORD_PART_CHARS)
         if len(parts) > DISCORD_INLINE_MAX_PARTS:
@@ -374,9 +411,9 @@ def raw_text(raw_json: List[Mapping[str, Any]], *, at: str, markdown: bool) -> s
     for n, item in enumerate(raw_json, 1):
         p = payload_text(item.get("data"))
         which = f" ({n} of {total})" if total > 1 else ""
-        head = f"Raw API response{which}: {_label(item)} via GridScan Agent, fresh at {at}, {len(p['text']):,} characters, unmodified"
+        head = f"Raw API response{which}: {_label(item)} via MARS, fresh at {at}, {len(p['text']):,} characters, unmodified"
         if p["agent_truncated"]:
-            head += (". GridScan Agent cut this response at 50,000 characters before passing it on, so it is "
+            head += (". MARS cut this response at 50,000 characters before passing it on, so it is "
                      "incomplete (and not valid JSON)")
         out.append(f"{head}\n```json\n{p['text']}\n```" if markdown else f"{head}\n{p['text']}")
     return "\n\n".join(out)
@@ -387,13 +424,13 @@ def no_payload_reply(result: Mapping[str, Any]) -> str:
     calls = result.get("tool_calls") or []
     if calls:
         failed = ", ".join(f"{c.get('tool')} (HTTP {c.get('status_code')})" for c in calls[:3])
-        return f"GridScan Agent's API call failed, so there's no response to show: {failed}."
-    msg = "GridScan Agent didn't call the API for this message, so there's no raw response to show."
+        return f"MARS's API call failed, so there's no response to show: {failed}."
+    msg = "MARS didn't call the API for this message, so there's no raw response to show."
     reply = (result.get("reply") or "").strip()
     # A short question back (which address?) is useful. JSON the agent's model wrote from memory is not
     # an API response, so it is never shown as one.
     if reply and "```" not in reply and "{" not in reply:
-        msg += f" GridScan Agent said: {reply[:600]}"
+        msg += f" MARS said: {reply[:600]}"
     else:
         msg += " Ask again with the address or hash, for example \"show me the raw JSON for transaction <hash>\"."
     return msg
@@ -405,20 +442,21 @@ def capability_note(tools_loaded: Optional[int], kb_tools: Optional[int] = None)
           " It can also search the Cardano Knowledge Base (Cardano documentation such as CIPs, guides and FAQs). "
           "That is reference documentation, not live chain data: only the Gridscan API gives current on-chain "
           "figures.")
-    return ("Lookups go through GridScan Agent, which can call " + n + " Gridscan API endpoints for Cardano "
+    return ("Lookups go through MARS, which can call " + n + " Gridscan API endpoints for Cardano "
             "mainnet: addresses and their UTxOs and transactions, stake accounts and rewards, transactions, "
             "blocks, pools, epochs, assets, metadata, governance (DReps, proposals, committee) and network "
             "status." + kb + " It remembers the addresses and hashes from earlier in this conversation, so the "
             "user can say \"that transaction\" or \"this address\". Users can also ask for the raw JSON of a lookup.")
 
 
-# A V2 agent prefixes each tool with its API (gridscan_…, cardano_kb_…); a V1 agent's tools are all Gridscan.
+# MARS prefixes each tool with its API (gridscan_…, bridgebot_kb_…); a V1 agent's tools are all Gridscan.
 _SOURCES = {"gridscan": "Gridscan API, Cardano mainnet",
-            "cardano_kb": "Cardano Knowledge Base: documentation, not live chain data"}
+            KB: "Knowledge Base: documentation, not live chain data"}
 
 
 def _api_of(tool: str) -> str:
-    return "cardano_kb" if str(tool).startswith("cardano_kb_") else "gridscan"
+    t = str(tool)
+    return KB if any(t.startswith(f"{a}_") for a in KB_IDS) else "gridscan"
 
 
 def sources(result: Mapping[str, Any]) -> Dict[str, List[str]]:
@@ -428,31 +466,31 @@ def sources(result: Mapping[str, Any]) -> Dict[str, List[str]]:
     doesn't report it only has the Gridscan API."""
     calls = result.get("tool_calls") or []
     if not calls and isinstance(result.get("apis_used"), list) and not any(
-            a in _SOURCES for a in result["apis_used"]) and result.get("ok"):
+            kb_id(a) in _SOURCES for a in result["apis_used"]) and result.get("ok"):
         return {"used": [], "unavailable": []}        # a V2 agent answering from earlier lookups
     if calls:
         ok = {_api_of(c.get("tool")) for c in calls if c.get("success")}
         tried = {_api_of(c.get("tool")) for c in calls}
         used, unavailable = ok, tried - ok
     else:
-        used, unavailable = {a for a in (result.get("apis_used") or []) if a in _SOURCES}, set()
+        used, unavailable = {kb_id(a) for a in (result.get("apis_used") or []) if kb_id(a) in _SOURCES}, set()
     if not used and not unavailable:
         used = {"gridscan"}
     return {"used": [a for a in _SOURCES if a in used], "unavailable": [a for a in _SOURCES if a in unavailable]}
 
 
 def _names(apis: List[str]) -> str:
-    return " and ".join({"gridscan": "Gridscan API", "cardano_kb": "Cardano Knowledge Base"}[a] for a in apis)
+    return " and ".join({"gridscan": "Gridscan API", KB: "Knowledge Base"}[a] for a in apis)
 
 
 def source_line(result: Mapping[str, Any]) -> str:
     src = sources(result)
-    if not src["used"] and "cardano_kb" in src["unavailable"]:
-        return "Source: GridScan Agent (no data retrieved: " + _names(src["unavailable"]) + " unavailable)"
+    if not src["used"] and KB in src["unavailable"]:
+        return "Source: MARS (no data retrieved: " + _names(src["unavailable"]) + " unavailable)"
     used = src["used"] or src["unavailable"]
     if not used:
-        return "Source: GridScan Agent (earlier lookups in this conversation)"
-    return "Source: GridScan Agent (" + "; ".join(_SOURCES[a] for a in used) + ")"
+        return "Source: MARS (earlier lookups in this conversation)"
+    return "Source: MARS (" + "; ".join(_SOURCES[a] for a in used) + ")"
 
 
 def _call_outcome(c: Mapping[str, Any]) -> str:
@@ -469,11 +507,11 @@ def lookup_block(result: Mapping[str, Any], *, at: str, reply_format: str) -> st
     calls = call_summary(result.get("tool_calls") or [])
     lines = [source_line(result)]
     if not result.get("ok"):
-        lines += [f"Status: lookup unavailable (GridScan Agent: {result.get('error') or 'no answer'})",
+        lines += [f"Status: lookup unavailable (MARS: {result.get('error') or 'no answer'})",
                   f"Reply format: {reply_format}"]
         return "\n".join(lines)
     if not calls:
-        lines += ["Status: no fresh API call for this message. GridScan Agent answered from earlier lookups in "
+        lines += ["Status: no fresh API call for this message. MARS answered from earlier lookups in "
                   "this conversation (real data, but not refreshed now); if you use its figures, say they are from "
                   "the earlier lookup. If it is asking for something (an address, a hash), pass that question on.",
                   f"Reply format: {reply_format}",
@@ -486,20 +524,20 @@ def lookup_block(result: Mapping[str, Any], *, at: str, reply_format: str) -> st
     ids = looked_up_ids(result.get("tool_calls") or [])
     lines += [f"Status: {status} (fresh lookup at {at})",
               "API calls: " + "; ".join(f"{c['tool']} → {_call_outcome(c)}" for c in calls)]
-    if "cardano_kb" in sources(result)["used"]:
+    if KB in sources(result)["used"]:
         lines.append("Documentation: Knowledge Base entries (FAQs, guides) can be out of date. Give distribution or "
                      "claim instructions, eligibility, deadlines, fees, portals and procedures as what the named "
                      "entry says, not as verified current information, and keep the agent's advice to confirm them "
                      "with the official current source.")
     down = sources(result)["unavailable"]
-    if down and (ok or "cardano_kb" in down):
+    if down and (ok or KB in down):
         lines.append(f"Unavailable: {_names(down)} (every call to it failed). The parts of the answer that needed it "
                      "were not looked up: say so. Anything the agent gives there as general background is not "
                      "retrieved evidence; don't cite documents or sources for it and don't present it as checked.")
     if ids:
         lines.append("Looked up (full values): " + "; ".join(ids))
     lines += [f"Reply format: {reply_format}",
-              "AGENT ANSWER (written by GridScan Agent from the API responses above; use its figures, "
+              "AGENT ANSWER (written by MARS from the API responses above; use its figures, "
               "addresses, hashes and units exactly; if it includes JSON the user asked for, reproduce that "
               "JSON unchanged):",
               (result.get("reply") or "").strip()[:12000]]

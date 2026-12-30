@@ -253,10 +253,10 @@ class BotConfigUpdate(BaseModel):
     # Zendesk's own Anthropic key (Zendesk Settings): all Zendesk work, the ZD agent included. "" removes it.
     zendesk_api_key: Optional[str] = None
     zendesk_api_key_label: Optional[str] = None
-    # API Integrations' own Anthropic key: sent to the GridScan Agent with each lookup. "" removes it.
+    # API Integrations' own Anthropic key: sent to MARS with each lookup. "" removes it.
     gridscan_api_key: Optional[str] = None
     gridscan_api_key_label: Optional[str] = None
-    # Spec 057: the model for on-chain lookups (sent to the GridScan Agent). "" = the agent's own model.
+    # Spec 057: the model for on-chain lookups (sent to MARS). "" = the agent's own model.
     gridscan_model: Optional[str] = None
     # Zendesk's own persona and custom instructions (Zendesk Settings); unset = the chat bot's.
     zendesk_persona: Optional[str] = None
@@ -1190,7 +1190,7 @@ def _kb_public_sql() -> str:
 async def search_knowledge(query: str, instance_id: str, limit: int = 5, source: str = "") -> str:
     """Knowledge for a bot answer: context text, "" (nothing relevant or unavailable) or "__NO_KB__"
     (the workspace has no knowledge the bot may use). With KB_RETRIEVAL_BACKEND=v2 it comes from
-    GridScan Agent V2 only; when V2 can't answer there is no knowledge for that answer (never a
+    MARS only; when V2 can't answer there is no knowledge for that answer (never a
     silent fall back to the database)."""
     if agentconn.retrieval_backend() == "v2":
         return await _v2_search_knowledge(query, instance_id, source)
@@ -1247,7 +1247,7 @@ async def search_knowledge(query: str, instance_id: str, limit: int = 5, source:
 
 
 async def _v2_search_knowledge(query: str, instance_id: str, source: str = "") -> str:
-    """Knowledge for a bot answer from GridScan Agent V2 (POST /api/evidence), formatted like the
+    """Knowledge for a bot answer from MARS (POST /api/evidence), formatted like the
     direct search's context so the prompt and its rules are unchanged. Logged as a knowledge lookup."""
     result = await agentconn.evidence(query, instance_id, limit=KB_CONTEXT_PARTS)
     hits = result["hits"]
@@ -1263,12 +1263,12 @@ async def _v2_search_knowledge(query: str, instance_id: str, source: str = "") -
         classes[h.get("data_class") or "?"] = classes.get(h.get("data_class") or "?", 0) + 1
     try:
         await db.api_lookup_log.insert_one({
-            "instance_id": instance_id, "lookup_id": None, "integration_id": None, "endpoint_id": "GridScan Agent",
+            "instance_id": instance_id, "lookup_id": None, "integration_id": None, "endpoint_id": "MARS",
             "source": source or "bot", "type": "knowledge_evidence", "kind": "knowledge",
             "status": "ok" if result["ok"] and hits else "no_result" if result["ok"] else "unavailable",
             "reason": result.get("error") or None, "http_status": result.get("http_status"),
-            "duration_ms": result.get("duration_ms"), "apis": ["cardano_kb"] if result["ok"] else [],
-            "agent_calls": [{"tool": "cardano_kb_searchHybrid", "status": result.get("http_status"), "ok": bool(result["ok"]),
+            "duration_ms": result.get("duration_ms"), "apis": [agentconn.KB] if result["ok"] else [],
+            "agent_calls": [{"tool": f"{agentconn.KB}_searchHybrid", "status": result.get("http_status"), "ok": bool(result["ok"]),
                              "ms": result.get("duration_ms")}],
             "evidence": {"count": len(hits), "classes": classes}, "raw": False,
             "at": datetime.now(timezone.utc).isoformat()})
@@ -1922,7 +1922,7 @@ async def _log_llm_usage(instance_id: str, session_id: str, platform: str,
             "user_id": _usage_user.get(),
             "task": task,
             "ref": ref,
-            # Prompt caching (GridScan agent): parts of input_tokens, priced at the cache rates.
+            # Prompt caching (MARS): parts of input_tokens, priced at the cache rates.
             **({"cache_read_tokens": cache_read, "cache_write_tokens": cache_write} if cache_read or cache_write else {}),
             # A row summing several requests: the biggest one, which sets Haiku 5.5's price tier.
             **({"largest_prompt_tokens": largest_prompt} if largest_prompt else {}),
@@ -2931,8 +2931,8 @@ async def unassign_user(instance_id: str, user_id: str, current_user: dict = Dep
     return {"success": True}
 
 
-# ==================== API INTEGRATIONS: GRIDSCAN AGENT ONLY (specs 024, 033) ====================
-# The bot's live Cardano lookups go only through the GridScan Agent (GRIDSCAN_AGENT_URL, agent_connection.py).
+# ==================== API INTEGRATIONS: MARS (specs 024, 033, 065) ====================
+# The bot's live Cardano lookups go only through MARS (MARS_URL, agent_connection.py).
 # The direct API integrations of specs 015, 017 and 018 (imported OpenAPI endpoints, saved lookups, the
 # deterministic router) were removed in spec 033; their old documents are left in the database, unused.
 
@@ -2971,10 +2971,10 @@ async def list_api_integrations(instance_id: str = Depends(get_instance_access))
 
 @api_router.put("/api-integrations/settings")
 async def update_api_lookup_settings(body: ApiLookupSettings, instance_id: str = Depends(get_instance_access)):
-    """Bot access to live lookups. Turning it on connects the GridScan Agent for the bot (spec 033)."""
+    """Bot access to live lookups. Turning it on connects MARS for the bot (spec 033)."""
     if body.bot_access:
         if not agentconn.agent_url():
-            raise HTTPException(422, "GridScan Agent isn't set up on this server (GRIDSCAN_AGENT_URL).")
+            raise HTTPException(422, "MARS isn't set up on this server (MARS_URL).")
         agent = await _agent_doc(instance_id)
         if agent:
             await db.api_integrations.update_one({"instance_id": instance_id, "id": agent["id"]},
@@ -2993,13 +2993,13 @@ class ApiAgentBody(BaseModel):
 @api_router.post("/api-integrations/agent", status_code=201)
 async def create_api_agent_connection(body: ApiAgentBody, instance_id: str = Depends(get_instance_access),
                                       bot_enabled: bool = False):
-    """Spec 024: a GridScan Agent connection. Its address is the server's GRIDSCAN_AGENT_URL, never
+    """Spec 024: a MARS connection. Its address is the server's MARS_URL, never
     one a workspace enters. Bot use starts off; existing integrations are not changed."""
     url = agentconn.agent_url()
     if not url:
-        raise HTTPException(422, "GridScan Agent isn't set up on this server (GRIDSCAN_AGENT_URL).")
+        raise HTTPException(422, "MARS isn't set up on this server (MARS_URL).")
     if await db.api_integrations.find_one({"instance_id": instance_id, "kind": agentconn.KIND}, {"_id": 1}):
-        raise HTTPException(409, "This workspace already has a GridScan Agent connection.")
+        raise HTTPException(409, "This workspace already has a MARS connection.")
     now = datetime.now(timezone.utc).isoformat()
     doc = {"id": str(uuid.uuid4()), "instance_id": instance_id, "kind": agentconn.KIND, "name": body.name.strip(),
            "base_url": url, "auth_type": "none", "auth_name": "", "secret_enc": None, "endpoints": [], "import": None,
@@ -3030,7 +3030,7 @@ async def update_api_bot_settings(integration_id: str, body: ApiBotSettings, ins
 
 @api_router.post("/api-integrations/{integration_id}/connection-test")
 async def test_api_connection(integration_id: str, instance_id: str = Depends(get_instance_access)):
-    """Is the GridScan Agent up, and does its chat endpoint answer. The last check is saved."""
+    """Is MARS up, and does its chat endpoint answer. The last check is saved."""
     if not await db.api_integrations.find_one({"instance_id": instance_id, "id": integration_id, "kind": agentconn.KIND}, {"_id": 1}):
         raise HTTPException(404, "Integration not found")
     if not _api_lookup_allowed(instance_id):
@@ -3047,7 +3047,7 @@ async def _agent_connection_check(instance_id: str) -> dict:
     (POST /api/chat with "/tools", which the agent answers itself: no model call, no API call)."""
     url = agentconn.agent_url()
     if not url:
-        return {"ok": False, "kind": agentconn.KIND, "reachability": {"state": "not_configured", "message": "GRIDSCAN_AGENT_URL isn't set on this server."},
+        return {"ok": False, "kind": agentconn.KIND, "reachability": {"state": "not_configured", "message": "MARS_URL isn't set on this server."},
                 "credentials": {"state": "not_required", "message": ""}, "probes": []}
     h = await agentconn.health(url)
     probes = [{"label": "Health", "url": f"GET {url}/api/health", "http_status": h["http_status"],
@@ -3056,8 +3056,11 @@ async def _agent_connection_check(instance_id: str) -> dict:
     upstream: dict = {}
     auth_ok = True
     if h["ok"]:
+        # "/tools" costs nothing, but MARS takes only callers' keys (spec 065), so the lookup key is sent.
+        config = await db.bot_config.find_one({"instance_id": instance_id}, {"_id": 0}) or {}
+        key, _ = key_usage.lookup_key(config)
         chat = await agentconn.chat("/tools", agentconn.session_id(instance_id, "connection-test"), url, timeout=30,
-                                    workspace=instance_id)
+                                    workspace=instance_id, api_key=key or None)
         probes.append({"label": "Chat endpoint", "url": f"POST {url}/api/chat", "http_status": chat["http_status"],
                        "message": "Answered" if chat["ok"] else chat["error"], "duration_ms": chat["duration_ms"]})
         me = await agentconn.whoami(instance_id)
@@ -3111,7 +3114,7 @@ async def api_lookup_activity(instance_id: str = Depends(get_admin_instance_acce
 
 @api_router.get("/api-integrations/usage")
 async def api_lookup_usage(days: int = 7, instance_id: str = Depends(get_admin_instance_access)):
-    """Lookups through GridScan Agent by request type, API and outcome, from the existing lookup log."""
+    """Lookups through MARS by request type, API and outcome, from the existing lookup log."""
     days = max(1, min(int(days), 30))
     since = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
     docs = await db.api_lookup_log.find({"instance_id": instance_id, "at": {"$gte": since}},
@@ -3129,7 +3132,7 @@ async def api_lookup_usage(days: int = 7, instance_id: str = Depends(get_admin_i
         k[status] = k.get(status, 0) + 1
         by_status[status] = by_status.get(status, 0) + 1
         for c in d.get("agent_calls") or []:
-            api = "cardano_kb" if str(c.get("tool") or "").startswith("cardano_kb_") else "gridscan"
+            api = agentconn._api_of(c.get("tool") or "")      # old rows' cardano_kb_ tools count as bridgebot_kb
             a = by_api.setdefault(api, {"calls": 0, "ok": 0, "failed": 0})
             a["calls"] += 1
             a["ok" if c.get("ok") else "failed"] += 1
@@ -3145,7 +3148,7 @@ _gridscan_agent_errors: dict = {}  # instance_id -> the latest failed lookup (al
 
 @api_router.get("/api-integrations/agent/status")
 async def gridscan_agent_status(instance_id: str = Depends(get_instance_access)):
-    """How the bot's live lookups are wired to the GridScan Agent and whether it works (spec 033)."""
+    """How the bot's live lookups are wired to MARS and whether it works (spec 033)."""
     config = await db.bot_config.find_one({"instance_id": instance_id}, {"_id": 0}) or {}
     agent = await _agent_doc(instance_id)
     health = await agentconn.health() if agentconn.agent_url() else {"ok": False, "message": "not configured"}
@@ -3175,7 +3178,7 @@ async def gridscan_agent_status(instance_id: str = Depends(get_instance_access))
     return {
         "configured": bool(agentconn.agent_url()),
         "url": agentconn.agent_url(),
-        "token_configured": bool((os.environ.get("GRIDSCAN_AGENT_TOKEN") or "").strip()),
+        "token_configured": bool(agentconn.agent_token()),
         "retrieval_backend": agentconn.retrieval_backend(),
         "service": service,
         "caller": caller,
@@ -3210,14 +3213,15 @@ _REPLY_FORMAT = {
 
 
 def _lookup_model(config: Optional[dict]) -> Optional[str]:
-    """Spec 057: the workspace's model for on-chain lookups, or None for the GridScan agent's own."""
+    """Spec 057: the workspace's model for on-chain lookups, or None for MARS's own."""
     model = _current_model_id((config or {}).get("gridscan_model") or "")
     return model if model in ALLOWED_MODELS else None
 
 
 async def _agent_chat(instance_id: str, config: dict, message: str, session: str, source: str) -> dict:
-    """One GridScan Agent chat for a lookup, with the API Integrations key when set, logged in llm_usage."""
-    key = key_usage.gridscan_key(config)
+    """One MARS chat for a lookup, logged in llm_usage. MARS has no Anthropic key of its own (spec 065): the
+    API Integrations key, else the workspace key, else the server key pays."""
+    key, key_source = key_usage.lookup_key(config)
     result = await agentconn.chat(message, session, api_key=key or None, workspace=instance_id,
                                   model=_lookup_model(config))
     tokens = result.get("tokens_used") or {}
@@ -3228,7 +3232,7 @@ async def _agent_chat(instance_id: str, config: dict, message: str, session: str
         await _log_llm_usage(
             instance_id, f"gridscan-agent-{session}", source, model, model, bool(result.get("ok")), 0, False,
             None if result.get("ok") else "gridscan_agent", in_tok, out_tok,
-            **key_usage.key_fields(key, "gridscan" if key else "gridscan_own"), task="gridscan_lookup",
+            **key_usage.key_fields(key or None, key_source), task="gridscan_lookup",
             ref=f"{calls} API call{'s' if calls != 1 else ''}" if result.get("ok") else None,
             cache_read=int(tokens.get("cache_read") or 0), cache_write=int(tokens.get("cache_write") or 0),
             largest_prompt=int(tokens.get("largest_prompt") or 0))
@@ -3240,7 +3244,7 @@ async def _agent_chat(instance_id: str, config: dict, message: str, session: str
 
 async def _agent_lookup_context(instance_id: str, text: str, source: str, conversation: Optional[str],
                                 doc: dict, typing=None, config: Optional[dict] = None) -> dict:
-    """Spec 024: the bot's lookups through GridScan Agent. The agent picks and chains the API calls
+    """Spec 024: the bot's lookups through MARS. The agent picks and chains the API calls
     and remembers this conversation's subjects (its session is per bot and conversation). A raw JSON
     request is answered with the API responses themselves, posted without the model; anything else
     gives the bot the agent's answer as lookup data, so the knowledge base and its focus still apply."""
@@ -3267,10 +3271,10 @@ async def _agent_lookup_context(instance_id: str, text: str, source: str, conver
               else "ok" if all(c["ok"] for c in calls) else "partial")
     used = agentconn.sources(result) if result.get("ok") else {"used": [], "unavailable": []}
     if source == "web":
-        out["lookup"] = {"provider": "GridScan Agent", "status": status, "calls": len(calls)}
+        out["lookup"] = {"provider": "MARS", "status": status, "calls": len(calls)}
     try:
         await db.api_lookup_log.insert_one({
-            "instance_id": instance_id, "lookup_id": None, "integration_id": doc["id"], "endpoint_id": "GridScan Agent",
+            "instance_id": instance_id, "lookup_id": None, "integration_id": doc["id"], "endpoint_id": "MARS",
             "source": source, "type": "agent_chat", "kind": agentconn.lookup_kind(used["used"]) if calls else "none",
             "apis": used["used"], "apis_unavailable": used["unavailable"],
             "status": status, "reason": result.get("error") or None, "http_status": result.get("http_status"),
@@ -3285,10 +3289,10 @@ async def _agent_lookup_context(instance_id: str, text: str, source: str, conver
         if not result.get("ok") and result.get("http_status"):
             # The agent answered with an error. Its /raw mode currently fails this way when a response is
             # over its 50,000-character limit, so suggest a narrower query.
-            out["reply"] = (f"GridScan Agent returned an error ({result.get('error')}), so there's no API response to show. "
+            out["reply"] = (f"MARS returned an error ({result.get('error')}), so there's no API response to show. "
                             "If you asked for a large result, try a narrower query, such as fewer results per page.")
         elif not result.get("ok"):
-            out["reply"] = f"I couldn't reach GridScan Agent ({result.get('error')}), so there's no API response to show. Please try again shortly."
+            out["reply"] = f"I couldn't reach MARS ({result.get('error')}), so there's no API response to show. Please try again shortly."
         elif not payloads:
             out["reply"] = agentconn.no_payload_reply(result)
         elif source == "discord":
@@ -3305,7 +3309,7 @@ async def _agent_lookup_context(instance_id: str, text: str, source: str, conver
 
 async def _api_lookup_context(instance_id: str, text: str, bot_config: dict, source: str,
                               conversation: Optional[str] = None, typing=None) -> dict:
-    """Live API data for the bot, only through the GridScan Agent and only when the workspace opted in
+    """Live API data for the bot, only through MARS and only when the workspace opted in
     (spec 033). Returns ``{"context", "reply", "hint"}`` as _agent_lookup_context does."""
     out = {"context": "", "reply": None, "hint": ""}
     try:
@@ -3552,7 +3556,7 @@ async def key_activity(instance_id: str = Depends(get_instance_access), task: Op
         "discord_keys": discord_keys,
         "zendesk_keys": zendesk_keys,
         "gridscan_keys": gridscan_keys,
-        "own_key_agents_note": "The Discord Drafts and GridScan agents show here when they run; each uses "
+        "own_key_agents_note": "The Discord Drafts agent and MARS (before spec 065) show here when they run; each uses "
                                "its integration's key (Discord Settings, API Integrations) when one is set, "
                                "else the key in its own .env.",
     }
@@ -3714,7 +3718,7 @@ async def update_bot_config(body: BotConfigUpdate, instance_id: str = Depends(ge
         update_data["model"] = _current_model_id(update_data["model"])
     if "model" in update_data and update_data["model"] not in ALLOWED_MODELS:
         raise HTTPException(status_code=400, detail=f"Invalid model. Allowed: {sorted(ALLOWED_MODELS)}")
-    if "gridscan_model" in update_data:  # spec 057: "" = the GridScan agent's own model
+    if "gridscan_model" in update_data:  # spec 057: "" = MARS's own model
         lookup_model = update_data.pop("gridscan_model").strip()
         if not lookup_model:
             unset_fields["gridscan_model"] = ""
@@ -6545,7 +6549,7 @@ async def zendesk_draft_note(ticket_id: int, instance_id: str = Depends(get_inst
                 "engine": ticketagent.ENGINE_EXTERNAL, "status": solution.get("status"),
                 "reason": solution.get("reason") or ""}
     if agentconn.retrieval_backend() == "v2":
-        # Knowledge retrieval goes through GridScan Agent V2; the built-in draft searches the database
+        # Knowledge retrieval goes through MARS; the built-in draft searches the database
         # directly, so it is not used. Ticket drafts come from the Ticket Agent (TICKET_AGENT_URL).
         raise HTTPException(503, "Suggested solutions need the Ticket Agent: it isn't configured on this server.")
     requester_id = ticket.get("requester_id")

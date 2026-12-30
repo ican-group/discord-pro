@@ -4,10 +4,10 @@ import { toast } from "sonner";
 import { Cpu, Save } from "lucide-react";
 import { colors, fonts, T, onFocus, onBlur } from "@/theme";
 
-// Spec 057: the model the GridScan agent uses for this workspace's on-chain lookups (web chat, Discord and
+// Spec 057: the model MARS uses for this workspace's on-chain lookups (web chat, Discord and
 // the External API; Zendesk Drafts' on-chain check uses no model). "" = the agent's own model setting.
 const OPTIONS = [
-  { value: "", label: "Agent default", desc: "The GridScan agent's own setting (Sonnet 5.5)" },
+  { value: "", label: "Agent default", desc: "MARS's own setting (Sonnet 5.5)" },
   { value: "claude-haiku-5-5", label: "Claude Haiku 5.5", desc: "Fastest and cheapest" },
   { value: "claude-sonnet-5-5", label: "Claude Sonnet 5.5", desc: "Balanced" },
   { value: "claude-opus-5-5", label: "Claude Opus 5.5", desc: "Most capable, most expensive" },
@@ -44,7 +44,7 @@ export default function LookupModelSetting({ instanceId }) {
     <div style={{ ...T.card, marginBottom: "20px" }} data-testid="lookup-model-settings">
       <p style={T.sectionTitle}>Model for on-chain lookups</p>
       <p style={T.sectionSub}>
-        The model the GridScan agent uses for the live lookups it makes for this workspace: web chat, Discord and
+        The model MARS uses for the live lookups it makes for this workspace: web chat, Discord and
         the External API. It is separate from the bot’s model on Bot Settings. The on-chain check in Zendesk
         Drafts uses no model, so this doesn’t affect it.
       </p>

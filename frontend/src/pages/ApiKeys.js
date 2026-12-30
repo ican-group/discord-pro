@@ -152,7 +152,7 @@ export default function ApiKeys() {
       <p style={noteStyle}>
         The server-wide key is <code>ANTHROPIC_API_KEY</code>, labelled with <code>{labelEnv}</code> in the backend's .env; workspace keys
         come from Bot Settings. Keys are shown by label and last 4 characters only. Usage covers the last 30 days of calls made since key
-        tracking was added, and costs are estimates. The Discord Drafts and GridScan agents' own keys aren't included.
+        tracking was added, and costs are estimates. The retired Discord Drafts agent's own key, and MARS's own key before spec 065, aren't included.
       </p>
 
       {selected && (

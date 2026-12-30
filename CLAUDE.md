@@ -74,6 +74,14 @@ A separate repo (`ntfreem/bridgebot-db-api`, folder `bridgebot-kb-api`), but par
 - **Running it** — `docker compose up -d --build` builds it from a sibling checkout (`../bridgebot-db-api/bridgebot-kb-api`, or `KB_API_SRC`) and serves it on `127.0.0.1:8090`.
 - **Coordinated changes** — a change to the knowledge tables or key format needs a matching change there.
 
+### Companion service: MARS
+
+MARS (Multi API Router Service, repo `ntfreem/mars`, formerly "GridScan API Agent V2") answers the bots' live lookups: it routes each question to the APIs it needs and answers from them (`backend/agent_connection.py`, spec 065).
+
+- **Running it** — the `mars` service in `docker-compose.yml`, built from `../mars/mars` (or `MARS_SRC`), on `127.0.0.1:8099`. BridgeBot reaches it with `MARS_URL` and `MARS_TOKEN` (backend `.env`); the same `MARS_TOKEN` goes in the `.env` next to `docker-compose.yml`, which writes MARS's callers file from it.
+- **Anthropic key** — MARS has none (`MARS_REQUIRE_CALLER_KEY`). Every lookup sends the API Integrations key, else the workspace key, else the server key (`key_usage.lookup_key`).
+- **Stored identifiers** — `kind: gridscan_agent`, `gridscan_api_key` and `task: gridscan_lookup` keep their old names. The knowledge base's API id is `bridgebot_kb`; old rows with `cardano_kb` are still read.
+
 ### Frontend (`frontend/src/`)
 
 React 19 + React Router 7.5, built with Craco. Path alias `@/` resolves to `src/`.

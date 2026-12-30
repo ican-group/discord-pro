@@ -57,7 +57,7 @@ def lookup(source, text="utxos?"):
 ])
 def test_web_lookup_reports_the_agent_call(agent, result, expected):
     agent["result"] = result
-    assert lookup("web")["lookup"] == {"provider": "GridScan Agent", **expected}
+    assert lookup("web")["lookup"] == {"provider": "MARS", **expected}
 
 
 @pytest.mark.parametrize("source", ["discord", "api"])
@@ -88,7 +88,7 @@ def _send(monkeypatch, looked):
 
 
 def test_chat_send_returns_the_lookup(monkeypatch):
-    summary = {"provider": "GridScan Agent", "status": "ok", "calls": 1}
+    summary = {"provider": "MARS", "status": "ok", "calls": 1}
     res = _send(monkeypatch, {"context": "data", "reply": None, "hint": "", "lookup": summary})
     assert res == {"response": "It has 1 UTxO.", "session_id": "s1", "lookup": summary}
 
