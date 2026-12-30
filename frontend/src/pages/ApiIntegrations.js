@@ -3,12 +3,13 @@ import { useSearchParams } from "react-router-dom";
 import api from "@/utils/api";
 import { useAuth } from "@/context/AuthContext";
 import { toast } from "sonner";
-import { Activity, Bot, Key, ListTree, Loader2, Plug, Radar, ShieldCheck } from "lucide-react";
+import { Activity, Bot, Boxes, Key, ListTree, Loader2, Plug, Radar, ShieldCheck } from "lucide-react";
 import { colors, fonts, T } from "@/theme";
 import GridScanAgentStatus from "@/components/GridScanAgentStatus";
 import IntegrationKeySettings from "@/components/IntegrationKeySettings";
 import KeyActivity from "@/components/KeyActivity";
 import LookupModelSetting from "@/components/LookupModelSetting";
+import MarsApis from "@/components/MarsApis";
 import { TAB_SCALE, PAGE_COLUMN, S, Row, Pill, Toggle, PageHeader, TabBar, SummaryItem, SummaryDivider, SummaryBar, OutlineButton,
   noteStyle } from "@/components/SettingsUI";
 
@@ -16,11 +17,12 @@ const SOURCES = { web: "Web chat", discord: "Discord", api: "External API", test
 const STATUS = { ok: ["OK", colors.brand.success], partial: ["Partly failed", colors.brand.warning],
   no_call: ["From memory", colors.text.secondary], no_result: ["Nothing found", colors.text.secondary],
   unavailable: ["Failed", colors.brand.error] };
-const KINDS = { blockchain: "Blockchain", knowledge: "Knowledge", combined: "Blockchain + knowledge", none: "No API data" };
+const KINDS = { blockchain: "Blockchain", knowledge: "Knowledge", api: "Workspace API", combined: "Several APIs", none: "No API data" };
 // cardano_kb: the knowledge base's id before MARS renamed it bridgebot_kb (old log rows).
 const API_NAMES = { gridscan: "Gridscan API", bridgebot_kb: "Knowledge Base", cardano_kb: "Knowledge Base", midnight: "Midnight" };
 const TABS = [
   { id: "access", label: "Bot access", icon: ShieldCheck },
+  { id: "apis", label: "APIs", icon: Boxes },
   { id: "lookups", label: "Recent lookups", icon: ListTree },
   { id: "key", label: "API key & model", icon: Key },
   { id: "usage", label: "Usage & activity", icon: Activity },
@@ -196,7 +198,7 @@ export default function ApiIntegrations() {
     <div style={{ ...T.page, padding: "32px 40px" }}>
      <div style={PAGE_COLUMN}>
       <PageHeader icon={<Plug size={40} color={colors.brand.lighter} />} title="API Integrations"
-        subtitle="Cardano blockchain data and knowledge for the bot, through MARS." />
+        subtitle="Live data and knowledge for the bot, through MARS: the ready-made APIs and this workspace's own." />
 
       <SummaryBar testId="api-summary">
         <SummaryItem icon={<Radar size={24} color={colors.brand.lighter} />} label="MARS" value={agentPill} />
@@ -227,13 +229,12 @@ export default function ApiIntegrations() {
                 </div>
               </Row>
               <Row icon={Radar} title="How lookups work" testId="lookups-explainer"
-                desc="Blockchain data, documentation and FAQs, or both in one answer.">
+                desc="Live data, documentation and FAQs, or several in one answer.">
                 <p style={{ ...noteStyle, margin: 0 }}>
-                  The agent chooses and chains the Gridscan API's endpoints for live chain data (addresses, transactions,
-                  blocks, stake, pools, governance, network status) and searches the Cardano Knowledge Base for documentation
-                  and FAQs, choosing the search method itself. It only gives the bot knowledge this workspace's public
-                  answers may use: saved ticket solutions, Tech Notes and internal documents stay with authorised staff
-                  tools. It's set up on the server, so there's nothing to import or configure here.
+                  For each question, MARS chooses which of this workspace's APIs it needs (see the APIs tab: the ready-made
+                  ones, such as the Gridscan API and the Knowledge Base, and any this workspace added), then chains their
+                  calls and answers from what they return. It only gives the bot knowledge this workspace's public answers
+                  may use: saved ticket solutions, Tech Notes and internal documents stay with authorised staff tools.
                 </p>
                 {agent && agent.retrieval_backend !== "v2" && (
                   <p style={noteStyle} data-testid="retrieval-backend-note">
@@ -251,6 +252,12 @@ export default function ApiIntegrations() {
             <div style={{ marginTop: "20px", ...TAB_SCALE }}>
               <GridScanAgentStatus instanceId={instanceId} agentId={state.agent?.id} reloadKey={version} />
             </div>
+          </div>
+        )}
+
+        {tab === "apis" && (
+          <div style={{ marginTop: "30px", ...TAB_SCALE }} data-testid="api-apis-tab">
+            <MarsApis key={`apis-${instanceId}`} instanceId={instanceId} />
           </div>
         )}
 

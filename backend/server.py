@@ -31,6 +31,7 @@ from urllib.parse import urlparse, urlencode, parse_qsl
 import httpx
 import embed_loader
 import agent_connection as agentconn
+import mars_apis
 import ticket_agent_connection as ticketagent
 import kb_clean
 import key_usage
@@ -2497,6 +2498,12 @@ async def startup_event():
         await db.zendesk_kb_links.create_index([("instance_id", 1), ("source_id", 1)])
         await db.external_api_keys.create_index([("key_hash", 1)], unique=True)
         await db.api_integrations.create_index([("instance_id", 1), ("id", 1)], unique=True)
+        await db.workspace_apis.create_index([("instance_id", 1), ("api_id", 1)], unique=True)
+        # Spec 065: workspaces from before each workspace had its own set keep the APIs they used.
+        await db.bot_config.update_many({"mars_apis": {"$exists": False}, "api_lookups_enabled": True},
+                                        {"$set": {"mars_apis": list(mars_apis.BEFORE_SPEC_065)}})
+        await db.bot_config.update_many({"mars_apis": {"$exists": False}},
+                                        {"$set": {"mars_apis": list(mars_apis.NEW_WORKSPACE)}})
         await db.api_lookups.create_index([("instance_id", 1), ("id", 1)], unique=True)
         await db.api_lookup_log.create_index([("instance_id", 1), ("at", -1)])
         await db.api_endpoint_status.create_index([("instance_id", 1), ("integration_id", 1), ("endpoint_id", 1)], unique=True)
@@ -2851,6 +2858,7 @@ async def create_instance(body: BotInstanceCreate, current_user: dict = Depends(
         "custom_instructions": "",
         "tone_instructions": "",
         "manual_tone_examples": [],
+        "mars_apis": list(mars_apis.NEW_WORKSPACE),   # spec 065: a new workspace's ready-made APIs
         "created_at": now
     })
     # Every workspace starts with a bridgebot-kb-api key (spec 063), shown once. The workspace is still created
@@ -2889,8 +2897,11 @@ async def delete_instance(instance_id: str, current_user: dict = Depends(require
     await db.zendesk_oauth_requests.delete_many({"instance_id": instance_id})
     await db.zendesk_spam.delete_many({"instance_id": instance_id})
     await db.zendesk_kb_links.delete_many({"instance_id": instance_id})
-    for col in (db.api_integrations, db.api_lookups, db.api_lookup_log, db.api_endpoint_status, db.embed_configs):
+    for col in (db.api_integrations, db.api_lookups, db.api_lookup_log, db.api_endpoint_status, db.embed_configs,
+                db.workspace_apis):
         await col.delete_many({"instance_id": instance_id})
+    if agentconn.agent_url():
+        await agentconn.delete_workspace_apis(instance_id)     # spec 065: MARS forgets the workspace's set
     # Keys for a deleted workspace must stop working (spec 063): chat API keys and bridgebot-kb-api keys.
     await db.external_api_keys.update_many({"instance_id": instance_id, "is_active": True},
                                            {"$set": {"is_active": False}})
@@ -3106,6 +3117,281 @@ async def _agent_connection_check(instance_id: str) -> dict:
             "probes": probes}
 
 
+# ==================== MARS: each workspace's own set of APIs (spec 065) ====================
+
+MARS_APIS_ADMIN_ONLY = "Only an administrator can change this workspace's APIs. Regular users can view them."
+
+
+async def get_mars_admin_access(
+    x_instance_id: Optional[str] = Header(None, alias="X-Instance-ID"),
+    current_user: dict = Depends(get_current_user)
+) -> str:
+    if current_user["role"] != "superadmin":
+        raise HTTPException(status_code=403, detail=MARS_APIS_ADMIN_ONLY)
+    return await _verify_instance_access(x_instance_id, current_user)
+
+
+async def _mars_set(instance_id: str) -> tuple:
+    config = await db.bot_config.find_one({"instance_id": instance_id}, {"_id": 0}) or {}
+    apis = await db.workspace_apis.find({"instance_id": instance_id}, {"_id": 0}).sort("created_at", 1).to_list(50)
+    return config, apis
+
+
+async def _mars_version(instance_id: str) -> str:
+    """The workspace set's version (stored when the set changes; worked out and stored if missing)."""
+    config = await db.bot_config.find_one({"instance_id": instance_id}, {"mars_apis_version": 1}) or {}
+    if config.get("mars_apis_version"):
+        return config["mars_apis_version"]
+    return await _mars_bump(instance_id)
+
+
+async def _mars_bump(instance_id: str) -> str:
+    config, apis = await _mars_set(instance_id)
+    v = mars_apis.version(config, apis)
+    await db.bot_config.update_one({"instance_id": instance_id}, {"$set": {"mars_apis_version": v}}, upsert=True)
+    return v
+
+
+async def _mars_push(instance_id: str) -> dict:
+    """Send the workspace's whole set to MARS. ``{ok, error, field, api, loaded, unavailable}``. The payload
+    holds decrypted keys and is never logged."""
+    if not agentconn.agent_url():
+        return {"ok": False, "error": "MARS_URL isn't set on this server", "loaded": {}, "unavailable": {}}
+    config, apis = await _mars_set(instance_id)
+    v = config.get("mars_apis_version") or await _mars_bump(instance_id)
+    r = await agentconn.put_workspace_apis(instance_id, mars_apis.mars_payload(config, apis, v))
+    data = r.get("data") or {}
+    out = {"ok": bool(r["ok"]), "error": r.get("error") or "", "field": r.get("field"), "api": r.get("api"),
+           "loaded": data.get("loaded") or {}, "unavailable": data.get("unavailable") or {}}
+    await db.bot_config.update_one({"instance_id": instance_id}, {"$set": {"mars_last_push": {
+        **{k: out[k] for k in ("ok", "error", "loaded", "unavailable")}, "version": v,
+        "at": datetime.now(timezone.utc).isoformat()}}})
+    if not out["ok"]:
+        logger.warning(f"[MARS] instance={instance_id[:12]} set {v[:8]} not loaded: {out['error']}")
+    return out
+
+
+async def _mars_changed(instance_id: str) -> dict:
+    """After a change: a new version, sent to MARS straight away so the page shows the result."""
+    await _mars_bump(instance_id)
+    return await _mars_push(instance_id)
+
+
+async def _mars_api_names(instance_id: str) -> dict:
+    """The workspace's own APIs by id → name, for naming sources in the bot's prompt."""
+    docs = await db.workspace_apis.find({"instance_id": instance_id}, {"_id": 0, "api_id": 1, "name": 1}).to_list(50)
+    return {d["api_id"]: d["name"] for d in docs}
+
+
+async def _mars_capability_note(instance_id: str, check: dict) -> str:
+    """What the bot may look up: the workspace's set. The set every workspace had before spec 065 keeps
+    its detailed Cardano note."""
+    config, apis = await _mars_set(instance_id)
+    ready = mars_apis.ready_made(config)
+    own = [a for a in apis if a.get("enabled", True)]
+    if not own and set(ready) == set(mars_apis.BEFORE_SPEC_065):
+        return agentconn.capability_note(check.get("tools_loaded"), check.get("kb_tools"))
+    listing = [{"id": a, "name": {"gridscan": "Gridscan API", "bridgebot_kb": "Knowledge Base",
+                                  "midnight": "Midnight"}.get(a, a),
+                "description": mars_apis.READY_MADE_INFO.get(a, {}).get("description", "")} for a in ready]
+    listing += [{"id": a["api_id"], "name": a["name"], "description": a["description"]} for a in own]
+    return agentconn.workspace_capability_note(listing)
+
+
+class MarsReadyMadeBody(BaseModel):
+    ids: List[str] = Field(default_factory=list, max_length=20)
+    # A key of the workspace's own for a ready-made API: "" removes it; an id left out keeps it.
+    keys: Dict[str, str] = Field(default_factory=dict)
+
+
+class MarsApiBody(BaseModel):
+    api_id: str = Field("", max_length=31)
+    name: str = Field(..., min_length=1, max_length=100)
+    description: str = Field(..., min_length=1, max_length=2000)
+    base_url: str = Field(..., min_length=1, max_length=2000)
+    openapi_url: Optional[str] = Field(None, max_length=2000)
+    openapi_document: Optional[str] = None
+    auth_header: str = Field("", max_length=64)
+    auth_prefix: str = Field("", max_length=32)
+    key: Optional[str] = Field(None, max_length=4096, repr=False)   # None keeps the saved key, "" removes it
+    operations: Optional[List[str]] = Field(None, max_length=mars_apis.MAX_OPERATIONS)
+    auth_check: str = Field("", max_length=200)
+    enabled: bool = True
+
+
+class MarsPreviewBody(BaseModel):
+    base_url: str = Field(..., max_length=2000)
+    openapi_url: Optional[str] = Field(None, max_length=2000)
+    openapi_document: Optional[str] = None
+
+
+async def _ready_made_ids() -> tuple:
+    """(ids MARS offers, its status) — the known ones when MARS can't be reached."""
+    st = await agentconn.service_status() if agentconn.agent_url() else {"ok": False, "data": None}
+    data = st.get("data") or {}
+    ids = list(dict.fromkeys(list(data.get("apis") or {}) + list(data.get("unavailable") or {})))
+    return (ids or list(mars_apis.READY_MADE_INFO)), data
+
+
+async def _check_mars_api(body: MarsApiBody, instance_id: str, existing: Optional[dict]) -> dict:
+    """Validate an API before saving; returns the fields to store. 422 names the field."""
+    def bad(msg):
+        raise HTTPException(422, msg)
+    api_id = existing["api_id"] if existing else (body.api_id or mars_apis.suggest_id(body.name))
+    if not mars_apis.API_ID.match(api_id):
+        bad("id: lowercase letters, digits and _, starting with a letter, at most 31 characters")
+    ready, _ = await _ready_made_ids()
+    if api_id in ready or any(api_id.startswith(f"{r}_") for r in ready) or api_id in mars_apis.READY_MADE_INFO:
+        bad(f"id: {api_id} belongs to one of the server's ready-made APIs; choose another")
+    try:
+        base_url = await mars_apis.check_url(body.base_url, "Base URL")
+        openapi_url = await mars_apis.check_url(body.openapi_url, "OpenAPI URL") if body.openapi_url else None
+    except ValueError as e:
+        bad(str(e))
+    doc = body.openapi_document
+    if openapi_url and doc:
+        bad("OpenAPI description: give a URL or a file, not both")
+    if doc is not None and len(doc.encode()) > mars_apis.MAX_DOCUMENT:
+        bad("OpenAPI description: the file is larger than 2 MB")
+    if not openapi_url and not doc and not (existing and (existing.get("openapi_url") or existing.get("openapi_document"))):
+        bad("OpenAPI description: give its URL or upload the file")
+    header = body.auth_header.strip()
+    if header and not mars_apis.HEADER.match(header):
+        bad("Auth header: letters, digits and - only")
+    if header.lower() in ("host", "content-length", "transfer-encoding", "connection"):
+        bad("Auth header: this header can't carry a key")
+    has_key = bool(body.key) or (body.key is None and existing and existing.get("key_enc"))
+    if has_key and not header:
+        bad("Auth header: a key needs a header to send it in")
+    out = {"api_id": api_id, "name": body.name.strip(), "description": body.description.strip(), "base_url": base_url.rstrip("/"),
+           "auth_header": header, "auth_prefix": body.auth_prefix, "operations": body.operations or None,
+           "auth_check": body.auth_check.strip(), "enabled": body.enabled}
+    if openapi_url:
+        out.update(openapi_url=openapi_url, openapi_document=None)
+    elif doc:
+        out.update(openapi_url=None, openapi_document=doc)
+    if body.key is not None:
+        out.update(key_enc=mars_apis.encrypt(body.key) if body.key else None, key_last4=mars_apis.last4(body.key))
+    return out
+
+
+@api_router.get("/api-integrations/apis")
+async def list_mars_apis(instance_id: str = Depends(get_instance_access),
+                         current_user: dict = Depends(get_current_user)):
+    """The workspace's set: the ready-made APIs MARS offers (and whether this workspace uses each), and its
+    own APIs with MARS's state for each. Never a key."""
+    ready, status = await _ready_made_ids()
+    config, apis = await _mars_set(instance_id)
+    v = config.get("mars_apis_version") or await _mars_bump(instance_id)
+    mars_state, push = {}, config.get("mars_last_push")
+    if agentconn.agent_url() and status:
+        held = await agentconn.get_workspace_apis(instance_id)
+        if not held["ok"] or (held.get("data") or {}).get("version") != v:
+            push = await _mars_push(instance_id)
+            held = await agentconn.get_workspace_apis(instance_id)
+        mars_state = ((held.get("data") or {}).get("apis") or {}) if held["ok"] else {}
+    in_set = mars_apis.ready_made(config)
+    ids = ready + [a for a in in_set if a not in ready]
+    return {"ready_made": [mars_apis.ready_made_view(a, status, config) for a in ids],
+            "apis": [{**mars_apis.view(a), "mars": mars_state.get(a["api_id"])} for a in apis],
+            "version": v, "last_push": push, "mars_available": bool(agentconn.agent_url() and status),
+            "can_edit": current_user["role"] == "superadmin",
+            "limits": {"apis": mars_apis.MAX_APIS, "operations": mars_apis.MAX_OPERATIONS,
+                       "document_bytes": mars_apis.MAX_DOCUMENT}}
+
+
+@api_router.put("/api-integrations/apis/ready-made")
+async def set_mars_ready_made(body: MarsReadyMadeBody, instance_id: str = Depends(get_mars_admin_access)):
+    ready, status = await _ready_made_ids()
+    unknown = [a for a in body.ids if a not in ready]
+    if unknown:
+        raise HTTPException(422, f"Not offered by MARS: {', '.join(unknown)}")
+    config = await db.bot_config.find_one({"instance_id": instance_id}, {"mars_api_keys": 1}) or {}
+    keys = dict(config.get("mars_api_keys") or {})
+    for api_id, key in body.keys.items():
+        if api_id not in ready or not mars_apis.READY_MADE_INFO.get(api_id, {}).get("takes_key"):
+            raise HTTPException(422, f"{api_id} doesn't take a workspace key")
+        if len(key) > 4096:
+            raise HTTPException(422, f"{api_id}: the key is too long")
+        if key:
+            keys[api_id] = {"key_enc": mars_apis.encrypt(key), "key_last4": mars_apis.last4(key)}
+        else:
+            keys.pop(api_id, None)
+    await db.bot_config.update_one({"instance_id": instance_id},
+                                   {"$set": {"mars_apis": list(dict.fromkeys(body.ids)), "mars_api_keys": keys}},
+                                   upsert=True)
+    return {"mars": await _mars_changed(instance_id)}
+
+
+@api_router.post("/api-integrations/apis", status_code=201)
+async def create_mars_api(body: MarsApiBody, instance_id: str = Depends(get_mars_admin_access),
+                          current_user: dict = Depends(get_current_user)):
+    if await db.workspace_apis.count_documents({"instance_id": instance_id}) >= mars_apis.MAX_APIS:
+        raise HTTPException(422, f"A workspace can have at most {mars_apis.MAX_APIS} APIs of its own")
+    fields = await _check_mars_api(body, instance_id, None)
+    if await db.workspace_apis.find_one({"instance_id": instance_id, "api_id": fields["api_id"]}):
+        raise HTTPException(409, f"This workspace already has an API with the id {fields['api_id']}")
+    now = datetime.now(timezone.utc).isoformat()
+    doc = {"id": str(uuid.uuid4()), "instance_id": instance_id, "key_enc": None, "key_last4": None, **fields,
+           "created_by": current_user["email"], "created_at": now, "updated_at": now}
+    await db.workspace_apis.insert_one(doc)
+    doc.pop("_id", None)
+    return {"api": mars_apis.view(doc), "mars": await _mars_changed(instance_id)}
+
+
+@api_router.put("/api-integrations/apis/{api_id}")
+async def update_mars_api(api_id: str, body: MarsApiBody, instance_id: str = Depends(get_mars_admin_access)):
+    existing = await db.workspace_apis.find_one({"instance_id": instance_id, "api_id": api_id}, {"_id": 0})
+    if not existing:
+        raise HTTPException(404, "API not found")
+    fields = await _check_mars_api(body, instance_id, existing)
+    fields["updated_at"] = datetime.now(timezone.utc).isoformat()
+    await db.workspace_apis.update_one({"instance_id": instance_id, "api_id": api_id}, {"$set": fields})
+    return {"api": mars_apis.view({**existing, **fields}), "mars": await _mars_changed(instance_id)}
+
+
+@api_router.delete("/api-integrations/apis/{api_id}")
+async def delete_mars_api(api_id: str, instance_id: str = Depends(get_mars_admin_access)):
+    r = await db.workspace_apis.delete_one({"instance_id": instance_id, "api_id": api_id})
+    if not r.deleted_count:
+        raise HTTPException(404, "API not found")
+    return {"deleted": True, "mars": await _mars_changed(instance_id)}
+
+
+@api_router.post("/api-integrations/apis/preview")
+async def preview_mars_api(body: MarsPreviewBody, instance_id: str = Depends(get_mars_admin_access)):
+    """Load operations: MARS reads the OpenAPI description (with its safety rules) and lists its operations."""
+    if not agentconn.agent_url():
+        raise HTTPException(422, "MARS isn't set up on this server (MARS_URL).")
+    if bool(body.openapi_url) == bool(body.openapi_document):
+        raise HTTPException(422, "OpenAPI description: give its URL or upload the file")
+    try:
+        await mars_apis.check_url(body.base_url, "Base URL")
+        if body.openapi_url:
+            await mars_apis.check_url(body.openapi_url, "OpenAPI URL")
+    except ValueError as e:
+        raise HTTPException(422, str(e))
+    if body.openapi_document and len(body.openapi_document.encode()) > mars_apis.MAX_DOCUMENT:
+        raise HTTPException(422, "OpenAPI description: the file is larger than 2 MB")
+    r = await agentconn.openapi_preview(body.base_url, {"url": body.openapi_url} if body.openapi_url
+                                        else {"document": body.openapi_document})
+    if not r["ok"]:
+        raise HTTPException(422 if r.get("http_status") == 422 else 502, f"MARS couldn't read it: {r['error']}")
+    return r["data"]
+
+
+@api_router.post("/api-integrations/apis/{api_id}/test")
+async def test_mars_api(api_id: str, instance_id: str = Depends(get_mars_admin_access)):
+    """Send the set to MARS and show its result for this API: loaded, reachable, key accepted."""
+    if not await db.workspace_apis.find_one({"instance_id": instance_id, "api_id": api_id}):
+        raise HTTPException(404, "API not found")
+    push = await _mars_push(instance_id)
+    held = await agentconn.get_workspace_apis(instance_id) if push["ok"] else {"ok": False, "data": None}
+    state = ((held.get("data") or {}).get("apis") or {}).get(api_id)
+    return {"ok": bool(push["ok"] and state and state.get("healthy")), "push": push, "mars": state,
+            "reason": (push.get("unavailable") or {}).get(api_id) or (None if push["ok"] else push.get("error"))}
+
+
 @api_router.get("/api-integrations/activity")
 async def api_lookup_activity(instance_id: str = Depends(get_admin_instance_access)):
     docs = await db.api_lookup_log.find({"instance_id": instance_id}, {"_id": 0}).sort("at", -1).to_list(50)
@@ -3132,7 +3418,7 @@ async def api_lookup_usage(days: int = 7, instance_id: str = Depends(get_admin_i
         k[status] = k.get(status, 0) + 1
         by_status[status] = by_status.get(status, 0) + 1
         for c in d.get("agent_calls") or []:
-            api = agentconn._api_of(c.get("tool") or "")      # old rows' cardano_kb_ tools count as bridgebot_kb
+            api = agentconn.kb_id(c.get("api") or agentconn._api_of(c.get("tool") or ""))   # old rows: by tool prefix
             a = by_api.setdefault(api, {"calls": 0, "ok": 0, "failed": 0})
             a["calls"] += 1
             a["ok" if c.get("ok") else "failed"] += 1
@@ -3222,8 +3508,19 @@ async def _agent_chat(instance_id: str, config: dict, message: str, session: str
     """One MARS chat for a lookup, logged in llm_usage. MARS has no Anthropic key of its own (spec 065): the
     API Integrations key, else the workspace key, else the server key pays."""
     key, key_source = key_usage.lookup_key(config)
+    set_version = await _mars_version(instance_id)
     result = await agentconn.chat(message, session, api_key=key or None, workspace=instance_id,
-                                  model=_lookup_model(config))
+                                  model=_lookup_model(config), workspace_apis_version=set_version)
+    if result.get("outdated"):
+        # MARS doesn't hold this workspace's current set (it restarted, or the set changed): send it, retry once.
+        push = await _mars_push(instance_id)
+        if push["ok"]:
+            result = await agentconn.chat(message, session, api_key=key or None, workspace=instance_id,
+                                          model=_lookup_model(config), workspace_apis_version=set_version)
+        if not push["ok"] or result.get("outdated"):
+            result = {**result, "ok": False, "outdated": False,
+                      "error": f"MARS couldn't load this workspace's APIs ({push.get('error') or 'version mismatch'})"}
+    result["api_names"] = await _mars_api_names(instance_id)
     tokens = result.get("tokens_used") or {}
     in_tok, out_tok = int(tokens.get("input") or 0), int(tokens.get("output") or 0)
     if not result.get("ok") or in_tok or out_tok:    # a "/tools" answer or a reply from memory costs nothing
@@ -3249,7 +3546,7 @@ async def _agent_lookup_context(instance_id: str, text: str, source: str, conver
     request is answered with the API responses themselves, posted without the model; anything else
     gives the bot the agent's answer as lookup data, so the knowledge base and its focus still apply."""
     check = doc.get("connection_check") or {}
-    out = {"context": "", "reply": None, "hint": agentconn.capability_note(check.get("tools_loaded"), check.get("kb_tools"))}
+    out = {"context": "", "reply": None, "hint": await _mars_capability_note(instance_id, check)}
     reply_format = _REPLY_FORMAT.get(source, _REPLY_FORMAT["web"])
     at = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
     raw = agentconn.wants_raw(text)
