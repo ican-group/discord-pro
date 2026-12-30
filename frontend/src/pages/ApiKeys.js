@@ -4,6 +4,7 @@ import { Activity, Coins, Key, KeyRound, Mail, RefreshCw, Send, Server } from "l
 import { useAuth } from "@/context/AuthContext";
 import { colors, fonts, T, onFocus, onBlur } from "@/theme";
 import { ActivityTable, keyText, money, num } from "@/components/KeyActivity";
+import { KbApiKeysSection } from "@/components/KbApiKeys";
 import { ACCENT, TAB_SCALE, PAGE_COLUMN, S, Row, Pill, PageHeader, SummaryItem, SummaryDivider, SummaryBar, OutlineButton, noteStyle } from "@/components/SettingsUI";
 
 // Resend sends the verification and password reset codes. This sends a test email and shows Resend's
@@ -161,6 +162,8 @@ export default function ApiKeys() {
           {rows ? <ActivityTable rows={rows} showWorkspace showUser /> : <p style={T.sectionSub}>Loading…</p>}
         </div>
       )}
+
+      <KbApiKeysSection />
 
       <EmailSettings />
      </div>
