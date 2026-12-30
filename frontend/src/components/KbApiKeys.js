@@ -137,7 +137,7 @@ export function KbApiKeysSection() {
           </div>
 
           <form onSubmit={create} style={{ display: "flex", gap: "10px", marginTop: "16px", flexWrap: "wrap" }}>
-            <input value={name} onChange={(e) => setName(e.target.value)} placeholder="Key name, e.g. GridScan agent" aria-label="New key name"
+            <input value={name} onChange={(e) => setName(e.target.value)} placeholder="Key name, e.g. MARS" aria-label="New key name"
               data-testid="kb-key-name" onFocus={onFocus} onBlur={onBlur} maxLength={100}
               style={{ ...T.input, flex: 1, minWidth: "240px", width: "auto", fontSize: "15px", padding: "12px 16px" }} />
             <button type="submit" disabled={busy || !name.trim()} data-testid="kb-key-create"

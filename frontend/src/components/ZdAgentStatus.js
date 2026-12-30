@@ -64,7 +64,7 @@ export default function ZdAgentStatus({ instanceId }) {
             ...(h.warnings || []).map((w) => (typeof w === "string" ? w : w.message)),
           ].filter(Boolean).join(" · ") : (h.error ? `Error: ${h.error}` : h.database_error ? `Database: ${h.database_error}` : null)} />}
         {s.configured && h.ok && <Line state={!gs.configured ? "off" : gs.ok ? "ok" : "bad"}
-          label={!gs.configured ? "GridScan agent not configured" : gs.ok ? "GridScan agent reachable" : "GridScan agent not reachable"}
+          label={!gs.configured ? "MARS not configured" : gs.ok ? "MARS reachable" : "MARS not reachable"}
           detail={gs.configured ? `${gs.url || ""}${gs.error ? ` · ${gs.error}` : ""} · on-chain checks of customers' Cardano addresses` : "Set GRIDSCAN_AGENT_URL in the ZD agent's .env for on-chain checks."} />}
         <Line state={s.zendesk_subdomain ? "ok" : "bad"}
           label={s.zendesk_subdomain ? `Zendesk: ${s.zendesk_subdomain}.zendesk.com` : "Zendesk not connected"}

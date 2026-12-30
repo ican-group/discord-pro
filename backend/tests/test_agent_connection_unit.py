@@ -194,23 +194,23 @@ def test_source_names_only_the_apis_that_returned_data():
     kb = {"ok": True, "reply": "A DRep is ...", "apis_used": ["cardano_kb"],
           "tool_calls": [_call("cardano_kb_searchHybrid")]}
     head = ac.lookup_block(kb, at="t", reply_format="x").split("AGENT ANSWER")[0]
-    assert head.startswith("Source: GridScan Agent (Cardano Knowledge Base: documentation, not live chain data)\n")
+    assert head.startswith("Source: MARS (Knowledge Base: documentation, not live chain data)\n")
     assert "Unavailable" not in head
     both = dict(kb, apis_used=["gridscan", "cardano_kb"],
                 tool_calls=[_call("gridscan_block_latest"), _call("cardano_kb_searchHybrid")])
     assert ac.lookup_block(both, at="t", reply_format="x").startswith(
-        "Source: GridScan Agent (Gridscan API, Cardano mainnet; Cardano Knowledge Base")
+        "Source: MARS (Gridscan API, Cardano mainnet; Knowledge Base")
 
 
 def test_partial_outage_is_flagged_and_not_cited():
     res = {"ok": True, "reply": "Latest block ... (general background)", "apis_used": ["gridscan", "cardano_kb"],
            "tool_calls": [_call("gridscan_block_latest"), _call("cardano_kb_searchHybrid", False, 0)]}
     block = ac.lookup_block(res, at="t", reply_format="x")
-    assert block.startswith("Source: GridScan Agent (Gridscan API, Cardano mainnet)\n")
+    assert block.startswith("Source: MARS (Gridscan API, Cardano mainnet)\n")
     assert "Status: partly failed" in block
-    assert "Unavailable: Cardano Knowledge Base (every call to it failed)" in block
+    assert "Unavailable: Knowledge Base (every call to it failed)" in block
     assert "don't cite documents" in block
-    assert ac.sources(res) == {"used": ["gridscan"], "unavailable": ["cardano_kb"]}
+    assert ac.sources(res) == {"used": ["gridscan"], "unavailable": ["bridgebot_kb"]}
 
 
 def test_v1_agent_attribution_unchanged():
@@ -219,7 +219,7 @@ def test_v1_agent_attribution_unchanged():
                 {"ok": True, "reply": "r", "tool_calls": [_call("block_latest_api_blocks_latest")]},
                 {"ok": False, "error": "timeout", "tool_calls": []}):
         block = ac.lookup_block(res, at="t", reply_format="x")
-        assert block.startswith("Source: GridScan Agent (Gridscan API, Cardano mainnet)\n")
+        assert block.startswith("Source: MARS (Gridscan API, Cardano mainnet)\n")
         assert "Unavailable:" not in block
 
 
@@ -284,23 +284,23 @@ def test_v2_answer_from_earlier_lookups_names_no_api():
     """A V2 agent reports apis_used [] when it answered from memory: the earlier lookup may have been the KB."""
     res = {"ok": True, "reply": "enable() first", "tool_calls": [], "apis_used": []}
     assert ac.lookup_block(res, at="t", reply_format="x").startswith(
-        "Source: GridScan Agent (earlier lookups in this conversation)\n")
+        "Source: MARS (earlier lookups in this conversation)\n")
     kb_mem = dict(res, apis_used=["cardano_kb"])
-    assert ac.lookup_block(kb_mem, at="t", reply_format="x").startswith("Source: GridScan Agent (Cardano Knowledge Base")
+    assert ac.lookup_block(kb_mem, at="t", reply_format="x").startswith("Source: MARS (Knowledge Base")
 
 
 def test_knowledge_base_outage_alone_is_not_cited_as_a_source():
     res = {"ok": True, "reply": "General background ...", "apis_used": ["cardano_kb"],
            "tool_calls": [_call("cardano_kb_getCip", False, 0), _call("cardano_kb_searchHybrid", False, 0)]}
     block = ac.lookup_block(res, at="t", reply_format="x")
-    assert block.startswith("Source: GridScan Agent (no data retrieved: Cardano Knowledge Base unavailable)\n")
-    assert "Status: lookup unavailable" in block and "Unavailable: Cardano Knowledge Base" in block
+    assert block.startswith("Source: MARS (no data retrieved: Knowledge Base unavailable)\n")
+    assert "Status: lookup unavailable" in block and "Unavailable: Knowledge Base" in block
 
 
 def test_v1_gridscan_failure_unchanged():
     res = {"ok": True, "reply": "couldn't reach", "tool_calls": [_call("block_latest", False, 503)]}
     block = ac.lookup_block(res, at="t", reply_format="x")
-    assert block.startswith("Source: GridScan Agent (Gridscan API, Cardano mainnet)\nStatus: lookup unavailable")
+    assert block.startswith("Source: MARS (Gridscan API, Cardano mainnet)\nStatus: lookup unavailable")
     assert "Unavailable:" not in block
 
 
@@ -321,3 +321,25 @@ def test_lookup_block_shows_an_answered_non_2xx_call_as_an_answer_not_http_400()
     assert "gridscan_address_summary → answered" in block
     assert "HTTP 400" not in block and "HTTP 404" not in block
     assert "gridscan_tx_info → HTTP 500" in block
+
+
+# --- spec 065: MARS settings and the knowledge base's id ---------------------------------------------------
+
+def test_mars_settings_and_their_old_names(monkeypatch):
+    for v in ("MARS_URL", "MARS_TOKEN", "GRIDSCAN_AGENT_URL", "GRIDSCAN_AGENT_TOKEN"):
+        monkeypatch.delenv(v, raising=False)
+    assert ac.agent_url() == "" and ac.agent_token() == ""
+    monkeypatch.setenv("GRIDSCAN_AGENT_URL", "http://127.0.0.1:8098/")
+    monkeypatch.setenv("GRIDSCAN_AGENT_TOKEN", "old-token")
+    assert ac.agent_url() == "http://127.0.0.1:8098" and ac.agent_token() == "old-token"
+    monkeypatch.setenv("MARS_URL", "http://127.0.0.1:8099")
+    monkeypatch.setenv("MARS_TOKEN", "new-token")
+    assert ac.agent_url() == "http://127.0.0.1:8099" and ac._headers("ws")["X-API-Key"] == "new-token"
+
+
+def test_old_and_new_knowledge_base_ids_are_the_same_source():
+    for kb in ("bridgebot_kb", "cardano_kb"):
+        res = {"ok": True, "reply": "r", "tool_calls": [{"tool": f"{kb}_searchHybrid", "success": True, "status_code": 200}]}
+        assert ac.sources(res)["used"] == ["bridgebot_kb"]
+        assert ac.lookup_kind([kb]) == "knowledge" and ac.lookup_kind(["gridscan", kb]) == "combined"
+    assert ac.sources({"ok": True, "tool_calls": [], "apis_used": ["cardano_kb"]})["used"] == ["bridgebot_kb"]

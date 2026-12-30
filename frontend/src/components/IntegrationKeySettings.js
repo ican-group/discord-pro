@@ -20,9 +20,9 @@ const INTEGRATIONS = {
   },
   gridscan: {
     url: "/admin/bot-config", field: "gridscan_api_key", name: "API Integrations",
-    covers: "every live lookup the GridScan agent makes for this bot (Discord, web chat and the External API)",
-    fallback: "Lookups go back to the GridScan agent's own key.",
-    otherwise: "the GridScan agent's own key (its .env)",
+    covers: "every live lookup MARS makes for this bot (Discord, web chat and the External API)",
+    fallback: "Lookups go back to the workspace key, then the server key.",
+    otherwise: "the workspace key, then the server key (MARS has no key of its own)",
   },
 };
 

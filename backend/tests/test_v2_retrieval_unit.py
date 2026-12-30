@@ -164,5 +164,5 @@ def test_usage_counts_by_type_api_and_outcome(monkeypatch):
     monkeypatch.setattr(server, "db", SimpleNamespace(api_lookup_log=Coll(docs)))
     out = asyncio.run(server.api_lookup_usage(7, "ws1"))
     assert out["total"] == 3 and out["by_kind"]["blockchain"] == {"total": 1, "partial": 1}
-    assert out["by_api"] == {"cardano_kb": {"calls": 1, "ok": 1, "failed": 0}, "gridscan": {"calls": 2, "ok": 1, "failed": 1}}
+    assert out["by_api"] == {"bridgebot_kb": {"calls": 1, "ok": 1, "failed": 0}, "gridscan": {"calls": 2, "ok": 1, "failed": 1}}
     assert out["avg_duration_ms"] == 200

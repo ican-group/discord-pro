@@ -66,10 +66,24 @@ def test_the_api_integrations_key_is_sent_and_logged(agent):
     assert GS_KEY not in str(agent["db"].llm_usage.inserted)
 
 
-def test_without_a_key_the_agent_uses_its_own(agent):
+def test_without_an_integrations_key_the_workspace_key_then_the_server_key_pays(agent, monkeypatch):
+    """Spec 065: MARS has no Anthropic key of its own; BridgeBot always sends one when it has one."""
+    lookup({"api_lookups_enabled": True, "api_key": "sk-workspace-key-WSK1"})
+    assert agent["calls"][-1]["api_key"] == "sk-workspace-key-WSK1"
+    assert agent["db"].llm_usage.inserted[-1]["key_source"] == "workspace"
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-server-key-SRV1")
     lookup({"api_lookups_enabled": True})
-    assert agent["calls"][0]["api_key"] is None
-    assert agent["db"].llm_usage.inserted[-1]["key_source"] == "gridscan_own"
+    assert agent["calls"][-1]["api_key"] == "sk-server-key-SRV1"
+    row = agent["db"].llm_usage.inserted[-1]
+    assert row["key_source"] == "server" and row["key_last4"] == "SRV1"
+
+
+def test_with_no_key_anywhere_nothing_is_sent_and_no_own_key_is_recorded(agent, monkeypatch):
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.delenv("CLAUDE_API_KEY", raising=False)
+    lookup({"api_lookups_enabled": True})
+    assert agent["calls"][-1]["api_key"] is None
+    assert agent["db"].llm_usage.inserted[-1]["key_source"] == "server"
 
 
 def test_free_answers_are_not_logged_and_failures_are(agent):
@@ -84,7 +98,9 @@ def test_free_answers_are_not_logged_and_failures_are(agent):
 
 
 def test_key_in_use():
-    assert ku.gridscan_key_in_use({})["key"]["source"] == "gridscan_own"
+    assert ku.gridscan_key_in_use({"api_key": "sk-workspace-key-WSK1"})["key"]["source"] == "workspace"
+    assert ku.gridscan_key_in_use({})["key"]["source"] == "server"
+    assert ku.lookup_key({"gridscan_api_key": GS_KEY, "api_key": "w" * 12}) == (GS_KEY, "gridscan")
     own = ku.gridscan_key_in_use({"gridscan_api_key": GS_KEY, "gridscan_api_key_label": "Lookups account"})
     assert own["key"]["label"] == "Lookups account" and own["key"]["last4"] == "GSK1" and GS_KEY not in str(own)
-    assert ku.work_label({"task": "gridscan_lookup", "ref": "3 API calls"}) == "GridScan agent lookup (3 API calls)"
+    assert ku.work_label({"task": "gridscan_lookup", "ref": "3 API calls"}) == "MARS lookup (3 API calls)"

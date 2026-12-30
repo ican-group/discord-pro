@@ -453,7 +453,7 @@ def test_gridscan_failures_are_named_and_a_busy_answer_is_retried(monkeypatch):
 
     async def down(tool, arguments):
         return {"ok": False, "error": "timed out"}
-    assert asyncio.run(rc.night_receipt(down, BASE))["error"] == "the GridScan agent didn't answer (timed out)"
+    assert asyncio.run(rc.night_receipt(down, BASE))["error"] == "MARS didn't answer (timed out)"
 
     async def odd(tool, arguments):
         return {"ok": True, "data": {"status_code": 200, "data": [{"tx_hash": "short", "block_time": 1}]}}

@@ -11,7 +11,7 @@ const REFRESH_MS = 60000;
 const when = (ts) => (ts ? new Date(ts).toLocaleString() : null);
 const failedLast = (s) => s?.last_failure && (!s.last_success || s.last_failure.timestamp > s.last_success.timestamp);
 
-// An agent BridgeBot reaches over HTTP (ZD agent, GridScan agent): off / down / warn / up.
+// An agent BridgeBot reaches over HTTP (ZD agent, MARS): off / down / warn / up.
 function agentState(s) {
   if (!s) return "checking";
   if (s.error) return "error";
@@ -157,10 +157,10 @@ export default function Dashboard() {
               {zd.configured ? `${zd.url} · ${runsLine(zd)}${healthProblem(zd)}` : "TICKET_AGENT_URL isn't set in BridgeBot's backend .env."}</Detail>}>
             <StatePill state={states.zd} testId="agent-zd-pill" />
           </Row>
-          <Row inline icon={Radar} title="GridScan agent" testId="agent-gridscan"
+          <Row inline icon={Radar} title="MARS" testId="agent-gridscan"
             desc={gridscan && !gridscan.error ? `Live Cardano lookups for the bot. Bot access is ${gridscan.bot_access ? "on" : "off"}.` : "Live Cardano lookups for the bot."}
             aside={gridscan && !gridscan.error && <Detail testId="agent-gridscan-detail">
-              {gridscan.configured ? `${gridscan.url} · ${runsLine(gridscan)}${healthProblem(gridscan)}` : "The GridScan agent URL isn't set in BridgeBot's backend .env."}</Detail>}>
+              {gridscan.configured ? `${gridscan.url} · ${runsLine(gridscan)}${healthProblem(gridscan)}` : "MARS_URL isn't set in BridgeBot's backend .env."}</Detail>}>
             <StatePill state={states.gridscan} testId="agent-gridscan-pill" />
           </Row>
         </div>

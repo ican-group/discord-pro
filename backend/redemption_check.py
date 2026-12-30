@@ -6,10 +6,10 @@ see "Other identifiers" below):
 
 1. The bot offers to check the address on the Midnight redemption portal.
 2. On "yes": the address's redemption (thaw) schedule from the Midnight redemption API, its latest
-   NIGHT receipt (through the GridScan agent), and where that NIGHT came from (a redemption payout
+   NIGHT receipt (through MARS), and where that NIGHT came from (a redemption payout
    from a script address, or a wallet-to-wallet transfer).
 3. When the address has a stake key, the bot then offers to check other addresses in the same wallet.
-4. On "yes": up to WALLET_LIMIT other addresses of the wallet (found through the GridScan agent) get
+4. On "yes": up to WALLET_LIMIT other addresses of the wallet (found through MARS) get
    the same NIGHT receipt and redemption schedule check.
 
 Other identifiers: members often paste the wrong thing. A stake address (stake1…) stands for a whole
@@ -45,7 +45,7 @@ Tools = Callable[[str, Dict[str, Any]], Awaitable[Dict[str, Any]]]
 WALLET_LIMIT = 5                     # other addresses of the wallet checked on "yes"
 OFFER_TTL = timedelta(minutes=15)    # an offer the member hasn't answered in this time lapses
 THAW_TIMEOUT = 20.0
-# "v2" (default): the schedule comes from GridScan Agent V2's Midnight API, like every other app's. A URL with
+# "v2" (default): the schedule comes from MARS's Midnight API, like every other app's. A URL with
 # {address} in MIDNIGHT_THAW_URL calls the redemption API directly instead (rollback).
 THAW_VIA_V2 = "v2"
 V2_THAW_TOOL = "midnight_getThawSchedule"
@@ -185,7 +185,7 @@ def short_address(address: str) -> str:
     return f"{address[:12]}…{address[-6:]}"
 
 
-# ---------------------------------------------------------------- latest NIGHT receipt (GridScan agent)
+# ---------------------------------------------------------------- latest NIGHT receipt (MARS)
 
 ADDRESS_TXS_TOOL = "gridscan_address_transactions_api_addresses_address_transactions"
 TX_UTXOS_TOOL = "gridscan_tx_utxos_api_txs_hash_utxos"
@@ -199,11 +199,11 @@ _ADDRESS = re.compile(r"^[A-Za-z0-9_]{20,130}$")
 
 async def _read(tools: Tools, tool: str, arguments: Dict[str, Any]) -> tuple:
     """(GridScan status, data, error) for one direct call; retried once if GridScan was busy. error is set
-    only when the GridScan agent itself didn't answer."""
+    only when MARS itself didn't answer."""
     for attempt in range(2):
         r = await tools(tool, arguments)
         if not r.get("ok"):
-            return None, None, f"the GridScan agent didn't answer ({r.get('error') or 'failed'})"
+            return None, None, f"MARS didn't answer ({r.get('error') or 'failed'})"
         body = r.get("data") or {}
         status = body.get("status_code")
         if status not in RETRY_STATUSES or attempt:
@@ -395,7 +395,7 @@ def parse_thaws(data) -> Optional[List[Dict[str, Any]]]:
 
 
 async def _thaw_schedule_v2(address: str) -> Dict[str, Any]:
-    """The schedule through GridScan Agent V2 (no model; BridgeBot's own key). No fallback to the direct call:
+    """The schedule through MARS (no model; BridgeBot's own key). No fallback to the direct call:
     when V2 can't answer, the member is told the portal couldn't be checked."""
     import agent_connection as agentconn
     result: Dict[str, Any] = {"ok": False, "thaws": [], "error": None}
@@ -461,8 +461,8 @@ async def thaw_schedule(address: str, client: Optional[httpx.AsyncClient] = None
 async def check_address(tools: Optional[Tools], address: str, client: Optional[httpx.AsyncClient] = None,
                         with_source: bool = True) -> Dict[str, Any]:
     """The redemption schedule, the latest NIGHT receipt and (with_source) where it came from.
-    tools None: the GridScan agent isn't available, so only the schedule is checked."""
-    unavailable = {"ok": False, "error": "the GridScan agent isn't set up"}
+    tools None: MARS isn't available, so only the schedule is checked."""
+    unavailable = {"ok": False, "error": "MARS isn't set up"}
     schedule, receipt = await asyncio.gather(
         thaw_schedule(address, client),
         night_receipt(tools, address) if tools else asyncio.sleep(0, unavailable))
@@ -866,7 +866,7 @@ MAX_HASHES = 3
 async def offer_for(text: str) -> tuple:
     """(offer or None, hint for the bot's answer) for a message, by what its identifiers really are: an
     address, then a stake address, then a transaction hash gets an offer; a block hash, an unknown hash
-    or a mistyped or cut-off address gets only a hint. Hashes are looked up through GridScan Agent V2;
+    or a mistyped or cut-off address gets only a hint. Hashes are looked up through MARS;
     when it can't answer, a hash gets neither."""
     if addresses := find_addresses(text):
         return address_offer(addresses[0]), ADDRESS_HINT

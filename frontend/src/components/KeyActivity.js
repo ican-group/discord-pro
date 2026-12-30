@@ -23,7 +23,7 @@ export function keyText(k) {
   return k.last4 ? `${label} …${k.last4}` : label;
 }
 
-const SOURCE_LABELS = { server: "Server key", workspace: "Workspace key", discord: "Discord key", zendesk: "Zendesk key", gridscan: "API Integrations key", agent_own: "Drafts agent's own key (before Draft Mode)", gridscan_own: "GridScan agent's own key" };
+const SOURCE_LABELS = { server: "Server key", workspace: "Workspace key", discord: "Discord key", zendesk: "Zendesk key", gridscan: "API Integrations key", agent_own: "Drafts agent's own key (before Draft Mode)", gridscan_own: "MARS's own key (before spec 065)" };
 
 export function rowKey(r) {
   if (!r.key_source) return "Not recorded";
@@ -179,7 +179,7 @@ export default function KeyActivity({ instanceId, scope = "", style, mine = fals
             {own ? `The Claude calls you started${mine ? "" : discord ? " for Discord in this workspace" : zendesk ? " for Zendesk in this workspace" : gridscan ? " for lookups in this workspace" : " in this workspace"} in the last 30 days${scope ? "" : ", such as Zendesk summaries and suggested replies and Discord drafts (Answer this)"}.`
               : discord ? "Every Discord reply and draft (Answer this) in the last 30 days, and the key that paid for it."
               : zendesk ? "Every ZD agent analysis and Zendesk spam check in the last 30 days, and the key that paid for it."
-              : gridscan ? "Every GridScan agent lookup the bot made in the last 30 days, the API calls it made, and the key that paid for it."
+              : gridscan ? "Every MARS lookup the bot made in the last 30 days, the API calls it made, and the key that paid for it."
               : "Every Claude call this workspace made in the last 30 days, and the key that paid for it."}
             {!own && gridscan && data?.gridscan_keys && <> Lookups now use <strong style={{ color: colors.text.primary }}>{keyText(data.gridscan_keys.key)}</strong>.</>}
             {!own && zendesk && data?.zendesk_keys && <> Zendesk now uses <strong style={{ color: colors.text.primary }}>{keyText(data.zendesk_keys.key)}</strong>.</>}

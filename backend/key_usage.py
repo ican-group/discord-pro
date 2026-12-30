@@ -28,7 +28,7 @@ MODEL_PRICES: Dict[str, tuple] = {
     "claude-haiku-4-5": (1.00, 5.00),
 }
 # Prompt caching: cache reads cost a fraction of the input price (by model; 0.1 elsewhere), and cache
-# writes (5-minute lifetime) cost 1.25 times it. The GridScan agent caches its tool definitions.
+# writes (5-minute lifetime) cost 1.25 times it. MARS caches its tool definitions.
 CACHE_READ_FACTOR = {"claude-fable-5-2": 0.025, "claude-opus-5-5": 0.05, "claude-sonnet-5-5": 0.05}
 CACHE_WRITE_FACTOR = 1.25
 HAIKU_55_LONG_PROMPT = 100_000
@@ -44,10 +44,10 @@ TASK_LABELS = {
     "zendesk_reply": "Zendesk customer reply",
     "ticket_agent": "ZD agent ticket analysis",
     "discord_draft": "Discord draft reply",
-    "gridscan_lookup": "GridScan agent lookup",
+    "gridscan_lookup": "MARS lookup",
 }
 GRIDSCAN_TASKS = ("gridscan_lookup",)
-# API Integrations' own key (bot config): sent to the GridScan Agent with each lookup (spec 033).
+# API Integrations' own key (bot config): sent to MARS with each lookup (spec 033).
 GRIDSCAN_KEY_FIELD = "gridscan_api_key"
 GRIDSCAN_LABEL_FIELD = "gridscan_api_key_label"
 DISCORD_TASKS = ("discord_reply", "discord_draft")
@@ -60,7 +60,7 @@ DISCORD_KEY_FIELD = "discord_api_key"
 DISCORD_LABEL_FIELD = "discord_api_key_label"
 SOURCE_LABELS = {"server": "Server key", "workspace": "Workspace key", "discord": "Discord key",
                  "zendesk": "Zendesk key", "gridscan": "API Integrations key",
-                 "agent_own": "Drafts agent's own key (before Draft Mode)", "gridscan_own": "GridScan agent's own key"}
+                 "agent_own": "Drafts agent's own key (before Draft Mode)", "gridscan_own": "MARS's own key (before spec 065)"}
 # Rows logged before tasks were recorded: work it out from the platform and session id.
 _PLATFORM_TASKS = {"discord": "discord_reply", "web": "web_chat", "api": "api_chat"}
 _SESSION_TASKS = (("ticket-agent-", "ticket_agent"), ("zendesk-spam-", "zendesk_spam_check"),
@@ -104,14 +104,27 @@ def gridscan_key(bot_config: Optional[Dict[str, Any]]) -> str:
     return ((bot_config or {}).get(GRIDSCAN_KEY_FIELD) or "").strip()
 
 
+def lookup_key(bot_config: Optional[Dict[str, Any]]) -> tuple:
+    """(key, source) for a MARS lookup (spec 065): the API Integrations key, else the workspace key, else
+    the server key. MARS has no Anthropic key of its own, so ("", None) means the lookup can't be paid
+    for: MARS refuses it with a reason."""
+    k = gridscan_key(bot_config)
+    if k:
+        return k, "gridscan"
+    w = ((bot_config or {}).get("api_key") or "").strip()
+    if w:
+        return w, "workspace"
+    s = server_api_key()
+    return (s, "server") if s else ("", None)
+
+
 def gridscan_key_in_use(bot_config: Optional[Dict[str, Any]]) -> Dict[str, Any]:
-    """The key GridScan Agent lookups use: the API Integrations key, else the agent's own."""
+    """The key MARS lookups use now: the API Integrations key, else the workspace key, else the server key."""
     k = gridscan_key(bot_config)
     if k:
         return {"gridscan_key_set": True, "key": key_summary(
             "gridscan", k, (bot_config or {}).get(GRIDSCAN_LABEL_FIELD) or SOURCE_LABELS["gridscan"])}
-    return {"gridscan_key_set": False, "key": {"source": "gridscan_own", "key_id": None, "last4": None,
-                                               "label": SOURCE_LABELS["gridscan_own"], "set": True}}
+    return {"gridscan_key_set": False, "key": workspace_key(bot_config)}
 
 
 def zendesk_key(bot_config: Optional[Dict[str, Any]]) -> str:
@@ -149,7 +162,7 @@ def discord_keys_in_use(discord_config: Optional[Dict[str, Any]], bot_config: Op
 def estimate_cost(model: Optional[str], input_tokens: int, output_tokens: int,
                   cache_read: int = 0, cache_write: int = 0, largest_prompt: int = 0) -> Optional[float]:
     """Estimated cost in dollars. input_tokens includes any cache_read and cache_write tokens (as the
-    GridScan agent reports them); those are priced at the cache rates, the rest at the input price.
+    MARS reports them); those are priced at the cache rates, the rest at the input price.
     largest_prompt: for a row that sums several requests (a GridScan lookup's rounds), the biggest single
     request, which decides Haiku 5.5's price tier (it applies per request); else input_tokens is used."""
     prices = MODEL_PRICES.get(model or "")

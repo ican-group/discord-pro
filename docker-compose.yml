@@ -1,6 +1,6 @@
 # docker-compose.yml — Infrastructure (dev mode)
 #
-# Spins up MongoDB, ParadeDB and bridgebot-kb-api for local development.
+# Spins up MongoDB, ParadeDB, bridgebot-kb-api and MARS for local development.
 # The backend and frontend run directly on the host for hot reload.
 #
 # bridgebot-kb-api lives in a separate repo (github.com/ntfreem/bridgebot-db-api). By default it is built from a
@@ -10,9 +10,15 @@
 #   KB_API_DB_PASSWORD   password of bridgebot-kb-api's read-only database login (set your own)
 #   KB_API_SRC           build context for bridgebot-kb-api (default ../bridgebot-db-api/bridgebot-kb-api)
 #   KB_API_KEYS_JSON     optional operator keys for bridgebot-kb-api; workspace keys come from BridgeBot
+#   MARS_TOKEN           BridgeBot's key for MARS (32+ random characters); the same value goes in backend/.env
+#   MARS_SRC             build context for MARS (default ../mars/mars, a checkout of github.com/ntfreem/mars)
+#   GRIDSCAN_API_KEY     MARS's Gridscan key (without it the Gridscan API isn't loaded)
+#   BRIDGEBOT_KB_API_KEY_PUBLIC / _FULL   MARS's bridgebot-kb-api operator keys for public / full knowledge
+#   MARS_BRIDGEBOT_DATA_CLASSES   knowledge classes BridgeBot's bots may see (default public_web,org_faq)
+#   MARS_ALLOWED_PRIVATE_HOSTS    internal host names workspace APIs may reach (default none)
 #
 # Usage:
-#   docker compose up -d --build  # start everything (first run builds bridgebot-kb-api)
+#   docker compose up -d --build  # start everything (first run builds bridgebot-kb-api and MARS)
 #   docker compose down           # stop (data is preserved in volumes)
 #   docker compose down -v        # stop AND delete all data volumes
 
@@ -149,6 +155,60 @@ services:
       - no-new-privileges:true
     cap_drop: [ALL]
     stop_grace_period: 25s
+    deploy:
+      resources:
+        limits:
+          memory: 1g
+
+  # ---------------------------------------------------------------------------
+  # MARS (Multi API Router Service) — the bot's live lookups: it routes each
+  # question to the APIs it needs and answers from them (spec 065). Formerly
+  # "GridScan API Agent V2".
+  #
+  # Built from the separate repo: MARS_SRC is a local checkout (default:
+  # sibling folder ../mars, package in mars/) or a git URL, e.g.
+  #   MARS_SRC=https://github.com/ntfreem/mars.git#main:mars
+  #
+  # It has no Anthropic key of its own (MARS_REQUIRE_CALLER_KEY): BridgeBot
+  # sends one with every lookup. Its only caller is BridgeBot, by MARS_TOKEN
+  # (the callers file holds the token's SHA-256, written at start).
+  # Docs: http://localhost:8099/docs
+  # ---------------------------------------------------------------------------
+  mars:
+    build:
+      context: ${MARS_SRC:-../mars/mars}
+    image: mars:local
+    container_name: bridgebot-mars
+    restart: unless-stopped
+    networks:
+      - bridgebot-dev
+    depends_on:
+      bridgebot-kb-api:
+        condition: service_started
+    ports:
+      # Loopback only. Host 8099 → container 8099. backend/.env: MARS_URL=http://127.0.0.1:8099
+      - "127.0.0.1:8099:8099"
+    environment:
+      MARS_CONFIG: config/cardano.yaml
+      MARS_REQUIRE_CALLER_KEY: "true"
+      MARS_TOKEN: ${MARS_TOKEN:-}
+      MARS_BRIDGEBOT_DATA_CLASSES: ${MARS_BRIDGEBOT_DATA_CLASSES:-public_web,org_faq}
+      MARS_ALLOWED_PRIVATE_HOSTS: ${MARS_ALLOWED_PRIVATE_HOSTS:-}
+      AGENT_CALLERS_FILE: /tmp/callers.json
+      GRIDSCAN_API_KEY: ${GRIDSCAN_API_KEY:-}
+      BRIDGEBOT_KB_URL: http://bridgebot-kb-api:8080
+      BRIDGEBOT_KB_API_KEY_PUBLIC: ${BRIDGEBOT_KB_API_KEY_PUBLIC:-}
+      BRIDGEBOT_KB_API_KEY_FULL: ${BRIDGEBOT_KB_API_KEY_FULL:-}
+      HOME: /tmp
+    volumes:
+      - ./docker/mars-callers.py:/mars-callers.py:ro
+    command: ["sh", "-c", "python /mars-callers.py > /tmp/callers.json && exec uvicorn mars.server:app --host 0.0.0.0 --port 8099"]
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    cap_drop: [ALL]
     deploy:
       resources:
         limits:

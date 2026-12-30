@@ -17,7 +17,8 @@ const STATUS = { ok: ["OK", colors.brand.success], partial: ["Partly failed", co
   no_call: ["From memory", colors.text.secondary], no_result: ["Nothing found", colors.text.secondary],
   unavailable: ["Failed", colors.brand.error] };
 const KINDS = { blockchain: "Blockchain", knowledge: "Knowledge", combined: "Blockchain + knowledge", none: "No API data" };
-const API_NAMES = { gridscan: "Gridscan API", cardano_kb: "Cardano Knowledge Base" };
+// cardano_kb: the knowledge base's id before MARS renamed it bridgebot_kb (old log rows).
+const API_NAMES = { gridscan: "Gridscan API", bridgebot_kb: "Knowledge Base", cardano_kb: "Knowledge Base", midnight: "Midnight" };
 const TABS = [
   { id: "access", label: "Bot access", icon: ShieldCheck },
   { id: "lookups", label: "Recent lookups", icon: ListTree },
@@ -39,7 +40,7 @@ function RecentLookups({ instanceId, reloadKey }) {
   return (
     <div style={{ ...T.card, marginBottom: "20px" }} data-testid="recent-lookups">
       <p style={T.sectionTitle}>Recent Lookups</p>
-      <p style={T.sectionSub}>The bot's latest requests to Gridscan API Agent V2: blockchain lookups, knowledge searches and
+      <p style={T.sectionSub}>The bot's latest requests to MARS: blockchain lookups, knowledge searches and
         combined questions, with the APIs used, the outcome and the time taken. Questions, answers, arguments and knowledge
         text are not stored.</p>
       {!rows ? <p style={T.sectionSub}>Loading…</p> : !rows.length ? <p style={T.sectionSub}>No lookups yet.</p> : (
@@ -94,7 +95,7 @@ function LookupUsage({ instanceId, reloadKey }) {
           <option value={1}>Last 24 hours</option><option value={7}>Last 7 days</option><option value={30}>Last 30 days</option>
         </select>
       </div>
-      <p style={T.sectionSub}>Requests to Gridscan API Agent V2 by type and outcome, and calls by API.</p>
+      <p style={T.sectionSub}>Requests to MARS by type and outcome, and calls by API.</p>
       {!u ? <p style={T.sectionSub}>Loading…</p> : u.error ? <p style={T.sectionSub}>Couldn’t load usage.</p> : !u.total ? <p style={T.sectionSub}>No lookups in this period.</p> : (
         <>
           <table style={{ borderCollapse: "collapse", width: "100%" }}>
@@ -134,18 +135,18 @@ function AuthenticationOverview({ agent }) {
   return (
     <div style={{ ...T.card, marginBottom: "20px" }} data-testid="auth-overview">
       <p style={T.sectionTitle}>Authentication</p>
-      <p style={T.sectionSub}>Three separate credentials are involved. Secret values are never shown here.</p>
-      {row("BridgeBot → Gridscan API Agent V2", !agent?.token_configured ? "No access key set (GRIDSCAN_AGENT_TOKEN in BridgeBot's backend .env)."
-        : c.authenticated ? `Access key set (GRIDSCAN_AGENT_TOKEN). The agent accepts it as ${c.caller_id || "BridgeBot"}${c.knowledge_tier ? `, with ${c.knowledge_tier} knowledge only (${(c.knowledge_classes || []).join(", ")})` : ""}, for this workspace.`
-        : `Access key set (GRIDSCAN_AGENT_TOKEN), but the agent didn't accept it${c.error ? `: ${c.error}` : ""}.`)}
-      {row("Gridscan API Agent V2 → Gridscan API", `Managed by the agent (its own key, not stored in BridgeBot). ${upText("gridscan", "Gridscan API")}`)}
-      {row("Gridscan API Agent V2 → Cardano Knowledge Base API", `Managed by the agent (its own service keys, not stored in BridgeBot); the agent limits what BridgeBot's requests can see. ${upText("cardano_kb", "Knowledge Base")}`)}
-      {row("Model key for the agent's answers", "Set below. When set, it is sent with each lookup and used for that request only; otherwise the agent uses its own.")}
+      <p style={T.sectionSub}>Four separate credentials are involved. Secret values are never shown here.</p>
+      {row("BridgeBot → MARS", !agent?.token_configured ? "No access key set (MARS_TOKEN in BridgeBot's backend .env)."
+        : c.authenticated ? `Access key set (MARS_TOKEN). MARS accepts it as ${c.caller_id || "BridgeBot"}${c.knowledge_tier ? `, with ${c.knowledge_tier} knowledge only (${(c.knowledge_classes || []).join(", ")})` : ""}, for this workspace.`
+        : `Access key set (MARS_TOKEN), but MARS didn't accept it${c.error ? `: ${c.error}` : ""}.`)}
+      {row("MARS → Gridscan API", `Managed on the server (MARS's key, not stored in BridgeBot). ${upText("gridscan", "Gridscan API")}`)}
+      {row("MARS → Knowledge Base API", `Managed on the server (MARS's service keys, not stored in BridgeBot); MARS limits what BridgeBot's requests can see. ${upText(up.bridgebot_kb ? "bridgebot_kb" : "cardano_kb", "Knowledge Base")}`)}
+      {row("Anthropic key for MARS's answers", "MARS has no key of its own. Each lookup sends the API Integrations key (set below), else this workspace's key (Bot Settings), else the server key, and it is used for that request only.")}
     </div>
   );
 }
 
-// API Integrations: the bot's Cardano blockchain and knowledge requests, through Gridscan API Agent V2.
+// API Integrations: the bot's Cardano blockchain and knowledge requests, through MARS.
 // Bot access saves as soon as it's switched, so this page has no Save button.
 export default function ApiIntegrations() {
   const { user, selectedInstance } = useAuth();
@@ -173,7 +174,7 @@ export default function ApiIntegrations() {
     setBusy(true);
     try {
       const { data } = await api.put("/api-integrations/settings", { bot_access: !state.bot_access });
-      toast.success(data.bot_access ? "Live lookups turned on: the bot uses the GridScan agent" : "Live lookups turned off");
+      toast.success(data.bot_access ? "Live lookups turned on: the bot uses MARS" : "Live lookups turned off");
       await load();
       setVersion((v) => v + 1);
     } catch (e) { toast.error(detail(e, "Couldn’t change bot access")); }
@@ -195,10 +196,10 @@ export default function ApiIntegrations() {
     <div style={{ ...T.page, padding: "32px 40px" }}>
      <div style={PAGE_COLUMN}>
       <PageHeader icon={<Plug size={40} color={colors.brand.lighter} />} title="API Integrations"
-        subtitle="Cardano blockchain data and knowledge for the bot, through Gridscan API Agent V2." />
+        subtitle="Cardano blockchain data and knowledge for the bot, through MARS." />
 
       <SummaryBar testId="api-summary">
-        <SummaryItem icon={<Radar size={24} color={colors.brand.lighter} />} label="GridScan agent" value={agentPill} />
+        <SummaryItem icon={<Radar size={24} color={colors.brand.lighter} />} label="MARS" value={agentPill} />
         <SummaryDivider />
         <div style={{ flex: 1, minWidth: 0 }}>
           <SummaryItem icon={<Bot size={24} color={colors.text.primary} />} label={`Bot access for ${selectedInstance?.name || "this workspace"}`} value={accessPill || "…"} />
@@ -214,8 +215,8 @@ export default function ApiIntegrations() {
             <div style={{ ...S.card, padding: "6px 28px" }}>
               <Row first icon={ShieldCheck} title="Bot access" testId="bot-access-card"
                 desc={agent?.retrieval_backend === "v2"
-                  ? "Gridscan API Agent V2 is the bot's central Cardano blockchain and knowledge service. Discord, web chat and the External API always get their knowledge-base evidence through it; when this is on, they can also ask it for live blockchain data and combined questions."
-                  : "When on, Discord, web chat and the External API can ask the GridScan agent for live data."}>
+                  ? "MARS is the bot's central Cardano blockchain and knowledge service. Discord, web chat and the External API always get their knowledge-base evidence through it; when this is on, they can also ask it for live blockchain data and combined questions."
+                  : "When on, Discord, web chat and the External API can ask MARS for live data."}>
                 <div style={{ display: "flex", flexDirection: "column", alignItems: "flex-end", gap: "10px" }}>
                   <Toggle on={state.bot_access} label="Bot access" testId="bot-access-toggle"
                     onChange={() => { if (!busy && (state.bot_access || state.agent_available)) toggleAccess(); }} />
@@ -242,7 +243,7 @@ export default function ApiIntegrations() {
                 {state.direct_removed > 0 && (
                   <p style={noteStyle} data-testid="direct-removed-note">
                     This workspace had {state.direct_removed} direct API integration{state.direct_removed === 1 ? "" : "s"} (imported
-                    endpoints and saved lookups). They're no longer used and can't be edited; the bot uses only the GridScan agent.
+                    endpoints and saved lookups). They're no longer used and can't be edited; the bot uses only MARS.
                   </p>
                 )}
               </Row>

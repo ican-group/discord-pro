@@ -23,7 +23,7 @@ const when = (ts) => (ts ? new Date(ts).toLocaleString() : null);
 const uptime = (s) => (s == null ? "" : s >= 86400 ? `${Math.floor(s / 86400)} d` : s >= 3600 ? `${Math.floor(s / 3600)} h` : `${Math.floor(s / 60)} min`);
 const apiState = (a) => (!a ? "off" : a.circuit_breaker === "open" || a.healthy === false ? "bad" : "ok");
 
-// How the bot's live lookups are wired to the GridScan Agent, and whether it's up and working.
+// How the bot's live lookups are wired to MARS, and whether it's up and working.
 export default function GridScanAgentStatus({ instanceId, agentId, reloadKey = 0 }) {
   const [s, setS] = useState(null);
   const [error, setError] = useState("");
@@ -34,7 +34,7 @@ export default function GridScanAgentStatus({ instanceId, agentId, reloadKey = 0
   useEffect(() => {
     setError("");
     api.get("/api-integrations/agent/status").then(({ data }) => setS(data))
-      .catch(() => setError("Couldn’t check the GridScan agent."));
+      .catch(() => setError("Couldn’t check MARS."));
   }, [instanceId, reload, reloadKey]);
 
   async function fullCheck() {
@@ -54,7 +54,7 @@ export default function GridScanAgentStatus({ instanceId, agentId, reloadKey = 0
     <div style={{ ...T.card, marginBottom: "20px" }} data-testid="gridscan-agent-status">
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: "12px" }}>
         <div>
-          <p style={T.sectionTitle}>{svc.version ? "Gridscan API Agent V2" : "GridScan Agent"}</p>
+          <p style={T.sectionTitle}>MARS</p>
           <p style={T.sectionSub}>
             {svc.version ? "The bot's Cardano blockchain and knowledge service: it chooses the Gridscan API calls and Knowledge Base searches for each question."
               : "Answers the bot's live Cardano questions by choosing and chaining the GridScan API's endpoints."}{" "}
@@ -69,8 +69,8 @@ export default function GridScanAgentStatus({ instanceId, agentId, reloadKey = 0
       {error && <p role="alert">{error}</p>}
       {s && <>
         <Line state={s.configured ? "ok" : "bad"} label={s.configured ? `Agent URL: ${s.url}` : "No agent URL set"}
-          detail={s.configured ? `Set by GRIDSCAN_AGENT_URL in BridgeBot's backend .env. Access token ${s.token_configured ? "set" : "not set"} (GRIDSCAN_AGENT_TOKEN).`
-            : "Set GRIDSCAN_AGENT_URL (and GRIDSCAN_AGENT_TOKEN) in BridgeBot's backend .env, then restart BridgeBot."} />
+          detail={s.configured ? `Set by MARS_URL in BridgeBot's backend .env. Access token ${s.token_configured ? "set" : "not set"} (MARS_TOKEN).`
+            : "Set MARS_URL (and MARS_TOKEN) in BridgeBot's backend .env, then restart BridgeBot."} />
         {s.configured && <Line state={h.ok ? "ok" : "bad"} label={h.ok ? (svc.version ? `Agent up and healthy · version ${svc.version}${svc.revision ? ` (${svc.revision})` : ""}` : "Agent up and healthy") : "Agent not healthy"}
           detail={h.ok ? [h.duration_ms != null ? `answered in ${h.duration_ms} ms` : null, svc.uptime_seconds != null ? `running for ${uptime(svc.uptime_seconds)}` : null,
             !svc.version ? (h.tools_loaded ? `${h.tools_loaded} GridScan API endpoints loaded` : "It loads the API endpoints on its first question") : null].filter(Boolean).join(" · ")
