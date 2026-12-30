@@ -26,8 +26,12 @@ def fixed_workspace_api_set(monkeypatch):
     async def names(instance_id):
         return {}
 
+    async def has_apis(instance_id, config):
+        return True
+
     async def note(instance_id, check):
         return server.agentconn.capability_note(check.get("tools_loaded"), check.get("kb_tools"))
     monkeypatch.setattr(server, "_mars_version", version)
     monkeypatch.setattr(server, "_mars_api_names", names)
     monkeypatch.setattr(server, "_mars_capability_note", note)
+    monkeypatch.setattr(server, "_mars_has_apis", has_apis)

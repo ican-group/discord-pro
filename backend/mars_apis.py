@@ -31,7 +31,7 @@ from cryptography.fernet import Fernet, InvalidToken
 KB = "bridgebot_kb"
 GRIDSCAN = "gridscan"
 MIDNIGHT = "midnight"
-NEW_WORKSPACE = [KB]                              # a new workspace starts with its own knowledge base
+NEW_WORKSPACE: List[str] = []                     # a new workspace starts with nothing: an admin adds its APIs
 BEFORE_SPEC_065 = [GRIDSCAN, KB, MIDNIGHT]        # what workspaces with lookups on used until now
 MAX_APIS = 10
 MAX_OPERATIONS = 100

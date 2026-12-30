@@ -16,7 +16,7 @@ for k, v in {"MONGO_URL": "mongodb://127.0.0.1:9/none", "DB_NAME": "none", "JWT_
 import mars_apis  # noqa: E402
 import server  # noqa: E402
 
-REAL = {n: getattr(server, n) for n in ("_mars_version", "_mars_api_names", "_mars_capability_note")}
+REAL = {n: getattr(server, n) for n in ("_mars_version", "_mars_api_names", "_mars_capability_note", "_mars_has_apis")}
 WS, WS2 = "ws-a", "ws-b"
 SECRET = "sk-weather-secret-WTH1"
 ADMIN = {"email": "admin@example.com", "role": "superadmin", "id": "u1"}
@@ -28,6 +28,8 @@ DNS = {"api.weather.test": ["93.184.216.34"], "docs.weather.test": ["93.184.216.
 
 def _match(doc, flt):
     for k, v in flt.items():
+        if k == "enabled" and v is True and doc.get("enabled", True):
+            continue
         if isinstance(v, dict) and "$exists" in v:
             if (k in doc) != v["$exists"]:
                 return False
@@ -329,11 +331,33 @@ def test_the_capability_note_lists_the_workspace_set(env):
     assert "Gridscan API endpoints" in run(server._mars_capability_note(WS2, {}))
 
 
+def test_a_workspace_with_no_apis_makes_no_lookup(env, monkeypatch):
+    db, mars = env
+
+    class Integrations:
+        async def find_one(self, *a, **k):
+            return {"id": "d", "kind": server.agentconn.KIND, "bot_enabled": True}
+    db.api_integrations = Integrations()
+    reached = []
+
+    async def lookup(*a, **k):
+        reached.append(1)
+        return {"context": "data", "reply": None, "hint": ""}
+    monkeypatch.setattr(server, "_agent_lookup_context", lookup)
+    config = {"instance_id": WS2, "api_lookups_enabled": True, "mars_apis": []}
+    assert run(server._api_lookup_context(WS2, "rain?", config, "web"))["context"] == "" and reached == []
+    create(WS2, enabled=False)                       # a disabled API doesn't count
+    assert run(server._api_lookup_context(WS2, "rain?", config, "web"))["context"] == "" and reached == []
+    run(server.update_mars_api("weather", body(key=None), instance_id=WS2))
+    assert run(server._api_lookup_context(WS2, "rain?", config, "web"))["context"] == "data"
+    assert run(server._api_lookup_context(WS, "rain?", {"api_lookups_enabled": True, "mars_apis": ["bridgebot_kb"]}, "web"))["context"] == "data"
+
+
 # --- helpers ---------------------------------------------------------------------------------------------------
 
 def test_new_and_old_workspace_defaults():
-    assert mars_apis.ready_made({}) == ["bridgebot_kb"]
-    assert mars_apis.ready_made({"mars_apis": []}) == []
+    assert mars_apis.NEW_WORKSPACE == [] and mars_apis.ready_made({}) == []        # a new workspace starts with nothing
+    assert mars_apis.ready_made({"mars_apis": ["bridgebot_kb"]}) == ["bridgebot_kb"]
     assert mars_apis.suggest_id("My Weather API!") == "my_weather_api" and mars_apis.suggest_id("123") == "api"
 
 

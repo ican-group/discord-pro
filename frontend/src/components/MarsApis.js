@@ -32,7 +32,10 @@ function marsState(a) {
 function ReadyMade({ items, canEdit, onChange }) {
   const [keys, setKeys] = useState({});
   const [busy, setBusy] = useState(false);
+  const [adding, setAdding] = useState(false);
   const inUse = items.filter((r) => r.in_use).map((r) => r.id);
+  const available = items.filter((r) => !r.in_use);
+  const status = (r) => (r.loaded ? `Loaded on the server · ${r.tools} tools` : `Not available on this server${r.reason ? `: ${r.reason}` : ""}`);
 
   async function save(ids, keyChanges = {}) {
     setBusy(true);
@@ -47,9 +50,38 @@ function ReadyMade({ items, canEdit, onChange }) {
 
   return (
     <div style={{ ...T.card, marginBottom: "20px" }} data-testid="mars-ready-made">
-      <p style={T.sectionTitle}>Ready-made APIs</p>
-      <p style={T.sectionSub}>APIs MARS offers on this server. This workspace's bot uses only the ones switched on here.</p>
-      {items.map((r) => (
+      <div style={{ display: "flex", alignItems: "center" }}>
+        <div style={{ flex: 1 }}>
+          <p style={T.sectionTitle}>Ready-made APIs</p>
+          <p style={T.sectionSub}>APIs MARS offers on this server that this workspace uses. A new workspace starts with none.</p>
+        </div>
+        {canEdit && available.length > 0 && !adding && (
+          <button type="button" onClick={() => setAdding(true)} style={T.btnPrimary} data-testid="add-ready-made-btn">
+            <Plus size={13} /> Add a ready-made API</button>
+        )}
+      </div>
+      {adding && (
+        <div style={{ border: `1px solid ${colors.brand.primary}55`, borderRadius: "10px", padding: "8px 14px", margin: "10px 0" }}
+          data-testid="ready-made-available">
+          <div style={{ display: "flex", alignItems: "center" }}>
+            <p style={{ ...T.hint, flex: 1, margin: "6px 0" }}>Choose one to add to this workspace:</p>
+            <button type="button" onClick={() => setAdding(false)} style={T.btnGhost} aria-label="Close"><X size={14} /></button>
+          </div>
+          {available.map((r) => (
+            <div key={r.id} style={{ display: "flex", alignItems: "center", gap: "12px", padding: "10px 0", borderTop: `1px solid ${colors.border.subtle}` }}>
+              <div style={{ flex: 1, minWidth: 0 }}>
+                <p style={{ fontFamily: fonts.heading, fontSize: "15px", fontWeight: 600, color: colors.text.primary, margin: 0 }}>{r.name}</p>
+                {r.description && <p style={{ ...T.hint, margin: "2px 0 0" }}>{r.description}</p>}
+                <p style={{ ...T.hint, margin: "2px 0 0" }}>{status(r)}</p>
+              </div>
+              <button type="button" disabled={busy} onClick={async () => { await save([...inUse, r.id]); setAdding(false); }}
+                style={T.btnSecondary} data-testid={`ready-made-add-${r.id}`}><Plus size={13} /> Add</button>
+            </div>
+          ))}
+        </div>
+      )}
+      {inUse.length === 0 && !adding && <p style={{ ...T.hint, marginTop: "8px" }} data-testid="ready-made-none">None in use.</p>}
+      {items.filter((r) => r.in_use).map((r) => (
         <div key={r.id} style={{ padding: "12px 0", borderTop: `1px solid ${colors.border.subtle}` }} data-testid={`ready-made-${r.id}`}>
           <div style={{ display: "flex", alignItems: "center", gap: "12px" }}>
             <div style={{ flex: 1, minWidth: 0 }}>
@@ -57,12 +89,14 @@ function ReadyMade({ items, canEdit, onChange }) {
                 {r.name} <span style={{ fontFamily: fonts.mono, fontSize: "11px", color: colors.text.muted }}>{r.id}</span>
               </p>
               {r.description && <p style={{ ...T.hint, margin: "2px 0 0" }}>{r.description}</p>}
-              <p style={{ ...T.hint, margin: "2px 0 0" }}>
-                {r.loaded ? `Loaded on the server · ${r.tools} tools` : `Not available on this server${r.reason ? `: ${r.reason}` : ""}`}
-              </p>
+              <p style={{ ...T.hint, margin: "2px 0 0" }}>{status(r)}</p>
             </div>
-            <Toggle on={r.in_use} label={`Use ${r.name}`} testId={`ready-made-toggle-${r.id}`}
-              onChange={(on) => { if (canEdit && !busy) save(on ? [...inUse, r.id] : inUse.filter((x) => x !== r.id)); }} />
+            {r.loaded ? <Pill tone="ok">In use</Pill> : <Pill tone="warn">Not available</Pill>}
+            {canEdit && (
+              <button type="button" disabled={busy} style={T.btnSecondary} data-testid={`ready-made-remove-${r.id}`}
+                onClick={() => { if (window.confirm(`Remove ${r.name} from this workspace? The bot stops using it straight away.`)) save(inUse.filter((x) => x !== r.id)); }}>
+                <Trash2 size={13} /> Remove</button>
+            )}
           </div>
           {r.takes_key && r.in_use && (
             <div style={{ display: "flex", gap: "8px", alignItems: "center", marginTop: "8px" }}>
@@ -275,6 +309,11 @@ export default function MarsApis({ instanceId }) {
     <div data-testid="mars-apis">
       {!data.mars_available && <p style={{ ...noteStyle, marginBottom: "16px" }}>MARS isn't reachable right now, so loading results aren't shown.</p>}
       {!canEdit && <p style={{ ...noteStyle, marginBottom: "16px" }}>Only an administrator can change this workspace's APIs.</p>}
+      {!data.ready_made.some((r) => r.in_use) && !data.apis.some((a) => a.enabled) && (
+        <p style={{ ...noteStyle, marginBottom: "16px" }} data-testid="mars-no-apis">
+          This workspace has no APIs yet, so its bot makes no lookups. {canEdit ? "Add a ready-made API or one of your own below." : ""}
+        </p>
+      )}
       <ReadyMade items={data.ready_made} canEdit={canEdit} onChange={load} />
 
       <div style={{ ...T.card, marginBottom: "20px" }} data-testid="mars-own-apis">

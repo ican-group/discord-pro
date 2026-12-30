@@ -3177,6 +3177,13 @@ async def _mars_changed(instance_id: str) -> dict:
     return await _mars_push(instance_id)
 
 
+async def _mars_has_apis(instance_id: str, config: dict) -> bool:
+    """Whether the workspace's set has anything to look up in: a ready-made API or an enabled API of its own."""
+    if mars_apis.ready_made(config):
+        return True
+    return bool(await db.workspace_apis.find_one({"instance_id": instance_id, "enabled": True}, {"_id": 1}))
+
+
 async def _mars_api_names(instance_id: str) -> dict:
     """The workspace's own APIs by id → name, for naming sources in the bot's prompt."""
     docs = await db.workspace_apis.find({"instance_id": instance_id}, {"_id": 0, "api_id": 1, "name": 1}).to_list(50)
@@ -3616,6 +3623,8 @@ async def _api_lookup_context(instance_id: str, text: str, bot_config: dict, sou
             {"instance_id": instance_id, "kind": agentconn.KIND, "bot_enabled": True}, {"_id": 0})
         if not agent:
             return out
+        if not await _mars_has_apis(instance_id, bot_config):
+            return out          # spec 065: no APIs in this workspace's set, so nothing to look up
         return await _agent_lookup_context(instance_id, text, source, conversation, agent, typing, config=bot_config)
     except Exception as e:
         logger.warning(f"[API_LOOKUP] instance={instance_id[:12]} failed: {type(e).__name__}")
