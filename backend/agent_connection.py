@@ -184,7 +184,7 @@ async def health(base: Optional[str] = None) -> Dict[str, Any]:
 
 async def chat(message: str, session: str, base: Optional[str] = None, timeout: float = CHAT_TIMEOUT,
                api_key: Optional[str] = None, workspace: Optional[str] = None,
-               model: Optional[str] = None) -> Dict[str, Any]:
+               model: Optional[str] = None, workspace_apis_version: Optional[str] = None) -> Dict[str, Any]:
     """POST /api/chat. Returns the agent's JSON plus ``ok``, ``http_status``, ``duration_ms`` and
     ``error`` (a short reason when not ok). ``api_key``: the workspace's API Integrations key (spec
     033), else the workspace key, else the server key (key_usage.lookup_key): MARS has none of its own."""
@@ -194,16 +194,19 @@ async def chat(message: str, session: str, base: Optional[str] = None, timeout: 
     try:
         async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as client:
             body = {"message": message, "session_id": session, **({"api_key": api_key} if api_key else {}),
-                    **({"model": model} if model else {})}  # spec 057: else the agent's own model
+                    **({"model": model} if model else {}),  # spec 057: else the agent's own model
+                    # spec 065: the workspace's set of APIs; MARS answers 409 when it doesn't hold this version
+                    **({"workspace_apis_version": workspace_apis_version} if workspace_apis_version else {})}
             r = await client.post(f"{base}/api/chat", json=body, headers=_headers(workspace))
         out["http_status"] = r.status_code
         if r.status_code != 200:
             detail = ""
             try:
-                detail = str(r.json().get("detail") or "")[:200]
+                detail = _detail(r.json())
             except ValueError:
                 pass
             out["error"] = f"HTTP {r.status_code}" + (f": {detail}" if detail else "")
+            out["outdated"] = r.status_code == 409 and detail == "workspace_apis_outdated"
         else:
             data = r.json()
             out.update(reply=data.get("reply") or "", tool_calls=data.get("tool_calls") or [],
@@ -223,6 +226,15 @@ async def chat(message: str, session: str, base: Optional[str] = None, timeout: 
     return out
 
 
+def _detail(data: Any) -> str:
+    """MARS's error detail: a text, or {api, field, message} for a refused workspace set."""
+    d = data.get("detail") if isinstance(data, dict) else None
+    if isinstance(d, dict):
+        where = " ".join(str(x) for x in (d.get("api"), d.get("field")) if x)
+        return (f"{where}: " if where else "") + str(d.get("message") or "")[:200]
+    return str(d or "")[:200]
+
+
 async def _get_json(path: str, workspace: Optional[str], timeout: float, method: str = "GET",
                     body: Optional[dict] = None, base: Optional[str] = None) -> Dict[str, Any]:
     """One JSON call to the agent: ``{ok, http_status, data, error, duration_ms}``."""
@@ -240,8 +252,11 @@ async def _get_json(path: str, workspace: Optional[str], timeout: float, method:
         if r.status_code == 200 and isinstance(data, dict):
             out.update(ok=True, data=data)
         else:
-            detail = str((data or {}).get("detail") or "")[:200] if isinstance(data, dict) else ""
+            detail = _detail(data)
             out["error"] = f"HTTP {r.status_code}" + (f": {detail}" if detail else "")
+            if isinstance(data, dict) and isinstance(data.get("detail"), dict):
+                out["field"] = data["detail"].get("field")
+                out["api"] = data["detail"].get("api")
     except httpx.TimeoutException:
         out["error"] = "timed out"
     except httpx.HTTPError as exc:
@@ -250,6 +265,30 @@ async def _get_json(path: str, workspace: Optional[str], timeout: float, method:
         out["error"] = "the answer wasn't JSON"
     out["duration_ms"] = int((time.monotonic() - t0) * 1000)
     return out
+
+
+SET_TIMEOUT = 60.0      # loading a set fetches each API's description and checks it
+
+
+async def put_workspace_apis(workspace: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Send a workspace's whole set of APIs to MARS (PUT /api/workspaces/{ws}/apis). ``data``:
+    {version, loaded: {id: tools}, unavailable: {id: reason}}. The payload holds keys: never log it."""
+    return await _get_json(f"/api/workspaces/{workspace}/apis", workspace, SET_TIMEOUT, "PUT", payload)
+
+
+async def get_workspace_apis(workspace: str) -> Dict[str, Any]:
+    """The set MARS holds for a workspace: {version, ready_made, apis: {id: {name, tools, healthy, reason, ...}}}."""
+    return await _get_json(f"/api/workspaces/{workspace}/apis", workspace, HEALTH_TIMEOUT)
+
+
+async def delete_workspace_apis(workspace: str) -> Dict[str, Any]:
+    """MARS forgets a workspace's set (the workspace was deleted)."""
+    return await _get_json(f"/api/workspaces/{workspace}/apis", workspace, HEALTH_TIMEOUT, "DELETE")
+
+
+async def openapi_preview(base_url: str, openapi: Dict[str, Any]) -> Dict[str, Any]:
+    """The operations in an OpenAPI description, read by MARS with its safety rules (nothing is stored)."""
+    return await _get_json("/api/openapi/preview", None, SET_TIMEOUT, "POST", {"base_url": base_url, "openapi": openapi})
 
 
 EVIDENCE_TIMEOUT = 30.0
@@ -306,10 +345,13 @@ async def whoami(workspace: Optional[str] = None) -> Dict[str, Any]:
 
 def lookup_kind(apis: List[str]) -> str:
     """blockchain, knowledge, combined or none, from the APIs an answer's evidence came from."""
-    s = {kb_id(a) for a in apis or []}
-    if {"gridscan", KB} <= s:
+    s = {kb_id(a) for a in apis or [] if a and a != "unknown"}
+    if len(s) > 1:
         return "combined"
-    return "blockchain" if "gridscan" in s else "knowledge" if KB in s else "none"
+    if not s:
+        return "none"
+    a = next(iter(s))
+    return "blockchain" if a == "gridscan" else "knowledge" if a == KB else "api"
 
 
 # ─────────────────────────────── results ───────────────────────────────
@@ -317,8 +359,9 @@ def lookup_kind(apis: List[str]) -> str:
 def call_summary(tool_calls: List[Mapping[str, Any]]) -> List[Dict[str, Any]]:
     """The agent's API calls without their arguments or full paths (no addresses or hashes): for
     the activity log and the prompt."""
-    return [{"tool": str(c.get("tool") or "?")[:120], "status": c.get("status_code"),
-             "ok": bool(c.get("success")), "ms": c.get("duration_ms")} for c in tool_calls or []]
+    return [{"tool": str(c.get("tool") or "?")[:120], "api": _api_of(c.get("tool"), c.get("api_id")),
+             "status": c.get("status_code"), "ok": bool(c.get("success")), "ms": c.get("duration_ms")}
+            for c in tool_calls or []]
 
 
 _FULL_ID = re.compile(r"(?:addr1|stake1|pool1|drep(?:_script)?1)[a-z0-9]{50,110}|[0-9a-f]{64}")
@@ -436,6 +479,17 @@ def no_payload_reply(result: Mapping[str, Any]) -> str:
     return msg
 
 
+def workspace_capability_note(apis: List[Mapping[str, Any]]) -> str:
+    """What the bot may look up, from the workspace's set of APIs (spec 065): [{id, name, description}]."""
+    if not apis:
+        return ("Lookups go through MARS, but this workspace has no APIs set up for it, so there is nothing to "
+                "look up live.")
+    lines = [f"- {a.get('name') or a['id']}: {(a.get('description') or '').strip()[:300]}" for a in apis]
+    return ("Lookups go through MARS, which can use these APIs for this workspace:\n" + "\n".join(lines) +
+            "\nIt remembers what it looked up earlier in this conversation. Users can also ask for the raw JSON "
+            "of a lookup.")
+
+
 def capability_note(tools_loaded: Optional[int], kb_tools: Optional[int] = None) -> str:
     n = f"all {tools_loaded}" if tools_loaded else "all of its"
     kb = ("" if not kb_tools else
@@ -454,9 +508,17 @@ _SOURCES = {"gridscan": "Gridscan API, Cardano mainnet",
             KB: "Knowledge Base: documentation, not live chain data"}
 
 
-def _api_of(tool: str) -> str:
+def _api_of(tool: str, api_id: Optional[str] = None) -> str:
+    """The API a call went to: MARS names it (api_id); older agents only by the tool's prefix."""
+    if api_id and api_id != "unknown":
+        return kb_id(str(api_id))
     t = str(tool)
     return KB if any(t.startswith(f"{a}_") for a in KB_IDS) else "gridscan"
+
+
+def _source_label(api: str, names: Optional[Mapping[str, str]] = None) -> str:
+    """How a source is named in the prompt: the known APIs' fixed wording, else the API's name."""
+    return _SOURCES.get(api) or (names or {}).get(api) or api
 
 
 def sources(result: Mapping[str, Any]) -> Dict[str, List[str]]:
@@ -465,32 +527,38 @@ def sources(result: Mapping[str, Any]) -> Dict[str, List[str]]:
     (an answer from earlier lookups) the agent's ``apis_used`` says which APIs it drew on; an agent that
     doesn't report it only has the Gridscan API."""
     calls = result.get("tool_calls") or []
-    if not calls and isinstance(result.get("apis_used"), list) and not any(
-            kb_id(a) in _SOURCES for a in result["apis_used"]) and result.get("ok"):
-        return {"used": [], "unavailable": []}        # a V2 agent answering from earlier lookups
+    apis_used = [kb_id(a) for a in result.get("apis_used") or [] if a and a != "unknown"] \
+        if isinstance(result.get("apis_used"), list) else None
+    if not calls and apis_used == [] and result.get("ok"):
+        return {"used": [], "unavailable": []}        # MARS answering from earlier lookups
     if calls:
-        ok = {_api_of(c.get("tool")) for c in calls if c.get("success")}
-        tried = {_api_of(c.get("tool")) for c in calls}
+        ok = {_api_of(c.get("tool"), c.get("api_id")) for c in calls if c.get("success")}
+        tried = {_api_of(c.get("tool"), c.get("api_id")) for c in calls}
         used, unavailable = ok, tried - ok
     else:
-        used, unavailable = {kb_id(a) for a in (result.get("apis_used") or []) if kb_id(a) in _SOURCES}, set()
+        used, unavailable = set(apis_used or []), set()
     if not used and not unavailable:
-        used = {"gridscan"}
-    return {"used": [a for a in _SOURCES if a in used], "unavailable": [a for a in _SOURCES if a in unavailable]}
+        used = {"gridscan"}                           # a V1 agent: Gridscan only
+
+    def ordered(s):                                   # the known APIs first, then the others by id
+        return [a for a in _SOURCES if a in s] + sorted(a for a in s if a not in _SOURCES)
+    return {"used": ordered(used), "unavailable": ordered(unavailable)}
 
 
-def _names(apis: List[str]) -> str:
-    return " and ".join({"gridscan": "Gridscan API", KB: "Knowledge Base"}[a] for a in apis)
+def _names(apis: List[str], names: Optional[Mapping[str, str]] = None) -> str:
+    fixed = {"gridscan": "Gridscan API", KB: "Knowledge Base"}
+    return " and ".join(fixed.get(a) or (names or {}).get(a) or a for a in apis)
 
 
 def source_line(result: Mapping[str, Any]) -> str:
     src = sources(result)
+    names = result.get("api_names") or {}
     if not src["used"] and KB in src["unavailable"]:
-        return "Source: MARS (no data retrieved: " + _names(src["unavailable"]) + " unavailable)"
+        return "Source: MARS (no data retrieved: " + _names(src["unavailable"], names) + " unavailable)"
     used = src["used"] or src["unavailable"]
     if not used:
         return "Source: MARS (earlier lookups in this conversation)"
-    return "Source: MARS (" + "; ".join(_SOURCES[a] for a in used) + ")"
+    return "Source: MARS (" + "; ".join(_source_label(a, names) for a in used) + ")"
 
 
 def _call_outcome(c: Mapping[str, Any]) -> str:
@@ -531,7 +599,7 @@ def lookup_block(result: Mapping[str, Any], *, at: str, reply_format: str) -> st
                      "with the official current source.")
     down = sources(result)["unavailable"]
     if down and (ok or KB in down):
-        lines.append(f"Unavailable: {_names(down)} (every call to it failed). The parts of the answer that needed it "
+        lines.append(f"Unavailable: {_names(down, result.get('api_names'))} (every call to it failed). The parts of the answer that needed it "
                      "were not looked up: say so. Anything the agent gives there as general background is not "
                      "retrieved evidence; don't cite documents or sources for it and don't present it as checked.")
     if ids:
