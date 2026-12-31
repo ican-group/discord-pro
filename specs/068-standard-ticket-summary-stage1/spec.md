@@ -1,12 +1,14 @@
 # Spec 068: standard ticket summary, stage 1: ticket retrieval and normalisation
 
-Status: approved 31 Dec 2026 with amendments (see Decisions).
+Status: **stage 1 closed on PVE 1, 31 Dec 2026.** Approved with amendments (see Decisions); the description
+comparison limitations stay open as follow-up items (see Outstanding follow-ups).
 - **Step 1:** done. `1b2e681` merged unchanged as ticket agent PR #31.
-- **Step 2:** provisionally approved. It is ticket agent PR #32, `feature/068-stage1-normalisation`, and includes
+- **Step 2:** done. Ticket agent PR #32 (`feature/068-stage1-normalisation`, merged as `6aeaa63`), including
   R9–R13.
-- **Step 3:** implemented, in review as BridgeBot `feature/068-ticket-payload`. It covers retrieval and payload
-  completeness only.
-- **Steps 4–5:** wait for approval.
+- **Step 3:** done. BridgeBot PR #107 (`feature/068-ticket-payload`, merged as `48789c9`). It covers retrieval and
+  payload completeness only.
+- **Step 4:** done. PVE 1 integrated test run on 31 Dec 2026 (results below); stage 1 approved for closure.
+- **Step 5:** PVE 2 and production wait, under spec 067. Nothing beyond PVE 1 is deployed.
 
 **Scope.** This spec covers stage 1 of the standard, domain-independent Zendesk ticket summary: fetching a ticket and
 turning it into the ordered, labelled thread that the later stages read. Later stages (understanding, summary
@@ -405,6 +407,181 @@ All with made-up data: no customer content, and the address is the CIP-19 test v
 
    Nothing is posted to Zendesk, and no ticket is changed.
 5. PVE 2 and production follow under spec 067, once PVE 1 is verified.
+
+## PVE 1 integrated test (step 4)
+### Versions before the update (recorded 31 Dec 2026, 16:2x GMT)
+| Component | Running | How it was established |
+|---|---|---|
+| Ticket agent container `bridgebot-ticket-agent` | image `ticket-agent:local` `sha256:9d8d7480df99…`, built 31 Dec 00:10, from agent commit `bd5c8b6` | `thread.py`, `prompts.py`, `highlights.py`, `api.py` in the image match `bd5c8b6` |
+| BridgeBot backend (`bridgebot-backend.service`) | commit `9fbbc9f`, running since 31 Dec 13:31 GMT | the main reflog at the start time |
+| BridgeBot frontend, MARS, KB API, Mongo, ParadeDB | unchanged by this update | — |
+
+The update brings the agent to `6aeaa63` (PRs #31 and #32) and BridgeBot to `48789c9` (PR #107). The frontend
+doesn't change: the Zendesk page reads only the attachment names, as before.
+
+### Rollback
+The two halves are compatible in either combination: the agent keeps unknown fields, and older BridgeBot sends
+none. So either half can be rolled back alone.
+
+1. **Ticket agent.** The old image is kept as `ticket-agent:pre-068`.
+   ```
+   docker tag ticket-agent:pre-068 ticket-agent:local
+   docker compose -p bridgebot-dev -f docker-compose.yml -f <loopback override> up -d --no-deps --no-build ticket-agent
+   ```
+2. **BridgeBot backend.**
+   ```
+   git -C ~/projects/discord-pro checkout 9fbbc9f -- backend/server.py backend/ticket_agent_connection.py
+   systemctl --user restart bridgebot-backend
+   ```
+   Afterwards, restore the files with `git checkout main -- …` once the fix is merged.
+3. **Cached analyses.** BridgeBot's analysis cache is held in memory, so the restart clears it. Runs saved by the
+   new agent stay in `ticket_agent.ticket_agent_runs` and do no harm.
+
+### Update (31 Dec 2026, 16:13 GMT)
+- **Ticket agent:** rebuilt alone (`up -d --build --no-deps ticket-agent`). It is healthy, and `thread.py`,
+  `prompts.py` and `highlights.py` in the image match `6aeaa63`.
+- **BridgeBot backend:** restarted on `48789c9`. `/api/` answers 200 locally and at pve1.bridgebot.tech, with no
+  errors in the log.
+- **Untouched:** MARS, the KB API, both databases, the frontend and PVE 2.
+- **Merged code equals the tested code:** there is no diff between `a84b66c` and `6aeaa63` (agent), or between
+  `9556bf7` and `48789c9` (BridgeBot `backend/`).
+
+### Results
+- **Automated acceptance tests** (AT1–AT12, AT14–AT17):
+  - BridgeBot unit suite on `main`: 410 passed, none skipped. That includes the integration test against the
+    merged agent code.
+  - Ticket agent suite: 226 passed on the identical tree.
+- **AT13, dry runs** (`dry_run: true`):
+  - They follow BridgeBot's own path (`build_payload` with the workspace's settings, the workspace's agent key,
+    the workspace Anthropic key `…hgAA`; the server key is still empty).
+  - Saved runs were 1 before and 1 after.
+  - Only GET requests were made to Zendesk. No notes were posted and no ticket changed.
+  - The first attempt was refused (401) because the test script had no agent key. `_ticket_agent_key` returns
+    nothing when BridgeBot's ParadeDB pool isn't open, which is the case outside the server. The live server
+    isn't affected.
+- **9692: passes.**
+  - The thread is `chistory` (3,612 characters), then #1 Customer and #2 Agent, with no duplicate of comment #1.
+  - The model received "Ticket created", "Ticket channel: web" and "Follow-up of ticket #9585".
+  - The understanding records the 8 Dec redemption and the NIGHT not being visible, and the open 9 Dec question
+    ("the customer's answer is not in the thread"), both cited to the quoted history. The current request (moving
+    off Yoroi) is cited to #1.
+  - The summary presents the 8 and 9 Dec messages as earlier correspondence ("[quoted history]").
+  - Haiku: 3 calls, 28k tokens in and 7k out.
+- **9665: improved, one miss.**
+  - There's no quoted-history entry. Notes #4, #5, #8, #14 and #15 are flagged "BridgeBot AI header (authorship
+    not confirmed)", and the human note #13 isn't.
+  - **Before** (saved run `0fe1e797`): the notes were cited as plain "internal note", and #14 was presented as "a
+    later on-chain check".
+  - **After:** every citation of them carries the unconfirmed-header label. #14 is "a BridgeBot-headed summary",
+    and #4 is "an AI-suggested internal note, not confirmed".
+  - **Miss:** one sentence still reads "The agent gave 11,145.786283 NIGHT [#8, internal note, BridgeBot AI header
+    (not confirmed)]". The label is right, but the summary attributes the figure to the agent.
+  - Haiku: 4 calls, 58k tokens in and 19k out.
+
+### Findings for later stages (not stage 1)
+These are carried forward as regression requirements (RR1–RR4, below). They are kept here as found.
+1. **The 3,000-character cap cut 9665's summary in its last citation** ("…BridgeBot AI header (not…"). The longer
+   readable label (about 45 characters per citation) uses up the space. Either shorten the label (for example
+   "BridgeBot AI note?") or apply the cap before the references are made readable. This belongs to assembly
+   (stage 3+).
+2. **Attributing BridgeBot notes in the summary.** The stage 1 label reached the model, but one sentence still
+   says "the agent". This belongs to the summary prompt (stage 2). Notes posted with provenance (Design item 9,
+   deferred) would get the clearer "BridgeBot (AI note)" role.
+3. **9692's destination banner** says the customer gave no address, while the summary lists the address from the
+   quoted history. That's expected while historical lookup eligibility is deferred to the validation stage.
+4. **The 9692 summary uses "his"** for the customer: a gendered pronoun the ticket doesn't state. This belongs to
+   the summary prompt.
+
+## Outstanding follow-ups (stage 1)
+Stage 1 closes with these known limits of the description comparison open. Each is documented in "Findings from
+step 3" and loses nothing (the text is kept as "Ticket description", labelled), but each can show content twice:
+- **F1.** Letters-only identifiers differing only in case are treated as equal. Candidate fix: ignore case only in
+  all-lower, all-upper or capitalised words.
+- **F2.** Standalone punctuation differences ("?"/".", a sign before a number, "<", ">", "=", "≠", "~", a spaced
+  slash, "...") are treated as equal.
+- **F3.** Quote markers are recognised in English, French, German and Spanish only, not Chinese, Russian, Japanese
+  or Dutch.
+- **F4.** The description is compared with comment #1 only, not the whole thread.
+
+Also deferred from stage 1: provenance markers on notes BridgeBot posts (Design item 9).
+
+## Regression requirements carried forward
+Each later stage must add a regression test for its item, using 9665 and 9692 (or equivalent fixtures), and must
+not close until it passes.
+- **RR1. Attribution** (stage 2, Structured Ticket Understanding, and summary generation). A figure or statement
+  from a BridgeBot-headed or BridgeBot-provenance note is never attributed to "the agent" or a person. 9665: "The
+  agent gave 11,145.786283 NIGHT [#8 …]" must not recur.
+- **RR2. No unsupported gender** (stage 2 and summary generation). The customer and other participants are not
+  given gendered pronouns the ticket doesn't state. 9692: "his" must not recur.
+- **RR3. Historical address warning** (validation and investigation). The destination-address warning and the
+  summary must agree about addresses found in quoted history. 9692: the warning says no address was given while
+  the summary lists one.
+- **RR4. Citation truncation** (summary generation and assembly). No evidence reference is ever cut. 9665: the
+  summary ended "…BridgeBot AI header (not…".
+
+## Summary length investigation (31 Dec 2026)
+Read-only review of both repos and their history. **Neither limit is a technical requirement.** Both are design
+decisions in the ticket agent, made on 11 Dec 2026.
+
+**Origin.**
+- **3,000-character assembly cap** (`SUMMARY_MAX_CHARS`, `highlights.py`). Agent commit `fdfb6f8` capped the
+  summary at 1,500 characters; no reason for the figure is recorded. `ab2ed48`, 80 minutes later, raised it to 3,000
+  and moved GridScan's checks, the spam banner and the address warning outside the cap, because the on-chain
+  section was squeezing the summary (ticket 9576's model was told to stay under 205 characters).
+- **2,300-character instruction.** Not a setting: `prompts.summary_length()` computes `int(3000 × 0.8) − 100`. The
+  headroom exists because comment refs are expanded into longer readable labels after the model writes.
+
+**Real limits downstream** (all far above 3,000):
+| Where | Limit |
+|---|---|
+| Zendesk internal note | 65,535 bytes of HTML (`server.py`, `zendesk_post_note`), Zendesk's 64 KB comment limit |
+| BridgeBot suggested reply | `summary` ≤ 20,000 characters (`ZendeskReplyRequest`) |
+| BridgeBot KB entry | `summary` ≤ 20,000 characters (`ZendeskKbEntry`) |
+| Ticket agent model output | `max_tokens` 16,000 (tens of thousands of characters) |
+| Storage | JSONB runs in ParadeDB, BridgeBot's in-memory cache, chunked KB content: no practical limit |
+| Frontend | scrolling 10-row textarea, no `maxLength` |
+
+**Every place the summary is shortened or loses content.**
+1. The length instruction tells the model to stay under 2,300, cite "only the most important" refs and "drop
+   background", with no record of what was dropped.
+2. `cap_summary`/`shorten` cut the written summary at a word break at 3,000 characters, ending in "…". Refs are
+   expanded first, so the cut can land in a citation (RR4).
+3. Tech Notes get only the room the summary leaves; with fewer than 60 characters left the section is dropped
+   with no indication.
+4. Workspace summary instructions take precedence on "length, structure, or what to include"
+   (`settings_prompt`). The Cardano workspace's summary instructions are customer-reply instructions ("one sentence
+   per section by default").
+5. Threads over 60,000 characters (`SUMMARY_THREAD_MAX_CHARS`): the summary model reads the ticket account only.
+   An input limit, not an output one.
+6. Spam tickets: a deliberate one-line description of up to 300 characters.
+7. Code-added sections abbreviate identifiers: the latest NIGHT receipt's transaction as 8…4 characters
+   (`onchain._short_tx`), and failed destination addresses as 12…8, at most 3 (`highlights.destination_address`).
+8. BridgeBot's built-in path (agent off) drops the middle of threads over 48,000 characters and flags the result
+   `partial`; its prompt asks for a "concise summary".
+
+BridgeBot does not shorten the agent's summary on its way to the UI, Zendesk or the KB.
+
+**Effects of removing the limits.** Tech Notes would be unbounded (they're appended as full text); a summary over
+20,000 characters would be refused, not cut, by the reply and KB endpoints; more output tokens on long tickets;
+`tests/test_highlights.py` checks the cap and would change. Nothing else depends on 3,000.
+
+## Decisions for the standard ticket summary (approved 31 Dec 2026)
+Recorded now; implemented in the summary generation stage, not stage 1.
+- **S1.** Summary length is proportional to the ticket's complexity.
+- **S2.** Completeness and accuracy take precedence over brevity.
+- **S3.** The 2,300-character prompt instruction and the 3,000-character assembly cap are removed in the summary
+  generation stage.
+- **S4.** They are not replaced by another arbitrary character cap.
+- **S5.** Genuine model and platform safeguards stay (output tokens, Zendesk's 64 KB note, the 20,000-character
+  reply and KB inputs), and reaching one is handled explicitly and shown, never by silent truncation.
+- **S6.** Evidence references and relevant technical identifiers are never truncated, including those added in
+  code (item 7 above).
+- **S7.** Supporting Tech Notes and documentation don't compete with the ticket summary for space.
+- **S8.** The summary includes the relevant findings and supporting references, not full documentation appended
+  automatically.
+- **S9.** Workspace custom instructions cannot override the mandatory accuracy, attribution or completeness
+  requirements.
+- **S10.** Customer reply instructions stay separate from ticket summary instructions.
 
 ## Decisions (approved 31 Dec 2026)
 - **D1. Approved, refined by R11.** The whole description is kept and labelled, never cut down to the new words. Only
