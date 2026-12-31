@@ -82,6 +82,15 @@ MARS (Multi API Router Service, repo `ntfreem/mars`, formerly "GridScan API Agen
 - **Anthropic key** — MARS has none (`MARS_REQUIRE_CALLER_KEY`). Every lookup sends the API Integrations key, else the workspace key, else the server key (`key_usage.lookup_key`).
 - **Stored identifiers** — `kind: gridscan_agent`, `gridscan_api_key` and `task: gridscan_lookup` keep their old names. The knowledge base's API id is `bridgebot_kb`; old rows with `cardano_kb` are still read.
 
+### Companion service: Zendesk ticket agent
+
+The Ticket Analysis Agent (repo `ntfreem/zendesk-kb-agent`) writes Zendesk ticket summaries and suggested replies: it reads a ticket's whole thread once and answers from the workspace's knowledge base, or says "Needs agent review" (`backend/ticket_agent_connection.py`, specs 027, 066). It never talks to Zendesk.
+
+- **Running it** — the `ticket-agent` service in `docker-compose.yml`, built from `../zendesk-kb-agent/backend` (or `TICKET_AGENT_SRC`), on `127.0.0.1:8091`. BridgeBot reaches it with `TICKET_AGENT_URL` (backend `.env`).
+- **Keys** — each workspace has its own, a `kb_api_keys` row with the scope `ticket.analyze`, issued when the workspace is created (existing ones at startup) and kept encrypted in `bot_config.ticket_agent_key`. The agent accepts it for that workspace only; the KB API refuses it. A revoked key is replaced the next time the agent refuses it.
+- **Database access** — its own login (`bridgebot_ticket_agent`, from `ticket-agent-db-init`): `SELECT` on `knowledge_sources_index`, `knowledge_chunks` and `kb_api_keys`, granted again by `init_paradedb`, and its saved runs in the schema `ticket_agent`. Don't grant it anything else.
+- **Per workspace** — `bot_config.ticket_agent_enabled`, on unless a superadmin turns it off on Zendesk Settings; off, BridgeBot's built-in analysis is used. Deleting a workspace disables its keys and deletes its saved runs.
+
 ### Frontend (`frontend/src/`)
 
 React 19 + React Router 7.5, built with Craco. Path alias `@/` resolves to `src/`.

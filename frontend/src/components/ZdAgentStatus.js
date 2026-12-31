@@ -3,6 +3,8 @@ import api from "@/utils/api";
 import { CheckCircle, AlertCircle, RefreshCw, MinusCircle } from "lucide-react";
 import { colors, fonts, T } from "@/theme";
 import { keyText, MODEL_NAMES } from "@/components/KeyActivity";
+import { Toggle } from "@/components/SettingsUI";
+import { toast } from "sonner";
 
 function Line({ state, label, detail }) {
   const Icon = state === "ok" ? CheckCircle : state === "bad" ? AlertCircle : MinusCircle;
@@ -25,6 +27,7 @@ export default function ZdAgentStatus({ instanceId }) {
   const [s, setS] = useState(null);
   const [error, setError] = useState("");
   const [reload, setReload] = useState(0);
+  const [busy, setBusy] = useState(false);
 
   useEffect(() => {
     setError("");
@@ -36,6 +39,20 @@ export default function ZdAgentStatus({ instanceId }) {
   const gs = h.gridscan || {};
   const failedLast = s?.last_failure && (!s.last_success || s.last_failure.timestamp > s.last_success.timestamp);
   const working = s && s.configured && h.ok && !failedLast;
+  const off = s && s.enabled === false;
+  // Spec 066: superadmins turn the agent on or off for this workspace; off, Zendesk uses BridgeBot's built-in analysis.
+  const toggle = async () => {
+    if (busy || !s?.can_change) return;
+    setBusy(true);
+    try {
+      await api.put("/zendesk/agent", { enabled: off });
+      setReload((n) => n + 1);
+    } catch (e) {
+      toast.error(e?.response?.data?.detail || "Couldn’t change the ZD agent setting.");
+    } finally {
+      setBusy(false);
+    }
+  };
   return (
     <div style={{ ...T.card, marginBottom: "20px" }} data-testid="zd-agent-status">
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: "12px" }}>
@@ -43,7 +60,8 @@ export default function ZdAgentStatus({ instanceId }) {
           <p style={T.sectionTitle}>ZD Agent (Ticket Analysis Agent)</p>
           <p style={T.sectionSub}>
             Writes every Zendesk ticket summary and suggested reply.{" "}
-            {!s ? "Checking…" : working ? "Connected and working." : !s.configured ? "Not set up on this server."
+            {!s ? "Checking…" : !s.configured ? "Not set up on this server." : off ? "Turned off for this workspace: Zendesk uses BridgeBot's built-in analysis."
+              : working ? "Connected and working."
               : !h.ok ? "Not reachable or not healthy." : "Connected, but its latest run failed."}
           </p>
         </div>
@@ -53,9 +71,28 @@ export default function ZdAgentStatus({ instanceId }) {
       </div>
       {error && <p role="alert">{error}</p>}
       {s && <>
+        {s.configured && (
+          <div style={{ display: "flex", gap: "12px", alignItems: "center", justifyContent: "space-between", padding: "10px 0", borderTop: `1px solid ${colors.border.subtle}` }}>
+            <div style={{ minWidth: 0 }}>
+              <p style={{ fontFamily: fonts.body, fontSize: "13px", color: colors.text.primary, margin: 0 }}>
+                {off ? "Off for this workspace" : "On for this workspace"}
+              </p>
+              <p style={{ fontFamily: fonts.body, fontSize: "11px", color: colors.text.secondary, margin: "2px 0 0", lineHeight: 1.5 }}>
+                {s.can_change ? "Saved as soon as you switch it. Off, summaries and suggested replies come from BridgeBot's built-in analysis."
+                  : "Only a superadmin can turn it on or off."}
+              </p>
+            </div>
+            {s.can_change && <Toggle on={!off} label="ZD agent for this workspace" testId="zd-agent-toggle" onChange={toggle} />}
+          </div>
+        )}
         <Line state={s.configured ? "ok" : "bad"} label={s.configured ? `Agent URL: ${s.url}` : "No agent URL set"}
-          detail={s.configured ? `Set by TICKET_AGENT_URL in BridgeBot's backend .env. Access key ${s.access_key_configured ? "set" : "not set"} (TICKET_AGENT_ACCESS_KEY).`
-            : "Set TICKET_AGENT_URL (and TICKET_AGENT_ACCESS_KEY) in BridgeBot's backend .env, then restart BridgeBot."} />
+          detail={s.configured ? "Set by TICKET_AGENT_URL in BridgeBot's backend .env."
+            : "Set TICKET_AGENT_URL in BridgeBot's backend .env, then restart BridgeBot."} />
+        {s.configured && <Line state={s.workspace_key?.set ? "ok" : "bad"}
+          label={s.workspace_key?.set ? "Workspace key set" : "No workspace key"}
+          detail={s.workspace_key?.set
+            ? `BridgeBot calls the agent with this workspace's own key${s.workspace_key.key_id ? ` (bbkb_${s.workspace_key.key_id}_…, on the API Keys page)` : ""}; it works for this workspace only.`
+            : "BridgeBot couldn't issue this workspace's key. Check that the knowledge base database is connected."} />}
         {s.configured && <Line state={h.ok ? "ok" : "bad"} label={h.ok ? "Agent up and healthy" : "Agent not healthy"}
           detail={h.ok ? [
             h.database_connected ? "knowledge base database connected" : "knowledge base database not connected",

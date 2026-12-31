@@ -15,7 +15,7 @@ const failedLast = (s) => s?.last_failure && (!s.last_success || s.last_failure.
 function agentState(s) {
   if (!s) return "checking";
   if (s.error) return "error";
-  if (!s.configured) return "off";
+  if (!s.configured || s.enabled === false) return "off";
   if (!s.health?.ok) return "down";
   return failedLast(s) ? "warn" : "up";
 }
@@ -154,7 +154,9 @@ export default function Dashboard() {
           </Row>
           <Row inline icon={Headphones} title="ZD agent" testId="agent-zd" desc="Writes Zendesk ticket summaries and suggested replies."
             aside={zd && !zd.error && <Detail testId="agent-zd-detail">
-              {zd.configured ? `${zd.url} · ${runsLine(zd)}${healthProblem(zd)}` : "TICKET_AGENT_URL isn't set in BridgeBot's backend .env."}</Detail>}>
+              {!zd.configured ? "TICKET_AGENT_URL isn't set in BridgeBot's backend .env."
+                : zd.enabled === false ? "Turned off for this workspace (Zendesk Settings)."
+                : `${zd.url} · ${runsLine(zd)}${healthProblem(zd)}`}</Detail>}>
             <StatePill state={states.zd} testId="agent-zd-pill" />
           </Row>
           <Row inline icon={Radar} title="MARS" testId="agent-gridscan"

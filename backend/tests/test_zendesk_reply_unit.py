@@ -23,7 +23,7 @@ def replying(zendesk, monkeypatch):  # noqa: F811
                                      "system": system_prompt, **kwargs})
             return reply
 
-        async def analyze(payload, client=None):
+        async def analyze(payload, client=None, key=""):
             state["analyze_calls"].append(payload)
             return result
         monkeypatch.setattr(server, "call_claude", call_claude)
