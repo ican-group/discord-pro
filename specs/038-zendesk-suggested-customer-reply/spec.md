@@ -92,3 +92,5 @@ The response is `{reply, evidence, status, engine}`. Usage is logged as the new 
 
 - Posting the reply to Zendesk (public reply or draft). The agent copies it.
 - Changes to the ZD agent.
+
+> Spec 065 (2026-12-31): the acknowledgement line is removed from the template, the "not supported" reply no longer acknowledges the message or says the team is looking into it, and workspace rules decide tone and opening wording. See `specs/065-zendesk-reply-no-acknowledgement/spec.md`.
