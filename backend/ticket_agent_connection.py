@@ -4,10 +4,12 @@ A workspace can hand its Zendesk ticket summaries and suggested solutions to the
 Analysis Agent (the zendesk-kb-agent service). The agent reads the whole thread once, then writes
 both the summary and the KB-backed suggested solution from that one reading.
 
-The agent's address is set by the server operator (``TICKET_AGENT_URL``, usually
-``http://127.0.0.1:8001``) together with its access key (``TICKET_AGENT_ACCESS_KEY``). Workspaces
-only choose between the built-in analysis and the agent (``zendesk_ticket_engine`` in bot config);
-they can't enter a URL.
+The agent's address is set by the server operator (``TICKET_AGENT_URL``; in docker compose
+``http://127.0.0.1:8091``). Each workspace calls it with its own key (spec 066): a ``kb_api_keys`` row
+with the scope ``ticket.analyze``, issued by BridgeBot, which the agent accepts for that workspace
+only. ``TICKET_AGENT_ACCESS_KEY`` (the agent's operator key) is only a fallback for older agents.
+Each workspace's switch (``ticket_agent_enabled``, on unless set to false) chooses between the agent
+and BridgeBot's built-in analysis; workspaces can't enter a URL.
 
 One agent run answers both the summary and the draft for the same ticket state, so results are
 cached briefly per ticket, thread state and settings, and concurrent requests share one run.
@@ -29,6 +31,9 @@ ENGINE_FIELD = "zendesk_ticket_engine"
 ENGINE_BUILTIN = "builtin"
 ENGINE_EXTERNAL = "external"
 ENGINES = (ENGINE_BUILTIN, ENGINE_EXTERNAL)
+ENABLED_FIELD = "ticket_agent_enabled"   # spec 066: per workspace, on unless set to false
+KEY_FIELD = "ticket_agent_key"           # spec 066: {key_enc, key_last4, key_id}, the workspace's own key
+KEY_SCOPES = ["ticket.analyze"]          # the agent's scope; no kb.* scope, so the KB API refuses the key
 DEFAULT_NAME = "Ticket Analysis Agent"
 # A long thread is read in several sequential model calls, plus a possible draft retry.
 ANALYZE_TIMEOUT = 600.0
@@ -43,6 +48,10 @@ class TicketAgentError(Exception):
     """A problem reaching or using the agent, with a message fit for the support agent."""
 
 
+class TicketAgentKeyRejected(TicketAgentError):
+    """The agent refused the key (401/429): BridgeBot replaces the workspace's key once and retries."""
+
+
 def agent_url() -> str:
     """The operator-configured agent address, without a trailing slash, or '' when not set."""
     return (os.environ.get("TICKET_AGENT_URL") or "").strip().rstrip("/")
@@ -52,16 +61,22 @@ def available() -> bool:
     return bool(agent_url())
 
 
-def _headers() -> Dict[str, str]:
-    key = (os.environ.get("TICKET_AGENT_ACCESS_KEY") or "").strip()
+def _headers(key: str = "") -> Dict[str, str]:
+    """The workspace's own key (spec 066), else the operator key for agents without workspace keys."""
+    key = (key or os.environ.get("TICKET_AGENT_ACCESS_KEY") or "").strip()
     return {"X-Access-Key": key} if key else {}
 
 
+def enabled(config: Optional[Dict[str, Any]] = None) -> bool:
+    """The workspace's switch (spec 066): on unless a superadmin turned it off."""
+    return (config or {}).get(ENABLED_FIELD) is not False
+
+
 def uses_agent(config: Optional[Dict[str, Any]] = None) -> bool:
-    """Whether Zendesk summaries and drafts go to the agent: always, when this server has one
-    (spec 032; the old per-workspace Built-in / External choice is no longer used). BridgeBot's
-    built-in analysis runs only on servers without TICKET_AGENT_URL."""
-    return available()
+    """Whether Zendesk summaries and drafts go to the agent: when this server has one and the
+    workspace's switch is on (spec 066, replacing spec 032's "every workspace"). The old
+    Built-in / External choice (zendesk_ticket_engine) is still ignored."""
+    return available() and enabled(config)
 
 
 SPAM_STATES_SENT = ("suspected", "spam")
@@ -192,14 +207,15 @@ def _detail(response: httpx.Response) -> str:
     return detail if isinstance(detail, str) and detail else (response.text or "")[:300]
 
 
-async def analyze(payload: Dict[str, Any], client: Optional[httpx.AsyncClient] = None) -> Dict[str, Any]:
+async def analyze(payload: Dict[str, Any], client: Optional[httpx.AsyncClient] = None,
+                  key: str = "") -> Dict[str, Any]:
     url = agent_url()
     if not url:
         raise TicketAgentError(f"{DEFAULT_NAME} isn't configured on this server (TICKET_AGENT_URL).")
     owns = client is None
     client = client or httpx.AsyncClient(timeout=ANALYZE_TIMEOUT)
     try:
-        response = await client.post(f"{url}/api/analyze", json=payload, headers=_headers())
+        response = await client.post(f"{url}/api/analyze", json=payload, headers=_headers(key))
     except httpx.TimeoutException as e:
         raise TicketAgentError(f"{DEFAULT_NAME} didn't answer within {int(ANALYZE_TIMEOUT)} seconds.") from e
     except httpx.HTTPError as e:
@@ -208,8 +224,10 @@ async def analyze(payload: Dict[str, Any], client: Optional[httpx.AsyncClient] =
         if owns:
             await client.aclose()
     if response.status_code in (401, 429):
-        raise TicketAgentError(f"{DEFAULT_NAME} rejected BridgeBot's access key. Check that "
-                               "TICKET_AGENT_ACCESS_KEY is the same on both servers.")
+        raise TicketAgentKeyRejected(f"{DEFAULT_NAME} rejected this workspace's key. Check that the agent "
+                                     "can read kb_api_keys (its /api/health shows workspace_keys).")
+    if response.status_code == 403:
+        raise TicketAgentError(f"{DEFAULT_NAME} refused this workspace's key for this workspace.")
     if response.status_code >= 400:
         raise TicketAgentError(f"{DEFAULT_NAME} error {response.status_code}: {_detail(response)}")
     try:
@@ -221,13 +239,13 @@ async def analyze(payload: Dict[str, Any], client: Optional[httpx.AsyncClient] =
     return result
 
 
-async def health() -> Dict[str, Any]:
+async def health(key: str = "") -> Dict[str, Any]:
     url = agent_url()
     if not url:
         return {"ok": False, "error": "not configured"}
     try:
         async with httpx.AsyncClient(timeout=HEALTH_TIMEOUT) as client:
-            response = await client.get(f"{url}/api/health", headers=_headers())
+            response = await client.get(f"{url}/api/health", headers=_headers(key))
         if response.status_code != 200:
             return {"ok": False, "error": f"HTTP {response.status_code}"}
         data = response.json()
@@ -240,6 +258,7 @@ async def health() -> Dict[str, Any]:
                 "embedder": embedder.get("status") if isinstance(embedder.get("status"), str) else embedder.get("model"),
                 "default_model": data.get("default_model"),
                 "own_key_configured": bool(data.get("anthropic_key_configured")),
+                "workspace_keys": data.get("workspace_keys"),
                 "gridscan": gridscan if isinstance(gridscan, dict) else {"status": gridscan}}
     except Exception as e:
         return {"ok": False, "error": type(e).__name__}

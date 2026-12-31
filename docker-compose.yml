@@ -1,6 +1,6 @@
 # docker-compose.yml — Infrastructure (dev mode)
 #
-# Spins up MongoDB, ParadeDB, bridgebot-kb-api and MARS for local development.
+# Spins up MongoDB, ParadeDB, bridgebot-kb-api, MARS and the Zendesk ticket agent for local development.
 # The backend and frontend run directly on the host for hot reload.
 #
 # bridgebot-kb-api lives in a separate repo (github.com/ntfreem/bridgebot-db-api). By default it is built from a
@@ -16,9 +16,15 @@
 #   BRIDGEBOT_KB_API_KEY_PUBLIC / _FULL   MARS's bridgebot-kb-api operator keys for public / full knowledge
 #   MARS_BRIDGEBOT_DATA_CLASSES   knowledge classes BridgeBot's bots may see (default public_web,org_faq)
 #   MARS_ALLOWED_PRIVATE_HOSTS    internal host names workspace APIs may reach (default none)
+#   TICKET_AGENT_DB_PASSWORD      password of the ticket agent's database login (set your own)
+#   TICKET_AGENT_SRC     build context for the ticket agent (default ../zendesk-kb-agent/backend, a checkout of
+#                        github.com/ntfreem/zendesk-kb-agent)
+#   TICKET_AGENT_ACCESS_KEY       optional operator key for the agent's test page (32+ characters); BridgeBot
+#                                 calls it with each workspace's own key instead
+#   TICKET_AGENT_CORS_ORIGINS     browser sites allowed to call the agent (default http://localhost:3000)
 #
 # Usage:
-#   docker compose up -d --build  # start everything (first run builds bridgebot-kb-api and MARS)
+#   docker compose up -d --build  # start everything (first run builds bridgebot-kb-api, MARS and the ticket agent)
 #   docker compose down           # stop (data is preserved in volumes)
 #   docker compose down -v        # stop AND delete all data volumes
 
@@ -203,6 +209,79 @@ services:
     volumes:
       - ./docker/mars-callers.py:/mars-callers.py:ro
     command: ["sh", "-c", "python /mars-callers.py > /tmp/callers.json && exec uvicorn mars.server:app --host 0.0.0.0 --port 8099"]
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    cap_drop: [ALL]
+    deploy:
+      resources:
+        limits:
+          memory: 1g
+
+  # ---------------------------------------------------------------------------
+  # ticket-agent-db-init — one-shot: creates the Zendesk ticket agent's database
+  # login, its own schema for saved runs, and SELECT on the knowledge tables and
+  # kb_api_keys (spec 066). BridgeBot grants the rest at startup, so the start
+  # order doesn't matter.
+  # ---------------------------------------------------------------------------
+  ticket-agent-db-init:
+    image: paradedb/paradedb:latest
+    networks:
+      - bridgebot-dev
+    depends_on:
+      paradedb:
+        condition: service_healthy
+    environment:
+      PGHOST: paradedb
+      PGUSER: postgres
+      PGPASSWORD: secret
+      PGDATABASE: postgres
+      TICKET_AGENT_DB_PASSWORD: ${TICKET_AGENT_DB_PASSWORD:-ticketagent-dev-only}
+    volumes:
+      - ./docker/ticket-agent-db-init.sql:/ticket-agent-db-init.sql:ro
+    entrypoint: ["sh", "-c", "psql -q -v ON_ERROR_STOP=1 -v pw=\"$$TICKET_AGENT_DB_PASSWORD\" -f /ticket-agent-db-init.sql"]
+    restart: "no"
+
+  # ---------------------------------------------------------------------------
+  # ticket-agent — the Zendesk ticket agent (Ticket Analysis Agent): reads a
+  # ticket's whole thread and writes its summary and a suggested solution from
+  # the workspace's knowledge base (specs 027, 066). BridgeBot calls it with
+  # each workspace's own key (kb_api_keys, scope ticket.analyze); a key works
+  # only for its own workspace. backend/.env: TICKET_AGENT_URL=http://127.0.0.1:8091
+  #
+  # Built from the separate repo: TICKET_AGENT_SRC is a local checkout (default:
+  # sibling folder) or a git URL, e.g.
+  #   TICKET_AGENT_SRC=https://github.com/ntfreem/zendesk-kb-agent.git#main:backend
+  # It has no Anthropic key of its own: BridgeBot sends one with every ticket.
+  # ---------------------------------------------------------------------------
+  ticket-agent:
+    build:
+      context: ${TICKET_AGENT_SRC:-../zendesk-kb-agent/backend}
+    image: ticket-agent:local
+    container_name: bridgebot-ticket-agent
+    restart: unless-stopped
+    networks:
+      - bridgebot-dev
+    depends_on:
+      paradedb:
+        condition: service_healthy
+      ticket-agent-db-init:
+        condition: service_completed_successfully
+    ports:
+      # Loopback only. Host 8091 → container 8001.
+      - "127.0.0.1:8091:8001"
+    environment:
+      DATABASE_URL: postgresql://bridgebot_ticket_agent:${TICKET_AGENT_DB_PASSWORD:-ticketagent-dev-only}@paradedb:5432/postgres
+      TICKET_AGENT_ACCESS_KEY: ${TICKET_AGENT_ACCESS_KEY:-}
+      CORS_ORIGINS: ${TICKET_AGENT_CORS_ORIGINS:-http://localhost:3000}
+      ANTHROPIC_API_KEY: ""
+      # On-chain NIGHT checks and the direct Midnight API fallback are off (spec 066).
+      GRIDSCAN_AGENT_URL: ""
+      MIDNIGHT_THAW_URL: ""
+      TRUSTED_PROXY_HOPS: "0"
+      HOME: /tmp
     read_only: true
     tmpfs:
       - /tmp

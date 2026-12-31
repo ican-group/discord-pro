@@ -214,7 +214,7 @@ class FakeDb:
 def agent(monkeypatch):
     runs = []
 
-    async def analyze(payload):
+    async def analyze(payload, key=""):
         runs.append(payload)
         return {"run_id": f"r{len(runs)}", "summary": f"summary {len(runs)}", "model": "m", "solution": {}}
     monkeypatch.setattr(server, "db", FakeDb())

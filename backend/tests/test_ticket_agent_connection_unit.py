@@ -50,12 +50,14 @@ def test_not_available_without_url(monkeypatch):
     assert not ta.uses_agent({"zendesk_ticket_engine": "external"})
 
 
-def test_zendesk_always_uses_the_agent_when_the_server_has_one(agent_env):
-    # Spec 032: the per-workspace Built-in / External choice is no longer used.
+def test_zendesk_uses_the_agent_unless_the_workspace_turned_it_off(agent_env):
+    # Spec 066: on by default for every workspace; the old Built-in / External choice is still ignored.
     assert ta.agent_url() == "http://127.0.0.1:8001"
     assert ta.uses_agent({"zendesk_ticket_engine": "external"})
     assert ta.uses_agent({"zendesk_ticket_engine": "builtin"})
     assert ta.uses_agent({}) and ta.uses_agent(None)
+    assert ta.uses_agent({"ticket_agent_enabled": True})
+    assert not ta.uses_agent({"ticket_agent_enabled": False})
 
 
 def test_zendesk_persona_and_instructions_fall_back_to_the_chat_bot_until_saved():
@@ -178,7 +180,8 @@ def test_analyze_sends_key_and_returns_result(agent_env):
 
 
 @pytest.mark.parametrize("status,body,expected", [
-    (401, {"detail": "Missing or invalid access key"}, "access key"),
+    (401, {"detail": "Missing or invalid access key"}, "rejected this workspace's key"),
+    (403, {"detail": "This key can't be used for that workspace"}, "refused this workspace's key"),
     (424, {"detail": "Database not connected: refused"}, "error 424: Database not connected"),
     (500, "Internal Server Error", "error 500: Internal Server Error"),
     (200, {"unexpected": True}, "unexpected answer"),
@@ -239,7 +242,7 @@ def zendesk(monkeypatch, agent_env):
     async def linked(instance_id, ticket_id):
         return ["s1"]
 
-    async def analyze(payload, client=None):
+    async def analyze(payload, client=None, key=""):
         state["analyze_calls"].append(payload)
         await asyncio.sleep(0.01)
         return RESULT
@@ -330,7 +333,7 @@ def test_zendesk_key_pays_for_the_agent_and_failures_are_logged(zendesk, monkeyp
     row = state["db"].llm_usage.inserted[-1]
     assert (row["key_source"], row["key_id"], row["success"]) == ("zendesk", key_usage.key_id(zd_key), True)
 
-    async def broken(payload):
+    async def broken(payload, key=""):
         raise ta.TicketAgentError("Ticket Analysis Agent isn't reachable: ConnectError.")
     monkeypatch.setattr(ta, "analyze", broken)
     monkeypatch.setattr(server, "_ticket_agent_cache", ta.AnalysisCache())
@@ -345,7 +348,7 @@ def test_zendesk_key_pays_for_the_agent_and_failures_are_logged(zendesk, monkeyp
 def test_agent_failure_is_a_502_with_its_message(zendesk, monkeypatch):
     zendesk({"instance_id": "inst", "zendesk_ticket_engine": "external"})
 
-    async def down(payload, client=None):
+    async def down(payload, client=None, key=""):
         raise ta.TicketAgentError("Ticket Analysis Agent isn't reachable: ConnectError.")
     monkeypatch.setattr(ta, "analyze", down)
     with pytest.raises(HTTPException) as e:

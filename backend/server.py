@@ -603,6 +603,24 @@ async def _grant_kb_api_role(conn) -> None:
         logger.warning(f"bridgebot-kb-api grants skipped: {type(e).__name__}: {e}")
 
 
+# The Zendesk ticket agent reads these tables with its own login (spec 066), created by docker compose's
+# ticket-agent-db-init: the knowledge tables, and kb_api_keys to check each workspace's key (hashes only).
+TICKET_AGENT_DB_ROLE = os.environ.get("TICKET_AGENT_DB_ROLE", "bridgebot_ticket_agent")
+_TICKET_AGENT_TABLES = ("knowledge_sources_index", "knowledge_chunks", "kb_api_keys")
+
+
+async def _grant_ticket_agent_role(conn) -> None:
+    if not re.fullmatch(r"[a-z_][a-z0-9_]{0,62}", TICKET_AGENT_DB_ROLE or ""):
+        logger.warning("TICKET_AGENT_DB_ROLE is not a valid role name; ticket agent grants skipped")
+        return
+    try:
+        if not await conn.fetchval("SELECT 1 FROM pg_roles WHERE rolname = $1", TICKET_AGENT_DB_ROLE):
+            return
+        await conn.execute(f'GRANT SELECT ON {", ".join(_TICKET_AGENT_TABLES)} TO "{TICKET_AGENT_DB_ROLE}"')
+    except Exception as e:  # e.g. BridgeBot doesn't own the tables
+        logger.warning(f"ticket agent grants skipped: {type(e).__name__}: {e}")
+
+
 async def init_paradedb() -> None:
     global _paradedb_pool, _paradedb_bm25_ready
     if not PARADEDB_URL:
@@ -631,6 +649,7 @@ async def init_paradedb() -> None:
         row = await conn.fetchrow(_PARADEDB_BM25_CHECK)
         bm25_present = (row["n"] > 0) if row else False
         await _grant_kb_api_role(conn)
+        await _grant_ticket_agent_role(conn)
 
     _paradedb_pool = pool
     if not bm25_present:
@@ -2551,6 +2570,8 @@ async def startup_event():
     await init_paradedb()
     # Spec 065: every workspace that uses its knowledge base through MARS gets its own key for it.
     asyncio.create_task(_mars_kb_keys_backfill())
+    # Spec 066: every workspace gets its own Zendesk ticket agent key, and its switch on unless it was turned off.
+    asyncio.create_task(_ticket_agent_keys_backfill())
     # Split entries saved before parts existed, without delaying startup.
     asyncio.create_task(backfill_knowledge_chunks())
 
@@ -2861,6 +2882,7 @@ async def create_instance(body: BotInstanceCreate, current_user: dict = Depends(
         "tone_instructions": "",
         "manual_tone_examples": [],
         "mars_apis": list(mars_apis.NEW_WORKSPACE),   # spec 065: a new workspace's ready-made APIs
+        ticketagent.ENABLED_FIELD: True,              # spec 066: the Zendesk ticket agent, on by default
         "created_at": now
     })
     # Every workspace starts with a bridgebot-kb-api key (spec 063), shown once. The workspace is still created
@@ -2875,6 +2897,8 @@ async def create_instance(body: BotInstanceCreate, current_user: dict = Depends(
             logger.error(f"KB API key for new instance {instance_id} not created: {type(e).__name__}")
     # Spec 065: the workspace's knowledge base is in its MARS set from the start, with a key of its own.
     await _mars_kb_key(instance_id, current_user["email"])
+    # Spec 066: its own Zendesk ticket agent key, kept by BridgeBot (never shown).
+    await _ticket_agent_key(instance_id, current_user["email"])
     return instance
 
 
@@ -2917,7 +2941,17 @@ async def delete_instance(instance_id: str, current_user: dict = Depends(require
             await conn.execute(
                 "UPDATE kb_api_keys SET disabled = true, disabled_at = COALESCE(disabled_at, now()) "
                 "WHERE $1 = ANY(instance_ids) AND NOT disabled", instance_id)
+            await _delete_ticket_agent_runs(conn, instance_id)
     return {"success": True}
+
+
+async def _delete_ticket_agent_runs(conn, instance_id: str) -> None:
+    """Spec 066: the Zendesk ticket agent's saved runs hold whole ticket conversations; they go with the workspace."""
+    try:
+        if await conn.fetchval("SELECT to_regclass('ticket_agent.ticket_agent_runs') IS NOT NULL"):
+            await conn.execute("DELETE FROM ticket_agent.ticket_agent_runs WHERE instance_id = $1", instance_id)
+    except Exception as e:
+        logger.warning(f"[ticket agent] runs for {instance_id[:12]} not deleted: {type(e).__name__}")
 
 
 @api_router.post("/admin/instances/{instance_id}/assign-user")
@@ -3225,6 +3259,60 @@ async def _mars_kb_keys_backfill() -> None:
                 await _mars_push(c["instance_id"])
     except Exception as e:
         logger.warning(f"[MARS] Knowledge Base key backfill stopped: {type(e).__name__}")
+
+
+async def _ticket_agent_key(instance_id: str, created_by: str = "system", check: bool = True,
+                            replace: bool = False) -> str:
+    """The workspace's own Zendesk ticket agent key (spec 066): a kb_api_keys row with the scope ticket.analyze,
+    kept encrypted in bot_config and never shown. Issued when the workspace has none, when its key was revoked
+    or expired (check=True looks it up), or when replace=True (the agent refused it; the old key is disabled).
+    Returns the raw key, or "" when it couldn't be issued."""
+    if not _paradedb_pool:
+        return ""
+    config = await db.bot_config.find_one({"instance_id": instance_id}, {"_id": 0, ticketagent.KEY_FIELD: 1}) or {}
+    held = config.get(ticketagent.KEY_FIELD) or {}
+    raw = mars_apis.decrypt(held.get("key_enc") or "") if held.get("key_id") else ""
+    try:
+        async with _paradedb_pool.acquire() as conn:
+            if raw and not replace:
+                if not check:
+                    return raw
+                live = await conn.fetchval("SELECT NOT disabled AND (expires_at IS NULL OR expires_at > now()) "
+                                           "FROM kb_api_keys WHERE key_id = $1", held["key_id"])
+                if live:
+                    return raw
+            inst = await db.bot_instances.find_one({"id": instance_id}, {"_id": 0, "name": 1})
+            if not inst:
+                return ""
+            async with conn.transaction():
+                if held.get("key_id"):
+                    await conn.execute("UPDATE kb_api_keys SET disabled = true, disabled_at = COALESCE(disabled_at, now()) "
+                                       "WHERE key_id = $1", held["key_id"])
+                new = await _issue_kb_key(conn, instance_id, f"{inst.get('name') or 'Workspace'} (Zendesk agent)",
+                                          list(ticketagent.KEY_SCOPES), created_by)
+    except Exception as e:
+        logger.error(f"[ticket agent] key for {instance_id[:12]} not issued: {type(e).__name__}")
+        return ""
+    await _ticket_agent_store_key(instance_id, new)
+    logger.info(f"[ticket agent] key {new['key_id']} issued for {instance_id[:12]}")
+    return new["key"]
+
+
+async def _ticket_agent_store_key(instance_id: str, new: dict) -> None:
+    await db.bot_config.update_one({"instance_id": instance_id}, {"$set": {ticketagent.KEY_FIELD: {
+        "key_enc": mars_apis.encrypt(new["key"]), "key_last4": mars_apis.last4(new["key"]),
+        "key_id": new["key_id"]}}}, upsert=True)
+
+
+async def _ticket_agent_keys_backfill() -> None:
+    """At startup: a Zendesk ticket agent key for every workspace, and its switch on unless it was turned off."""
+    try:
+        await db.bot_config.update_many({ticketagent.ENABLED_FIELD: {"$exists": False}},
+                                        {"$set": {ticketagent.ENABLED_FIELD: True}})
+        for inst in await db.bot_instances.find({}, {"_id": 0, "id": 1}).to_list(10000):
+            await _ticket_agent_key(inst["id"])
+    except Exception as e:
+        logger.warning(f"[ticket agent] key backfill stopped: {type(e).__name__}")
 
 
 async def _mars_has_apis(instance_id: str, config: dict) -> bool:
@@ -3822,6 +3910,9 @@ async def get_bot_config(instance_id: str = Depends(get_instance_access)):
     if not config:
         return {"ticket_agent_available": ticketagent.available()}
     config["ticket_agent_available"] = ticketagent.available()
+    config[ticketagent.ENABLED_FIELD] = ticketagent.enabled(config)
+    for field in (ticketagent.KEY_FIELD, "mars_api_keys"):  # BridgeBot's own keys, encrypted; never sent
+        config.pop(field, None)
     # Never return the raw API key — send a boolean, its last 4 characters and label instead
     config["key_in_use"] = key_usage.workspace_key(config)
     for field in (key_usage.ZENDESK_KEY_FIELD, key_usage.GRIDSCAN_KEY_FIELD):
@@ -5610,7 +5701,12 @@ async def rotate_kb_key(key_id: str, current_user: dict = Depends(require_admin)
                 "RETURNING instance_ids, scopes, name", key_id)
             if not old:
                 raise HTTPException(status_code=404, detail="Active key not found")
-            return await _issue_kb_key(conn, old["instance_ids"][0], old["name"], list(old["scopes"]), current_user["email"])
+            new = await _issue_kb_key(conn, old["instance_ids"][0], old["name"], list(old["scopes"]), current_user["email"])
+    if set(old["scopes"]) & set(ticketagent.KEY_SCOPES):
+        # Spec 066: the Zendesk ticket agent's key is BridgeBot's own; it keeps the replacement and never shows it.
+        await _ticket_agent_store_key(old["instance_ids"][0], new)
+        return {k: v for k, v in new.items() if k != "key"}
+    return new
 
 
 @api_router.delete("/admin/kb-keys/{key_id}")
@@ -6870,7 +6966,15 @@ async def _ticket_agent_analysis(instance_id: str, ticket: dict, history: list[d
         own_source_ids=await _zendesk_own_entry_ids(instance_id, ticket["id"]))
     try:
         async def run() -> dict:
-            result = await ticketagent.analyze(payload)
+            # Spec 066: the workspace's own key. If the agent refuses it (revoked, say), replace it once and retry.
+            agent_key = await _ticket_agent_key(instance_id, check=False)
+            try:
+                result = await ticketagent.analyze(payload, key=agent_key)
+            except ticketagent.TicketAgentKeyRejected:
+                agent_key = await _ticket_agent_key(instance_id, replace=True)
+                if not agent_key:
+                    raise ticketagent.TicketAgentError("The Zendesk agent key for this workspace couldn't be issued.")
+                result = await ticketagent.analyze(payload, key=agent_key)
             return {**result, "analyzed_at": result.get("analyzed_at") or datetime.now(timezone.utc).isoformat()}
         result, ran = await _ticket_agent_cache.get_or_run(
             ticketagent.cache_key(payload, await _kb_revision(instance_id)), run, fresh=fresh)
@@ -7281,12 +7385,14 @@ _ticket_agent_errors: dict = {}  # instance_id -> the latest failed ZD agent run
 
 
 @api_router.get("/zendesk/agent/status")
-async def zendesk_agent_status(instance_id: str = Depends(get_instance_access)):
+async def zendesk_agent_status(instance_id: str = Depends(get_instance_access),
+                               current_user: dict = Depends(get_current_user)):
     """How Zendesk is wired to the ZD agent (Ticket Analysis Agent) and whether it works: the URL
-    BridgeBot calls, whether an access key is set, the agent's health, the key it's sent, and its
-    latest successful and failed runs for this workspace (spec 032)."""
+    BridgeBot calls, the workspace's own key and switch (spec 066), the agent's health, the Anthropic
+    key it's sent, and its latest successful and failed runs for this workspace (spec 032)."""
     config = await db.bot_config.find_one({"instance_id": instance_id}, {"_id": 0}) or {}
-    health = await ticketagent.health() if ticketagent.available() else {"ok": False, "error": "not configured"}
+    agent_key = await _ticket_agent_key(instance_id) if ticketagent.available() else ""
+    health = await ticketagent.health(agent_key) if ticketagent.available() else {"ok": False, "error": "not configured"}
     runs = {"instance_id": instance_id, "task": "ticket_agent"}
     last_ok = await db.llm_usage.find_one({**runs, "success": True}, {"_id": 0, "timestamp": 1, "ref": 1},
                                           sort=[("timestamp", -1)])
@@ -7301,6 +7407,10 @@ async def zendesk_agent_status(instance_id: str = Depends(get_instance_access)):
         "configured": ticketagent.available(),
         "url": ticketagent.agent_url(),
         "access_key_configured": bool((os.environ.get("TICKET_AGENT_ACCESS_KEY") or "").strip()),
+        "enabled": ticketagent.enabled(config),
+        "can_change": current_user.get("role") == "superadmin",
+        "workspace_key": {"set": bool(agent_key),
+                          "key_id": (config.get(ticketagent.KEY_FIELD) or {}).get("key_id") if agent_key else None},
         "health": health,
         "zendesk_subdomain": zendesk.get("subdomain"),
         "key": key_usage.zendesk_key_in_use(config)["key"],
@@ -7310,6 +7420,23 @@ async def zendesk_agent_status(instance_id: str = Depends(get_instance_access)):
         "runs_24h": await db.llm_usage.count_documents({**runs, "timestamp": {"$gte": day}}),
         "failures_24h": await db.llm_usage.count_documents({**runs, "success": False, "timestamp": {"$gte": day}}),
     }
+
+
+class ZendeskAgentSwitch(BaseModel):
+    enabled: bool
+
+
+@api_router.put("/zendesk/agent")
+async def zendesk_agent_switch(body: ZendeskAgentSwitch, x_instance_id: Optional[str] = Header(None, alias="X-Instance-ID"),
+                               current_user: dict = Depends(get_current_user)):
+    """Spec 066: a superadmin turns the Zendesk ticket agent on or off for this workspace. Off, its
+    summaries and suggested replies come from BridgeBot's built-in analysis."""
+    if current_user["role"] != "superadmin":
+        raise HTTPException(status_code=403, detail="Only a superadmin can turn the ZD agent on or off.")
+    instance_id = await _verify_instance_access(x_instance_id, current_user)
+    await db.bot_config.update_one({"instance_id": instance_id},
+                                   {"$set": {ticketagent.ENABLED_FIELD: body.enabled}}, upsert=True)
+    return {"enabled": body.enabled}
 
 
 @api_router.get("/discord/draft-agent/status")

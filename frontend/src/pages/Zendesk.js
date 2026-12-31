@@ -892,6 +892,7 @@ function ZendeskDraftsPage({ instanceId }) {
   const agentFailedLast = agent?.last_failure && (!agent.last_success || agent.last_failure.timestamp > agent.last_success.timestamp);
   const agentPill = !agent ? <Pill tone="off" testId="zd-agent-pill">Checking…</Pill>
     : !agent.configured ? <Pill tone="bad" testId="zd-agent-pill">Not set up</Pill>
+    : agent.enabled === false ? <Pill tone="off" testId="zd-agent-pill">Off</Pill>
     : !h.ok ? <Pill tone="bad" testId="zd-agent-pill">Not healthy</Pill>
     : agentFailedLast ? <Pill tone="warn" testId="zd-agent-pill">Recent failure</Pill>
     : <Pill tone="ok" testId="zd-agent-pill">Healthy</Pill>;

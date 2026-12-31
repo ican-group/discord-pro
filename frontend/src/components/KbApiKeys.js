@@ -9,7 +9,7 @@ import { ACCENT, S, Pill, OutlineButton, noteStyle } from "@/components/Settings
 // to read that workspace's knowledge base. The key is shown once, when it is created or replaced.
 
 const primary = { ...T.btnPrimary, background: ACCENT, boxShadow: "none", padding: "12px 20px", fontSize: "15px", fontWeight: 600, borderRadius: "10px" };
-const SCOPE_TEXT = { "kb.read": "Web pages & FAQs", "kb.internal": "Notes & documents", "kb.restricted": "Customer tickets", "kb.export": "Export" };
+const SCOPE_TEXT = { "kb.read": "Web pages & FAQs", "kb.internal": "Notes & documents", "kb.restricted": "Customer tickets", "kb.export": "Export", "ticket.analyze": "Zendesk agent" };
 
 function detail(e, fallback) {
   const d = e?.response?.data?.detail;
