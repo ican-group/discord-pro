@@ -6286,14 +6286,19 @@ async def _zendesk_ticket_history(instance_id: str, ticket_id: int) -> list[dict
             raise HTTPException(502, "Zendesk returned an unexpected ticket history")
         roles = {user.get("id"): user.get("role") for user in data.get("users") or [] if isinstance(user, dict)}
         for comment in comments:
+            attachments = [item for item in comment.get("attachments") or []
+                           if isinstance(item, dict) and item.get("file_name")]
             history.append({
                 "id": comment["id"],
                 "author_id": comment.get("author_id"),
                 "created_at": comment.get("created_at"),
                 "public": comment.get("public") is True,
                 "body": comment.get("plain_body") or comment.get("body") or "",
-                "attachments": [item["file_name"] for item in comment.get("attachments", []) if item.get("file_name")],
+                "attachments": [item["file_name"] for item in attachments],
+                # Spec 068: type and size, and the comment's channel and BridgeBot provenance.
+                "attachment_details": [ticketagent.attachment_details(item) for item in attachments],
                 "role": roles.get(comment.get("author_id")),
+                **ticketagent.comment_details(comment),
             })
         meta = data.get("meta") or {}
         if not meta.get("has_more"):

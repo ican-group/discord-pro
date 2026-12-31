@@ -99,11 +99,71 @@ def with_third_party_rule(instructions: str) -> str:
     return f"{rule}\n\nWorkspace rules:\n{instructions}" if instructions else rule
 
 
+# Spec 068, stage 1: the Zendesk details the ticket summary needs, and nothing else. A comment's
+# metadata.system (IP address, location, user agent), its via.source (email addresses and names),
+# attachment content URLs (which carry access tokens) and the rest of the ticket stay in BridgeBot.
+
+def attachment_details(item: Dict[str, Any]) -> Dict[str, Any]:
+    """Name, type and size of an attachment; never its content URL."""
+    out = {"file_name": item.get("file_name")}
+    if isinstance(item.get("content_type"), str) and item["content_type"]:
+        out["content_type"] = item["content_type"]
+    if isinstance(item.get("size"), int) and not isinstance(item.get("size"), bool):
+        out["size"] = item["size"]
+    return out
+
+
+def comment_details(comment: Dict[str, Any]) -> Dict[str, Any]:
+    """From a Zendesk comment: the channel it came through and BridgeBot's own provenance entry
+    (metadata.custom.bridgebot: kind and installation), for participant attribution."""
+    out: Dict[str, Any] = {}
+    via = comment.get("via") if isinstance(comment.get("via"), dict) else {}
+    if isinstance(via.get("channel"), str) and via["channel"]:
+        out["via_channel"] = via["channel"]
+    metadata = comment.get("metadata") if isinstance(comment.get("metadata"), dict) else {}
+    custom = metadata.get("custom") if isinstance(metadata.get("custom"), dict) else {}
+    mark = custom.get("bridgebot")
+    if isinstance(mark, dict):
+        kept = {k: str(mark[k])[:64] for k in ("kind", "installation")
+                if isinstance(mark.get(k), (str, int)) and str(mark[k])}
+        if kept:
+            out["provenance"] = kept
+    return out
+
+
+def ticket_details(ticket: Dict[str, Any]) -> Dict[str, Any]:
+    """The ticket's creation time, channel and follow-up source, in Zendesk's own field shapes."""
+    out: Dict[str, Any] = {}
+    if isinstance(ticket.get("created_at"), str) and ticket["created_at"]:
+        out["created_at"] = ticket["created_at"]
+    via = ticket.get("via") if isinstance(ticket.get("via"), dict) else {}
+    kept: Dict[str, Any] = {}
+    if isinstance(via.get("channel"), str) and via["channel"]:
+        kept["channel"] = via["channel"]
+    source = via.get("source") if isinstance(via.get("source"), dict) else {}
+    origin = source.get("from") if isinstance(source.get("from"), dict) else {}
+    follow = {}
+    if source.get("rel") == "follow_up":
+        follow["rel"] = "follow_up"
+    if isinstance(origin.get("ticket_id"), int) and not isinstance(origin.get("ticket_id"), bool):
+        follow["from"] = {"ticket_id": origin["ticket_id"]}
+    if follow:
+        kept["source"] = follow
+    if kept:
+        out["via"] = kept
+    return out
+
+
 def _comment(comment: Dict[str, Any]) -> Dict[str, Any]:
     out = {k: comment.get(k) for k in ("id", "author_id", "created_at", "public", "body")}
-    out["attachments"] = list(comment.get("attachments") or [])
+    # Name, type and size when BridgeBot has them; file names only otherwise.
+    out["attachments"] = list(comment.get("attachment_details") or comment.get("attachments") or [])
     if comment.get("role"):
         out["role"] = comment["role"]  # Zendesk user role: end-user, agent or admin
+    if comment.get("via_channel"):
+        out["via"] = {"channel": comment["via_channel"]}
+    if comment.get("provenance"):
+        out["metadata"] = {"custom": {"bridgebot": dict(comment["provenance"])}}
     return out
 
 
@@ -119,6 +179,7 @@ def build_payload(instance_id: str, ticket: Dict[str, Any], history: List[Dict[s
             "id": ticket.get("id"), "subject": ticket.get("subject") or "",
             "status": ticket.get("status") or "", "requester_id": ticket.get("requester_id"),
             "description": ticket.get("description") or "",
+            **ticket_details(ticket),
             "comments": [_comment(c) for c in history],
         },
         "persona": zendesk_setting(config, "persona"),
